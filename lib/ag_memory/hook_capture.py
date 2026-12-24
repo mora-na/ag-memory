@@ -321,8 +321,18 @@ def _enqueue_pending_cmd(data_dir: str, chash: str, entry: dict[str, Any]) -> No
         data = _load_pending_cmds(qpath)
         _prune_pending_cmds(data, now)
         lst = data.setdefault(chash, [])
-        step_idx = int(entry.get("step_idx") or -1)
-        lst = [e for e in lst if int(e.get("step_idx") or -2) != step_idx]
+        raw_step = entry.get("step_idx")
+        step_idx = raw_step if (isinstance(raw_step, int) and not isinstance(raw_step, bool)) else None
+        if step_idx is not None:
+            lst = [
+                e
+                for e in lst
+                if not (
+                    isinstance(e.get("step_idx"), int)
+                    and not isinstance(e.get("step_idx"), bool)
+                    and e.get("step_idx") == step_idx
+                )
+            ]
         lst.append(entry)
         data[chash] = lst[-_PENDING_CMD_MAX_PER_CONV:]
         if len(data) > _PENDING_CMD_MAX_CONVS:
@@ -414,7 +424,7 @@ def _reconcile_pending_cmds(data_dir: str, conv_id: str, chash: str, transcript_
                 si = int(si_raw) if (isinstance(si_raw, int) and not isinstance(si_raw, bool)) else None
                 state, fail_msg = _inspect_cmd_exit_from_transcript(tp, si)
                 if state == "found":
-                    resolved.append((si or 0, e, fail_msg))
+                    resolved.append((si if si is not None else 0, e, fail_msg))
                     changed = True
                 else:
                     remaining.append(e)

@@ -603,7 +603,13 @@ class TestV5Acceptance(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(fresh_data, "registry.db")))
 
     def test_v5_post_restart_regressions(self) -> None:
-        from ag_memory.hook_capture import _handle_post_tool_use, _handle_stop
+        from ag_memory.hook_capture import (
+            _enqueue_pending_cmd,
+            _handle_post_tool_use,
+            _handle_stop,
+            _load_pending_cmds,
+            _pending_cmd_paths,
+        )
         from ag_memory.memory_crud import get_status
 
         # 1. mysql quoted attached password redaction
@@ -758,6 +764,15 @@ class TestV5Acceptance(unittest.TestCase):
             record_memory(data_dir, repo2, kind="decision", title="Other", summary="Other", why_context="Filter check")
             st_one = get_status(data_dir, project_id=ctx.project_id)
             self.assertEqual([p["project_id"] for p in st_one["projects"]], [ctx.project_id])
+
+            # 7. _enqueue_pending_cmd deduplicates step_idx=0 properly
+            q_dir = os.path.join(tmp, "q_zero")
+            _enqueue_pending_cmd(q_dir, "c0", {"step_idx": 0, "cat": "test", "skel": "first", "ts": int(time.time())})
+            _enqueue_pending_cmd(q_dir, "c0", {"step_idx": 0, "cat": "test", "skel": "second", "ts": int(time.time())})
+            qpath, _ = _pending_cmd_paths(q_dir)
+            loaded = _load_pending_cmds(qpath)
+            self.assertEqual(len(loaded["c0"]), 1)
+            self.assertEqual(loaded["c0"][0]["skel"], "second")
 
 
 if __name__ == "__main__":
