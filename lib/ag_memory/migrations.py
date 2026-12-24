@@ -486,14 +486,25 @@ def migrate_project_db(data_dir: str, db_path: str, backup_dir: str | None = Non
         return _migrate_project_unlocked(data_dir, db_path, backup_dir=backup_dir)
 
 
+def _open_sqlite_ro_safe(db_path: str) -> sqlite3.Connection:
+    """Open SQLite read-only, falling back to immutable=1 when WAL -shm cannot be created in a read-only dir."""
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+    try:
+        con.execute("PRAGMA user_version;").fetchone()
+        return con
+    except sqlite3.OperationalError:
+        con.close()
+        return sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=2.0)
+
+
 def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
     """Migrate registry.db and all registered project DBs safely under exclusive .migrate.lock."""
-    root = ensure_data_layout(data_dir)
-    reg_path = os.path.join(root, "registry.db")
     if dry_run:
+        root = os.path.realpath(os.path.expanduser(data_dir))
+        reg_path = os.path.join(root, "registry.db")
         plan: list[dict[str, Any]] = []
         if os.path.exists(reg_path):
-            rcon = sqlite3.connect(f"file:{reg_path}?mode=ro", uri=True, timeout=2.0)
+            rcon = _open_sqlite_ro_safe(reg_path)
             rcon.row_factory = sqlite3.Row
             try:
                 uv = _read_user_version(rcon)
@@ -511,7 +522,7 @@ def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
             for pid in pids:
                 dbp = find_project_db_by_id(root, pid)
                 if dbp and os.path.exists(dbp):
-                    pcon = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=2.0)
+                    pcon = _open_sqlite_ro_safe(dbp)
                     try:
                         puv = _read_user_version(pcon)
                         plan.append(
@@ -526,6 +537,9 @@ def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
                     finally:
                         pcon.close()
         return {"dry_run": True, "target_version": SCHEMA_VERSION, "plan": plan}
+
+    root = ensure_data_layout(data_dir)
+    reg_path = os.path.join(root, "registry.db")
 
     with _migrate_lock(root):
         bdir: str | None = None

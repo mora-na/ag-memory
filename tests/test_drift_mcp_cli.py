@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -138,48 +140,48 @@ class TestDriftMcpCli(unittest.TestCase):
             env["AG_MEMORY_ALLOW_TMP_WORKSPACE"] = "1"
             env["PYTHONUNBUFFERED"] = "1"
 
-            proc = subprocess.Popen(
+            with subprocess.Popen(
                 [sys.executable, "-u", "-B", os.path.join(_BIN_DIR, "ag_memory_mcp.py")],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 env=env,
-            )
-            try:
-                assert proc.stdin is not None and proc.stdout is not None
-                init_req = {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "unittest", "version": "1.0"}},
-                }
-                proc.stdin.write(json.dumps(init_req) + "\n")
-                proc.stdin.flush()
-                init_resp = json.loads(proc.stdout.readline())
-                self.assertEqual(init_resp["result"]["serverInfo"]["version"], "3.0.0")
-                self.assertTrue(str(init_resp["result"].get("instructions") or "").strip())
+            ) as proc:
+                try:
+                    assert proc.stdin is not None and proc.stdout is not None
+                    init_req = {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "unittest", "version": "1.0"}},
+                    }
+                    proc.stdin.write(json.dumps(init_req) + "\n")
+                    proc.stdin.flush()
+                    init_resp = json.loads(proc.stdout.readline())
+                    self.assertEqual(init_resp["result"]["serverInfo"]["version"], "3.0.0")
+                    self.assertTrue(str(init_resp["result"].get("instructions") or "").strip())
 
-                get_req = {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {"name": "get", "arguments": {"workspace_path": repo_dir, "ids": [mem_id]}},
-                }
-                proc.stdin.write(json.dumps(get_req) + "\n")
-                proc.stdin.flush()
-                get_resp = json.loads(proc.stdout.readline())
-                self.assertFalse(get_resp["result"].get("isError", False))
+                    get_req = {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "get", "arguments": {"workspace_path": repo_dir, "ids": [mem_id]}},
+                    }
+                    proc.stdin.write(json.dumps(get_req) + "\n")
+                    proc.stdin.flush()
+                    get_resp = json.loads(proc.stdout.readline())
+                    self.assertFalse(get_resp["result"].get("isError", False))
 
-                t0 = time.monotonic()
-                proc.terminate()
-                rc = proc.wait(timeout=2.0)
-                self.assertLess(time.monotonic() - t0, 2.0)
-                self.assertEqual(rc, 0)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
+                    t0 = time.monotonic()
+                    proc.terminate()
+                    rc = proc.wait(timeout=2.0)
+                    self.assertLess(time.monotonic() - t0, 2.0)
+                    self.assertEqual(rc, 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
 
             _ctx, dbp = ops.resolve_project_for_op(data_dir, workspace_path=repo_dir, create=False)
             con = open_proj_ro(dbp)
@@ -232,6 +234,50 @@ class TestDriftMcpCli(unittest.TestCase):
 
             p_imp = _run_cli(data_dir, "import", "--workspace", repo_dir, "--in", export_file)
             self.assertEqual(p_imp.returncode, 0, f"CLI import failed: {p_imp.stderr}")
+
+    def test_install_sidecar_binds_python_bin_and_gate_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_copy = os.path.join(tmp, "plugin")
+            data_dir = os.path.join(tmp, "data")
+            sidecar_path = os.path.join(tmp, "sidecar.json")
+            for sub in ("bin", "lib", "templates"):
+                shutil.copytree(_REPO_ROOT / sub, os.path.join(plugin_copy, sub))
+            shutil.copy2(_REPO_ROOT / "plugin.json", os.path.join(plugin_copy, "plugin.json"))
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    os.path.join(plugin_copy, "bin", "install.py"),
+                    "--plugin-dir",
+                    plugin_copy,
+                    "--data-dir",
+                    data_dir,
+                    "--install-sidecar",
+                    "--sidecar-path",
+                    sidecar_path,
+                    "--python",
+                    sys.executable,
+                    "--agentapi",
+                    "/usr/bin/true",
+                ],
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"install.py failed: stdout={proc.stdout} stderr={proc.stderr}")
+
+            with open(sidecar_path, "r", encoding="utf-8") as fh:
+                sc = json.load(fh)
+            args = sc["args"]
+            self.assertEqual(args[1], sys.executable)
+            self.assertEqual(args[2], "-B")
+            self.assertTrue(str(args[3]).endswith("ag_memory_gc_gate.py"))
+
+            src_sha = hashlib.sha256(Path(plugin_copy, "bin", "ag_memory_gc_gate.py").read_bytes()).hexdigest()
+            dst_sha = hashlib.sha256(Path(data_dir, "bin", "ag_memory_gc_gate.py").read_bytes()).hexdigest()
+            self.assertEqual(src_sha, dst_sha)
 
     def test_ops_facade_import_parity(self) -> None:
         expected_symbols = (

@@ -546,14 +546,29 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     else:
         add_check("config_json", True, f"defaults active ({cfg_file} absent)", critical=False)
 
+    def _open_ro_checked(db_path: str) -> tuple[sqlite3.Connection, bool]:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+        try:
+            con.execute("PRAGMA user_version;").fetchone()
+            return con, False
+        except sqlite3.OperationalError as exc:
+            con.close()
+            msg = str(exc).lower()
+            if "readonly" in msg or "unable to open" in msg:
+                imm = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=1.5)
+                imm.execute("PRAGMA user_version;").fetchone()
+                return imm, True
+            raise
+
     reg_path = os.path.join(data_dir, "registry.db")
     if os.path.isfile(reg_path):
         try:
-            rcon = sqlite3.connect(f"file:{reg_path}?mode=ro", uri=True, timeout=1.5)
+            rcon, reg_immutable = _open_ro_checked(reg_path)
             rcon.row_factory = sqlite3.Row
             try:
                 uv = int(rcon.execute("PRAGMA user_version;").fetchone()[0])
-                add_check("registry_schema", uv == SCHEMA_VERSION, f"user_version={uv} (expected {SCHEMA_VERSION})", critical=True)
+                reg_detail = f"user_version={uv} (expected {SCHEMA_VERSION})" + (" (ro-immutable)" if reg_immutable else "")
+                add_check("registry_schema", uv == SCHEMA_VERSION, reg_detail, critical=True)
                 pids = [str(r["project_id"]) for r in rcon.execute("SELECT project_id FROM projects").fetchall()]
             finally:
                 rcon.close()
@@ -562,18 +577,46 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 if not dbp or not os.path.isfile(dbp):
                     add_check(f"project_db:{pid}", False, "missing file", critical=False)
                     continue
-                pcon = sqlite3.connect(dbp, timeout=1.5)
+                schema_checked = False
                 try:
-                    puv = int(pcon.execute("PRAGMA user_version;").fetchone()[0])
-                    add_check(f"project_schema:{pid}", puv == SCHEMA_VERSION, f"user_version={puv}", critical=True)
-                    pcon.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1);")
-                    if puv >= 3:
-                        pcon.execute("INSERT INTO wal_staging_fts(wal_staging_fts, rank) VALUES('integrity-check', 1);")
-                    add_check(f"project_fts:{pid}", True, "integrity ok", critical=True)
+                    pcon = sqlite3.connect(dbp, timeout=1.5)
+                    try:
+                        puv = int(pcon.execute("PRAGMA user_version;").fetchone()[0])
+                        add_check(f"project_schema:{pid}", puv == SCHEMA_VERSION, f"user_version={puv}", critical=True)
+                        schema_checked = True
+                        pcon.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1);")
+                        if puv >= 3:
+                            pcon.execute("INSERT INTO wal_staging_fts(wal_staging_fts, rank) VALUES('integrity-check', 1);")
+                        add_check(f"project_fts:{pid}", True, "integrity ok", critical=True)
+                    finally:
+                        pcon.close()
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "readonly" in msg or "unable to open" in msg:
+                        try:
+                            pcon_ro, p_imm = _open_ro_checked(dbp)
+                            try:
+                                puv = int(pcon_ro.execute("PRAGMA user_version;").fetchone()[0])
+                                if not schema_checked:
+                                    detail = f"user_version={puv}" + (" (ro-immutable)" if p_imm else "")
+                                    add_check(f"project_schema:{pid}", puv == SCHEMA_VERSION, detail, critical=True)
+                                pcon_ro.execute("SELECT count(*) FROM memories_fts;").fetchone()
+                                if puv >= 3:
+                                    pcon_ro.execute("SELECT count(*) FROM wal_staging_fts;").fetchone()
+                                add_check(
+                                    f"project_fts:{pid}",
+                                    True,
+                                    "read-only check ok (write integrity-check skipped)",
+                                    critical=True,
+                                )
+                            finally:
+                                pcon_ro.close()
+                        except sqlite3.Error as ro_exc:
+                            add_check(f"project_fts:{pid}", False, str(ro_exc), critical=True)
+                    else:
+                        add_check(f"project_fts:{pid}", False, str(exc), critical=True)
                 except sqlite3.Error as exc:
                     add_check(f"project_fts:{pid}", False, str(exc), critical=True)
-                finally:
-                    pcon.close()
         except sqlite3.Error as exc:
             add_check("registry_schema", False, str(exc), critical=True)
     else:

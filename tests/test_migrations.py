@@ -446,6 +446,24 @@ class TestMigrations(unittest.TestCase):
                 finally:
                     r.close()
 
+    def test_migrate_dry_run_on_readonly_data_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _create_synthetic_v2_env(tmp)
+            migrate_all(tmp)
+            proj_dir = os.path.join(tmp, "projects")
+            os.chmod(proj_dir, 0o500)
+            os.chmod(tmp, 0o500)
+            try:
+                res = migrate_all(tmp, dry_run=True)
+                self.assertTrue(res["dry_run"])
+                self.assertEqual(res["target_version"], SCHEMA_VERSION)
+                self.assertGreaterEqual(len(res["plan"]), 2)
+                for item in res["plan"]:
+                    self.assertEqual(item["action"], "noop")
+            finally:
+                os.chmod(tmp, 0o700)
+                os.chmod(proj_dir, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

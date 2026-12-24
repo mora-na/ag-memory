@@ -2,6 +2,8 @@
   "builtin": "schedule",
   "args": [
     "{{GC_CRON}}",
+    "{{PYTHON_BIN}}",
+    "-B",
     "{{AG_MEMORY_DIR}}/bin/ag_memory_gc_gate.py",
     "{{AGENTAPI_BIN}}",
     "new-conversation",
