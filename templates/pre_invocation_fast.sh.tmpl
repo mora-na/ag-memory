@@ -1,0 +1,26 @@
+#!/bin/sh
+# pre_invocation_fast.sh — proto3 zero-omission safe fast-path for PreInvocation
+PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+export PATH
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+
+input=$(cat 2>/dev/null) || {
+	printf '{}\n'
+	exit 0
+}
+
+if command -v jq >/dev/null 2>&1; then
+	printf '%s' "$input" | jq -e '(.invocationNum // 0) == 0' >/dev/null 2>&1 || {
+		printf '{}\n'
+		exit 0
+	}
+fi
+
+PY="{{PYTHON_BIN}}"
+if [ ! -x "$PY" ]; then
+	PY=$(command -v python3 2>/dev/null || echo "/usr/bin/python3")
+fi
+
+printf '%s' "$input" | AG_MEMORY_DIR="${AG_MEMORY_DIR:-{{AG_MEMORY_DIR}}}" "$PY" -B "$SCRIPT_DIR/ag_memory_hook.py" pre-invocation 2>/dev/null || printf '{}\n'
+exit 0

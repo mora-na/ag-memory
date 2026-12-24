@@ -1,0 +1,414 @@
+"""Bounded drift checking, branch promotion, and deadline-aware tier-0 sweep."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import time
+from typing import Any
+
+from .db import open_proj_ro, open_proj_rw, open_registry_rw
+from .git_ctx import (
+    _root_has_source_files,
+    _symbol_exists,
+    is_branch_memory_merged,
+    normalize_rel_path,
+    run_git_ro,
+)
+from .memory_crud import _upsert_conflict_alert, resolve_project_for_op
+from .telemetry import log_event
+
+_MAX_REPO_FALLBACK_SYMBOLS = 10
+_REPO_FALLBACK_TIMEOUT_SEC = 0.5
+
+
+def _rem_timeout(deadline: float | None, default_cap: float) -> float | None:
+    if deadline is None:
+        return default_cap
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        return None
+    return min(default_cap, max(0.05, rem))
+
+
+def check_memory_drift(
+    root_path: str,
+    is_git: bool,
+    paths: list[str],
+    symbols: list[str],
+    verified_sha: str | None,
+    *,
+    allow_repo_fallback: bool = False,
+    deadline: float | None = None,
+) -> str | None:
+    """Safely check path & symbol drift with deadline & timeout isolation; return None if unreachable/timed out."""
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    if not root_path or not os.path.isdir(root_path):
+        return None
+    if is_git:
+        t_chk = _rem_timeout(deadline, 0.8)
+        if t_chk is None:
+            return None
+        chk = run_git_ro(root_path, ["rev-parse", "--is-inside-work-tree"], timeout=t_chk)
+        if chk.returncode != 0:
+            return None
+
+    real_root = os.path.realpath(root_path)
+    clean_paths = [normalize_rel_path(p, root_path) for p in paths if p and not p.startswith("-")]
+    clean_paths = [p for p in clean_paths if p]
+    existing_targets: list[str] = []
+    if clean_paths:
+        for rel in clean_paths:
+            full = real_root if rel == "." else os.path.realpath(os.path.join(real_root, rel))
+            within_root = full == real_root or full.startswith(real_root.rstrip(os.sep) + os.sep)
+            if within_root and (os.path.isfile(full) or os.path.isdir(full)):
+                existing_targets.append(full)
+            else:
+                return "path_missing"
+
+    if symbols:
+        if clean_paths and existing_targets:
+            fallback_used = 0
+            for sym in symbols:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                t_sym = _rem_timeout(deadline, 0.8)
+                if t_sym is None:
+                    return None
+                if _symbol_exists(existing_targets, sym, timeout=t_sym):
+                    continue
+                if allow_repo_fallback and fallback_used < _MAX_REPO_FALLBACK_SYMBOLS:
+                    fallback_used += 1
+                    t_fb = _rem_timeout(deadline, _REPO_FALLBACK_TIMEOUT_SEC)
+                    if t_fb is None:
+                        return None
+                    if _symbol_exists([real_root], sym, timeout=t_fb):
+                        continue
+                return "symbol_missing"
+        elif not clean_paths and _root_has_source_files(real_root):
+            for sym in symbols:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                t_sym = _rem_timeout(deadline, 0.8)
+                if t_sym is None:
+                    return None
+                if not _symbol_exists([real_root], sym, timeout=t_sym):
+                    return "symbol_missing"
+
+    if is_git and verified_sha and clean_paths:
+        t_diff = _rem_timeout(deadline, 0.8)
+        if t_diff is None:
+            return None
+        diff_q = run_git_ro(root_path, ["diff", "--quiet", verified_sha, "HEAD", "--", *clean_paths], timeout=t_diff)
+        if diff_q.returncode == 1:
+            return "file_modified"
+        if diff_q.returncode != 0:
+            return None
+    return "ok"
+
+
+def _collect_dirty_paths(root_path: str) -> tuple[set[str], bool]:
+    """Run one bounded `git status --porcelain=v1 -uno` and return (dirty_paths, ok)."""
+    st = run_git_ro(root_path, ["status", "--porcelain=v1", "-uno"], timeout=0.4)
+    if st.returncode != 0:
+        return set(), False
+    dirty: set[str] = set()
+    for line in st.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        raw = line[3:].strip()
+        if not raw:
+            continue
+        parts = raw.split(" -> ") if " -> " in raw else [raw]
+        for p in parts:
+            p_clean = p.strip().strip('"')
+            norm = normalize_rel_path(p_clean, root_path)
+            if norm:
+                dirty.add(norm)
+    return dirty, True
+
+
+def _paths_intersect_dirty(mem_paths: list[str], root_path: str, dirty_paths: set[str]) -> bool:
+    if not mem_paths or not dirty_paths:
+        return False
+    for mp in mem_paths:
+        norm = normalize_rel_path(str(mp), root_path)
+        if not norm:
+            continue
+        if norm == "." or norm in dirty_paths:
+            return True
+        if any(dp.startswith(norm + "/") or norm.startswith(dp + "/") for dp in dirty_paths):
+            return True
+    return False
+
+
+def _mark_sweep_registry(
+    data_dir: str,
+    project_id: str,
+    *,
+    last_sweep_sha: str | None = None,
+    last_seen_at: int | None = None,
+    last_gc_at: int | None = None,
+) -> None:
+    sets: list[str] = []
+    params: list[int | str] = []
+    if last_sweep_sha is not None:
+        sets.append("last_sweep_sha = ?")
+        params.append(last_sweep_sha)
+    if last_seen_at is not None:
+        sets.append("last_seen_at = ?")
+        params.append(int(last_seen_at))
+    if last_gc_at is not None:
+        sets.append("last_gc_at = ?")
+        params.append(int(last_gc_at))
+    if not sets:
+        return
+    params.append(project_id)
+    reg = open_registry_rw(data_dir)
+    try:
+        reg.execute("BEGIN IMMEDIATE;")
+        reg.execute(f"UPDATE projects SET {', '.join(sets)} WHERE project_id = ?", params)
+        reg.execute("COMMIT;")
+    except BaseException:
+        try:
+            reg.execute("ROLLBACK;")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        reg.close()
+
+
+def tier0_sweep(
+    data_dir: str,
+    workspace_path: str,
+    force: bool = False,
+    *,
+    deadline_sec: float | None = None,
+    mark_gc_complete: bool = False,
+) -> dict[str, Any]:
+    """Run two-phase lock-free branch promotion + dirty-aware, deadline-bounded drift verification."""
+    t0 = time.monotonic()
+    eff_deadline_sec = 1.0 if (not force and deadline_sec is None) else deadline_sec
+    deadline = (t0 + max(0.05, float(eff_deadline_sec))) if eff_deadline_sec is not None else None
+
+    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path, create=False)
+    if resolved is None:
+        return {"status": "skipped", "reason": "unrecognized_workspace"}
+    ctx, dbp = resolved
+    if not os.path.exists(dbp):
+        return {"status": "skipped", "reason": "no_db"}
+
+    reg = open_registry_rw(data_dir)
+    try:
+        prow = reg.execute("SELECT last_sweep_sha FROM projects WHERE project_id = ?", (ctx.project_id,)).fetchone()
+    finally:
+        reg.close()
+
+    if not os.path.isdir(ctx.root_path):
+        return {"status": "skipped", "reason": "unreachable_root"}
+
+    same_sha = bool((not force) and ctx.is_git and ctx.head_sha and prow and prow["last_sweep_sha"] == ctx.head_sha)
+    dirty_paths: set[str] = set()
+    if (not force) and ctx.is_git:
+        dirty_paths, status_ok = _collect_dirty_paths(ctx.root_path)
+        if same_sha and (not status_ok or not dirty_paths):
+            if mark_gc_complete:
+                _mark_sweep_registry(data_dir, ctx.project_id, last_gc_at=int(time.time()))
+            return {"status": "cached", "project_id": ctx.project_id, "head_sha": ctx.head_sha}
+
+    if ctx.is_git:
+        chk_t = _rem_timeout(deadline, 0.8)
+        if chk_t is None:
+            return {"status": "skipped", "reason": "deadline_exceeded"}
+        chk = run_git_ro(ctx.root_path, ["rev-parse", "--is-inside-work-tree"], timeout=chk_t)
+        if chk.returncode != 0:
+            return {"status": "skipped", "reason": "unreachable_git"}
+
+    con_ro = open_proj_ro(dbp)
+    if con_ro is None:
+        return {"status": "skipped", "reason": "db_unavailable"}
+    try:
+        rows = con_ro.execute(
+            "SELECT id, scope_branch, pinned, drift_status, title, paths_json, symbols_json, base_sha, verified_sha, content_hash "
+            "FROM memories WHERE project_id = ? AND status = 'active'",
+            (ctx.project_id,),
+        ).fetchall()
+    finally:
+        con_ro.close()
+
+    now = int(time.time())
+    on_default = (not ctx.is_git) or (ctx.branch == ctx.default_branch)
+    allow_fallback = bool(force or mark_gc_complete)
+    dirty_only = bool(same_sha and dirty_paths)
+    promotions_plan: list[tuple[str, str]] = []
+    drift_plan: list[tuple[str, str]] = []
+    pinned_alert_plan: list[tuple[str, str, str, list[str], list[str], str]] = []
+    skipped_timeout = 0
+    checked_count = 0
+
+    for r in rows:
+        mem_id = str(r["id"])
+        paths = json.loads(r["paths_json"] or "[]")
+        symbols = json.loads(r["symbols_json"] or "[]")
+        is_pin = int(r["pinned"]) == 1
+        r_branch = str(r["scope_branch"])
+        eff_branch = r_branch
+
+        if dirty_only and not _paths_intersect_dirty(paths, ctx.root_path, dirty_paths):
+            continue
+
+        if deadline is not None and time.monotonic() >= deadline:
+            skipped_timeout += 1
+            continue
+
+        checked_count += 1
+        try:
+            if (
+                (not dirty_only)
+                and (not is_pin)
+                and r_branch not in ("*", ctx.default_branch)
+                and ctx.is_git
+                and is_branch_memory_merged(
+                    ctx.root_path,
+                    r_branch,
+                    ctx.default_branch,
+                    r["base_sha"],
+                    r["verified_sha"],
+                    paths,
+                )
+            ):
+                promotions_plan.append((mem_id, str(r["content_hash"])))
+                eff_branch = "*"
+
+            should_check = (eff_branch in ("*", ctx.default_branch)) if on_default else (eff_branch == ctx.branch)
+            if should_check:
+                drift = check_memory_drift(
+                    ctx.root_path,
+                    ctx.is_git,
+                    paths,
+                    symbols,
+                    r["verified_sha"],
+                    allow_repo_fallback=allow_fallback,
+                    deadline=deadline,
+                )
+                if drift is None:
+                    skipped_timeout += 1
+                    continue
+                if is_pin:
+                    if drift in ("path_missing", "symbol_missing"):
+                        fp = f"{drift}:{r['verified_sha'] or ''}:{','.join(paths)}:{','.join(symbols)}"
+                        pinned_alert_plan.append((mem_id, drift, str(r["title"]), paths, symbols, fp))
+                elif drift != str(r["drift_status"]):
+                    drift_plan.append((mem_id, drift))
+        except (OSError, subprocess.SubprocessError):
+            skipped_timeout += 1
+            continue
+
+    promoted = 0
+    drift_flagged = 0
+    pinned_alerts = 0
+    if promotions_plan or drift_plan or pinned_alert_plan:
+        con = open_proj_rw(dbp)
+        try:
+            con.execute("BEGIN IMMEDIATE;")
+            for mem_id, c_hash in promotions_plan:
+                dup = con.execute(
+                    "SELECT id FROM memories WHERE project_id = ? AND scope_branch = '*' AND content_hash = ?",
+                    (ctx.project_id, c_hash),
+                ).fetchone()
+                if dup is not None:
+                    cur = con.execute(
+                        "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND status = 'active' AND pinned = 0",
+                        (now, mem_id),
+                    )
+                else:
+                    cur = con.execute(
+                        "UPDATE memories SET scope_branch = '*', updated_at = ? WHERE id = ? AND status = 'active' AND pinned = 0",
+                        (now, mem_id),
+                    )
+                if (cur.rowcount or 0) > 0:
+                    promoted += 1
+
+            for mem_id, drift in drift_plan:
+                cur = con.execute(
+                    "UPDATE memories SET drift_status = ?, verified_at = ? WHERE id = ? AND status = 'active' AND pinned = 0",
+                    (drift, now, mem_id),
+                )
+                if (cur.rowcount or 0) > 0 and drift in ("path_missing", "symbol_missing"):
+                    drift_flagged += 1
+
+            for mem_id, drift, title, paths, symbols, fp in pinned_alert_plan:
+                _, created = _upsert_conflict_alert(
+                    con,
+                    ctx.project_id,
+                    mem_id,
+                    f"Pinned rule drift ({drift}): {title}"[:140],
+                    f"Referenced paths/symbols changed on {ctx.branch}; verify redline {mem_id} against live code.",
+                    f"tier0_sweep detected {drift}",
+                    paths,
+                    symbols,
+                    ["drift-alert"],
+                    now,
+                    drift_fingerprint=fp,
+                    scope_branch="*",
+                )
+                if created:
+                    pinned_alerts += 1
+            con.execute("COMMIT;")
+        except BaseException:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            con.close()
+
+    sweep_sha_update = ctx.head_sha if (ctx.is_git and ctx.head_sha and skipped_timeout == 0) else None
+    seen_update = None if mark_gc_complete else (now if sweep_sha_update is not None else None)
+    gc_update = now if mark_gc_complete else None
+    _mark_sweep_registry(
+        data_dir,
+        ctx.project_id,
+        last_sweep_sha=sweep_sha_update,
+        last_seen_at=seen_update,
+        last_gc_at=gc_update,
+    )
+
+    dur_ms = (time.monotonic() - t0) * 1000.0
+    res = {
+        "status": "ok",
+        "project_id": ctx.project_id,
+        "checked": checked_count,
+        "dirty_only": dirty_only,
+        "promoted": promoted,
+        "drift_flagged": drift_flagged,
+        "drift_updated": len(drift_plan),
+        "pinned_alerts": pinned_alerts,
+        "skipped_timeout": skipped_timeout,
+    }
+    log_event(
+        data_dir,
+        "ops",
+        "tier0_sweep",
+        project_id=ctx.project_id,
+        slug=ctx.slug,
+        duration_ms=dur_ms,
+        outcome="ok",
+        details={
+            "checked": checked_count,
+            "dirty_only": dirty_only,
+            "promoted": promoted,
+            "drift_updated": len(drift_plan),
+            "drift_flagged": drift_flagged,
+            "pinned_alerts": pinned_alerts,
+            "skipped_timeout": skipped_timeout,
+            "force": bool(force),
+            "mark_gc_complete": bool(mark_gc_complete),
+        },
+    )
+    return res

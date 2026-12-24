@@ -215,7 +215,7 @@ def query_logs(
     cutoff_ts = now - eff_days * 86400
     lvl_f = level.strip().lower() if level else ""
     comp_f = component.strip().lower() if component else ""
-    proj_f = project_id.strip().lower() if project_id else ""
+    proj_f = project_id.strip() if project_id else ""
 
     files = _list_log_files(data_dir, cutoff_ts)
     matched: list[dict[str, Any]] = []
@@ -241,11 +241,8 @@ def query_logs(
                 continue
             if comp_f and not _component_matches(str(obj.get("component") or ""), comp_f):
                 continue
-            if proj_f:
-                p_val = str(obj.get("project_id") or "").lower()
-                s_val = str(obj.get("slug") or "").lower()
-                if proj_f not in (p_val, s_val):
-                    continue
+            if proj_f and str(obj.get("project_id") or "") != proj_f:
+                continue
             matched.append(obj)
             if len(matched) >= eff_limit:
                 break
@@ -280,6 +277,14 @@ def _has_surfaced_columns(con: sqlite3.Connection) -> bool:
         return "surfaced_count" in cols and "last_surfaced_at" in cols
     except sqlite3.Error:
         return False
+
+
+def _row_int(row: sqlite3.Row, col: str, default: int = 0) -> int:
+    try:
+        val = row[col]
+        return int(val) if val is not None else default
+    except (IndexError, KeyError, TypeError, ValueError):
+        return default
 
 
 def collect_stats(
@@ -386,7 +391,10 @@ def collect_stats(
             "project_id": pid,
             "slug": str(pr["slug"]),
             "default_branch": str(pr["default_branch"]),
-            "has_pending_wal": int(pr["has_pending_wal"]),
+            "has_pending_wal": _row_int(pr, "has_pending_wal", 0),
+            "pending_wal_count": _row_int(pr, "pending_wal_count", 0),
+            "oldest_pending_at": _row_int(pr, "oldest_pending_at", 0),
+            "last_gc_at": _row_int(pr, "last_gc_at", 0),
             "db_size_bytes": os.path.getsize(dbp) if (dbp and os.path.exists(dbp)) else 0,
             "active_memories": 0,
             "by_layer": {},
@@ -550,7 +558,7 @@ def collect_stats(
             dur = obj.get("duration_ms")
             if comp.startswith("hook:") and isinstance(dur, (int, float)):
                 hook_latencies[comp].append(float(dur))
-            if comp == "hook:pre-invocation" and ev != "hook_error":
+            if comp == "hook:pre-invocation" and ev != "hook_error" and outcome != "isolated":
                 pre_inv_total += 1
                 det = obj.get("details") or {}
                 if isinstance(det, dict) and (int(det.get("formal") or 0) + int(det.get("staging") or 0)) > 0:

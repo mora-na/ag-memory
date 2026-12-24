@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 
@@ -68,27 +69,38 @@ def normalize_rel_path(path_str: str, root_path: str = "") -> str:
     return norm or "."
 
 
+def _fallback_tool_paths(name: str) -> list[str]:
+    cands: list[str] = []
+    hb_prefix = os.environ.get("HOMEBREW_PREFIX", "").strip()
+    if hb_prefix:
+        cands.append(os.path.join(hb_prefix, "bin", name))
+    cands.extend([os.path.join(os.path.dirname(sys.executable), name), f"/usr/local/bin/{name}", f"/usr/bin/{name}"])
+    return cands
+
+
 def _git_bin() -> str:
     global _GIT_BIN
     if _GIT_BIN is None:
-        for cand in ("/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"):
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                _GIT_BIN = cand
-                break
-        if _GIT_BIN is None:
-            _GIT_BIN = shutil.which("git") or "git"
+        found = shutil.which("git")
+        if not found:
+            for cand in _fallback_tool_paths("git"):
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    found = cand
+                    break
+        _GIT_BIN = found or "git"
     return _GIT_BIN
 
 
 def _rg_bin() -> str | None:
     global _RG_BIN
     if _RG_BIN is None:
-        for cand in ("/opt/homebrew/bin/rg", "/usr/local/bin/rg"):
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                _RG_BIN = cand
-                break
-        if _RG_BIN is None:
-            _RG_BIN = shutil.which("rg") or ""
+        found = shutil.which("rg")
+        if not found:
+            for cand in _fallback_tool_paths("rg"):
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    found = cand
+                    break
+        _RG_BIN = found or ""
     return _RG_BIN or None
 
 
@@ -134,9 +146,12 @@ def is_excluded_path(path_str: str) -> bool:
     home = os.path.realpath(os.path.expanduser("~"))
     if real in ("/", home):
         return True
+    from .db import get_data_dir
+
+    data_dir = os.path.realpath(get_data_dir())
     internal_prefixes = (
         os.path.realpath(os.path.expanduser("~/.gemini")),
-        os.path.realpath(os.path.expanduser("~/.local/share/ag-memory")),
+        data_dir,
         os.path.realpath(os.path.expanduser("~/.ssh")),
         os.path.realpath(os.path.expanduser("~/.aws")),
         os.path.realpath(os.path.expanduser("~/.kube")),
@@ -651,17 +666,54 @@ _IDENT_MIN3_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{2,}$")
 _IDENT_MIN2_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,}$")
 
 
-def _rg_or_py_match(targets: list[str], needle: str, word_boundary: bool = False) -> bool:
+_PRUNE_WALK_DIRS = frozenset({".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv"})
+_MAX_PY_WALK_FILES = 300
+_MAX_PY_FILE_BYTES = 1_048_576
+
+
+def _collect_walk_files(targets: list[str], max_files: int = _MAX_PY_WALK_FILES) -> list[str]:
+    files_out: list[str] = []
+    seen: set[str] = set()
+    for target in targets:
+        if len(files_out) >= max_files:
+            break
+        if os.path.isfile(target):
+            if target not in seen:
+                seen.add(target)
+                files_out.append(target)
+            continue
+        if not os.path.isdir(target):
+            continue
+        for root, dirs, filenames in os.walk(target):
+            dirs[:] = [d for d in dirs if d not in _PRUNE_WALK_DIRS]
+            for fname in filenames:
+                fp = os.path.join(root, fname)
+                if fp not in seen:
+                    seen.add(fp)
+                    files_out.append(fp)
+                    if len(files_out) >= max_files:
+                        return files_out
+    return files_out
+
+
+def _rg_or_py_match(
+    targets: list[str],
+    needle: str,
+    word_boundary: bool = False,
+    timeout: float = 0.8,
+) -> bool:
     if not needle:
         return True
+    if not targets:
+        return True
     rg = _rg_bin()
-    if rg and targets:
+    if rg:
         cmd = [rg, "-F", "-q"]
         if word_boundary:
             cmd.append("-w")
         cmd.extend(["--hidden", "--glob", "!.git", "--max-filesize", "1M", "--", needle, *targets])
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=0.8, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(0.05, timeout), check=False)
             if proc.returncode == 0:
                 return True
             if proc.returncode == 1:
@@ -669,12 +721,14 @@ def _rg_or_py_match(targets: list[str], needle: str, word_boundary: bool = False
             # Any error (e.g. rc >= 2) fails safe to True
         except (OSError, subprocess.SubprocessError):
             return True
-    file_targets = [fp for fp in targets if os.path.isfile(fp)]
+    file_targets = _collect_walk_files(targets, max_files=_MAX_PY_WALK_FILES)
     if not file_targets:
-        return True
+        return False
     pat = re.compile(r"\b" + re.escape(needle) + r"\b") if word_boundary else None
     for fp in file_targets:
         try:
+            if os.path.getsize(fp) > _MAX_PY_FILE_BYTES:
+                continue
             with open(fp, "r", encoding="utf-8", errors="replace") as fh:
                 content = fh.read()
                 if (pat.search(content) is not None) if pat is not None else (needle in content):
@@ -701,7 +755,7 @@ def _split_rightmost_qualifier(sym: str) -> tuple[str, str, str] | None:
     return owner_full, best_delim, member
 
 
-def _symbol_exists(targets: list[str], symbol: str) -> bool:
+def _symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> bool:
     if not symbol:
         return True
     sym = symbol.strip()
@@ -709,9 +763,9 @@ def _symbol_exists(targets: list[str], symbol: str) -> bool:
         return True
     sym_clean = sym[:-2].strip() if sym.endswith("()") else sym
 
-    if _rg_or_py_match(targets, sym, word_boundary=False):
+    if _rg_or_py_match(targets, sym, word_boundary=False, timeout=timeout):
         return True
-    if sym_clean != sym and sym_clean and _rg_or_py_match(targets, sym_clean, word_boundary=False):
+    if sym_clean != sym and sym_clean and _rg_or_py_match(targets, sym_clean, word_boundary=False, timeout=timeout):
         return True
 
     split = _split_rightmost_qualifier(sym_clean)
@@ -722,7 +776,7 @@ def _symbol_exists(targets: list[str], symbol: str) -> bool:
         return False
     if not _IDENT_MIN3_RE.match(member):
         return False
-    if not _rg_or_py_match(targets, member, word_boundary=True):
+    if not _rg_or_py_match(targets, member, word_boundary=True, timeout=timeout):
         return False
 
     owner_parts = [p for p in re.split(r"[.#:/]+", owner_full) if p]
@@ -731,7 +785,7 @@ def _symbol_exists(targets: list[str], symbol: str) -> bool:
         owner_pat = re.compile(r"\b" + re.escape(owner) + r"\b")
         if any(owner_pat.search(os.path.basename(t)) for t in targets):
             return True
-        return _rg_or_py_match(targets, owner, word_boundary=True)
+        return _rg_or_py_match(targets, owner, word_boundary=True, timeout=timeout)
     return True
 
 
@@ -760,43 +814,22 @@ def check_memory_drift(
     paths: list[str],
     symbols: list[str],
     verified_sha: str | None,
+    *,
+    allow_repo_fallback: bool = False,
+    deadline: float | None = None,
 ) -> str | None:
-    """Safely check path & symbol drift; return None if repository is unreachable/unmounted."""
-    if not root_path or not os.path.isdir(root_path):
-        return None
-    if is_git:
-        chk = run_git_ro(root_path, ["rev-parse", "--is-inside-work-tree"], timeout=0.8)
-        if chk.returncode != 0:
-            return None
+    """Safely check path & symbol drift; delegates to drift.check_memory_drift."""
+    from .drift import check_memory_drift as _drift_check
 
-    real_root = os.path.realpath(root_path)
-    clean_paths = [normalize_rel_path(p, root_path) for p in paths if p and not p.startswith("-")]
-    clean_paths = [p for p in clean_paths if p]
-    existing_targets: list[str] = []
-    if clean_paths:
-        for rel in clean_paths:
-            full = real_root if rel == "." else os.path.realpath(os.path.join(real_root, rel))
-            within_root = full == real_root or full.startswith(real_root.rstrip(os.sep) + os.sep)
-            if within_root and (os.path.isfile(full) or os.path.isdir(full)):
-                existing_targets.append(full)
-            else:
-                return "path_missing"
-
-    if symbols:
-        if clean_paths and existing_targets:
-            for sym in symbols:
-                if not _symbol_exists(existing_targets, sym):
-                    return "symbol_missing"
-        elif not clean_paths and _root_has_source_files(real_root):
-            for sym in symbols:
-                if not _symbol_exists([real_root], sym):
-                    return "symbol_missing"
-
-    if is_git and verified_sha and clean_paths:
-        diff_q = run_git_ro(root_path, ["diff", "--quiet", verified_sha, "HEAD", "--", *clean_paths], timeout=0.8)
-        if diff_q.returncode == 1:
-            return "file_modified"
-    return "ok"
+    return _drift_check(
+        root_path,
+        is_git,
+        paths,
+        symbols,
+        verified_sha,
+        allow_repo_fallback=allow_repo_fallback,
+        deadline=deadline,
+    )
 
 
 def read_code_slices(root_path: str, paths: list[str], symbols: list[str], max_chars: int = 2400) -> str:

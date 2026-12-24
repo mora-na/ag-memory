@@ -1,24 +1,43 @@
 #!/usr/bin/env python3
-"""Human-terminal administration CLI for ag-memory (status, stats, logs, sweep, gc-batch, pin/unpin, export-md, backup)."""
+"""Human-terminal administration CLI for ag-memory (status, stats, logs, sweep, gc-batch, pin, export/import, doctor, config, migrate)."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import inspect
 import json
 import os
+import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 sys.dont_write_bytecode = True
-os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + os.environ.get("PATH", "")
 
-_LIB_DIR = str(Path(__file__).resolve().parent.parent / "lib")
+
+def _ensure_fallback_path() -> None:
+    cur = os.environ.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    for fb in ("/usr/local/bin", "/usr/bin", "/bin"):
+        if fb not in parts:
+            parts.append(fb)
+    os.environ["PATH"] = os.pathsep.join(parts)
+
+
+_ensure_fallback_path()
+
+_PLUGIN_DIR = Path(__file__).resolve().parent.parent
+_LIB_DIR = str(_PLUGIN_DIR / "lib")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
+from ag_memory import SCHEMA_VERSION, __version__
+from ag_memory.config import config_path, load_config, reset_config, set_config_value
 from ag_memory.db import (
     cli_set_pinned,
     ensure_data_layout,
@@ -27,14 +46,18 @@ from ag_memory.db import (
     open_proj_ro,
     open_registry_ro,
 )
+from ag_memory.memory_crud import export_memories, get_memories_and_wal, import_memories
+from ag_memory.migrations import migrate_all
 from ag_memory.ops import (
     commit_batch,
     get_status,
+    list_open_conflicts_with_slices,
     prepare_batch,
     record_memory,
     resolve_project_for_op,
     tier0_sweep,
 )
+from ag_memory.recall import search_memories, search_recent_staging
 from ag_memory.telemetry import collect_stats, query_logs
 
 
@@ -239,6 +262,19 @@ def _cmd_add_pin(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_memories_md(slug: str, project_id: str, rows: list[dict[str, Any]]) -> str:
+    lines = [f"# Project Memory Snapshot: {slug} ({project_id})", ""]
+    for r in rows:
+        dt = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(r.get("updated_at") or 0)))
+        pin_tag = " [PINNED]" if int(r.get("pinned") or 0) == 1 else ""
+        lines.append(f"## [{r.get('id', '')}]{pin_tag} ({r.get('kind', '')} | {r.get('scope_branch', '*')} | {dt}) {r.get('title', '')}")
+        lines.append(f"- Summary: {r.get('summary', '')}")
+        if r.get("why_context"):
+            lines.append(f"- Why: {r['why_context']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def _cmd_export_md(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
     res = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
@@ -253,15 +289,7 @@ def _cmd_export_md(args: argparse.Namespace) -> int:
             "SELECT * FROM memories WHERE project_id = ? AND status = 'active' ORDER BY pinned DESC, updated_at DESC",
             (ctx.project_id,),
         ).fetchall()
-        print(f"# Project Memory Snapshot: {ctx.slug} ({ctx.project_id})\n")
-        for r in rows:
-            dt = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(r["updated_at"])))
-            pin_tag = " [PINNED]" if int(r["pinned"]) == 1 else ""
-            print(f"## [{r['id']}]{pin_tag} ({r['kind']} | {r['scope_branch']} | {dt}) {r['title']}")
-            print(f"- Summary: {r['summary']}")
-            if r["why_context"]:
-                print(f"- Why: {r['why_context']}")
-            print()
+        print(_format_memories_md(ctx.slug, ctx.project_id, [dict(r) for r in rows]))
     finally:
         con.close()
     return 0
@@ -309,7 +337,7 @@ def _cmd_backup(args: argparse.Namespace) -> int:
         [
             os.path.join(parent, n)
             for n in os.listdir(parent)
-            if not n.startswith("plugin-") and os.path.isdir(os.path.join(parent, n))
+            if not n.startswith("plugin-") and not n.startswith("pre-migrate-") and os.path.isdir(os.path.join(parent, n))
         ],
         reverse=True,
     )
@@ -322,12 +350,272 @@ def _cmd_backup(args: argparse.Namespace) -> int:
                 trash_warnings.append(f"{os.path.basename(old)}: exit={proc.returncode}")
         else:
             trash_warnings.append(f"{os.path.basename(old)}: safe-trash unavailable")
-    remaining = [n for n in os.listdir(parent) if not n.startswith("plugin-") and os.path.isdir(os.path.join(parent, n))]
+    remaining = [
+        n
+        for n in os.listdir(parent)
+        if not n.startswith("plugin-") and not n.startswith("pre-migrate-") and os.path.isdir(os.path.join(parent, n))
+    ]
     out: dict[str, object] = {"backup_dir": bdir, "retained_snapshots": len(remaining)}
     if trash_warnings:
         out["trash_warnings"] = trash_warnings
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    if args.config_action == "show":
+        cfg = load_config(data_dir)
+        print(json.dumps({"config_path": config_path(data_dir), "config": cfg}, ensure_ascii=False, indent=2))
+        return 0
+    if args.config_action == "set":
+        cfg = set_config_value(data_dir, args.key, args.value)
+        print(json.dumps({"status": "ok", "key": args.key, "config": cfg}, ensure_ascii=False, indent=2))
+        return 0
+    if args.config_action == "reset":
+        cfg = reset_config(data_dir)
+        print(json.dumps({"status": "ok", "reset": True, "config": cfg}, ensure_ascii=False, indent=2))
+        return 0
+    return 1
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    resolved = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
+    if resolved is None:
+        print(json.dumps({"project_id": None, "results": [], "staging_recent": []}, ensure_ascii=False, indent=2))
+        return 0
+    ctx, dbp = resolved
+    con = open_proj_ro(dbp)
+    if con is None:
+        print(json.dumps({"project_id": ctx.project_id, "results": [], "staging_recent": []}, ensure_ascii=False, indent=2))
+        return 0
+    try:
+        res = search_memories(
+            con,
+            ctx.project_id,
+            cur_branch=ctx.branch,
+            default_branch=ctx.default_branch,
+            query=args.query or "",
+            paths=args.paths or None,
+            limit=args.limit,
+            strict_paths=True,
+        )
+        stg = search_recent_staging(
+            con,
+            ctx.project_id,
+            ctx.branch,
+            query=args.query or "",
+            paths=args.paths or None,
+            limit=2,
+        )
+    finally:
+        con.close()
+    print(json.dumps({"project_id": ctx.project_id, "slug": ctx.slug, "branch": ctx.branch, "results": res, "staging_recent": stg}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_get(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    res = get_memories_and_wal(data_dir, ids=args.ids, workspace_path=args.workspace)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_conflicts(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    resolved = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
+    if resolved is None:
+        print(json.dumps({"project_id": None, "conflicts": []}, ensure_ascii=False, indent=2))
+        return 0
+    ctx, _ = resolved
+    conflicts = list_open_conflicts_with_slices(data_dir, ctx.project_id)
+    print(json.dumps({"project_id": ctx.project_id, "slug": ctx.slug, "conflicts": conflicts}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    res = migrate_all(data_dir, dry_run=bool(args.dry_run))
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    sig = inspect.signature(export_memories)
+    kwargs: dict[str, Any] = {}
+    if "workspace_path" in sig.parameters:
+        kwargs["workspace_path"] = args.workspace
+    if "fmt" in sig.parameters:
+        kwargs["fmt"] = args.format
+    elif "format" in sig.parameters:
+        kwargs["format"] = args.format
+    res = export_memories(data_dir, **kwargs)
+    if args.format == "md":
+        if isinstance(res, str):
+            text = res
+        elif isinstance(res, dict):
+            text = _format_memories_md(
+                str(res.get("slug") or ""),
+                str(res.get("project_id") or ""),
+                list(res.get("memories") or []),
+            )
+        else:
+            text = json.dumps(res, ensure_ascii=False, indent=2)
+    else:
+        text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False, indent=2) + "\n"
+    if args.output:
+        Path(args.output).write_text(text, encoding="utf-8")
+        print(json.dumps({"status": "ok", "output": args.output, "format": args.format}, ensure_ascii=False))
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    if args.input == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = Path(args.input).read_text(encoding="utf-8")
+    payload = json.loads(raw)
+    sig = inspect.signature(import_memories)
+    kwargs: dict[str, Any] = {}
+    if "workspace_path" in sig.parameters:
+        kwargs["workspace_path"] = args.workspace
+    for p_name in ("payload", "data", "bundle", "memories"):
+        if p_name in sig.parameters:
+            kwargs[p_name] = payload.get("memories", payload) if (p_name == "memories" and isinstance(payload, dict)) else payload
+            break
+    res = import_memories(data_dir, **kwargs)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    checks: list[dict[str, Any]] = []
+    critical_failures = 0
+
+    def add_check(name: str, ok: bool, detail: str, *, critical: bool = True) -> None:
+        nonlocal critical_failures
+        status = "ok" if ok else ("fail" if critical else "warn")
+        if not ok and critical:
+            critical_failures += 1
+        checks.append({"check": name, "status": status, "critical": critical, "detail": detail})
+
+    py_ok = sys.version_info >= (3, 10)
+    add_check("python_version", py_ok, f"{sys.version.split()[0]} (need >= 3.10)", critical=True)
+
+    fts5_ok = False
+    vocab_ok = False
+    try:
+        mcon = sqlite3.connect(":memory:")
+        mcon.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
+        fts5_ok = True
+        mcon.execute("CREATE VIRTUAL TABLE tv USING fts5vocab(t, row)")
+        vocab_ok = True
+        mcon.close()
+    except sqlite3.Error as exc:
+        add_check("sqlite_fts5", False, str(exc), critical=True)
+    else:
+        add_check("sqlite_fts5", fts5_ok, f"sqlite={sqlite3.sqlite_version}", critical=True)
+        add_check("sqlite_fts5vocab", vocab_ok, "available" if vocab_ok else "unavailable", critical=False)
+
+    if os.path.isdir(data_dir):
+        mode = stat.S_IMODE(os.stat(data_dir).st_mode)
+        add_check("data_dir_perms", mode == 0o700, f"{data_dir} mode={oct(mode)}", critical=True)
+    else:
+        add_check("data_dir_perms", True, f"{data_dir} not initialized yet", critical=False)
+
+    cfg_file = config_path(data_dir)
+    if os.path.isfile(cfg_file):
+        try:
+            cfg_mode = stat.S_IMODE(os.stat(cfg_file).st_mode)
+            add_check("config_json_perms", cfg_mode == 0o600, f"{cfg_file} mode={oct(cfg_mode)}", critical=True)
+            with open(cfg_file, "r", encoding="utf-8") as fh:
+                raw_cfg = json.load(fh)
+            norm_cfg = load_config(data_dir)
+            lib_dir = str(norm_cfg.get("plugin_lib_dir") or "")
+            lib_ok = bool(lib_dir and os.path.isdir(lib_dir))
+            add_check("config_json", isinstance(raw_cfg, dict), f"loaded {cfg_file}", critical=True)
+            add_check("plugin_lib_dir", lib_ok, lib_dir or "(unset)", critical=False)
+        except (OSError, ValueError, TypeError) as exc:
+            add_check("config_json", False, f"{cfg_file}: {exc}", critical=True)
+    else:
+        add_check("config_json", True, f"defaults active ({cfg_file} absent)", critical=False)
+
+    reg_path = os.path.join(data_dir, "registry.db")
+    if os.path.isfile(reg_path):
+        try:
+            rcon = sqlite3.connect(f"file:{reg_path}?mode=ro", uri=True, timeout=1.5)
+            rcon.row_factory = sqlite3.Row
+            try:
+                uv = int(rcon.execute("PRAGMA user_version;").fetchone()[0])
+                add_check("registry_schema", uv == SCHEMA_VERSION, f"user_version={uv} (expected {SCHEMA_VERSION})", critical=True)
+                pids = [str(r["project_id"]) for r in rcon.execute("SELECT project_id FROM projects").fetchall()]
+            finally:
+                rcon.close()
+            for pid in pids:
+                dbp = find_project_db_by_id(data_dir, pid)
+                if not dbp or not os.path.isfile(dbp):
+                    add_check(f"project_db:{pid}", False, "missing file", critical=False)
+                    continue
+                pcon = sqlite3.connect(dbp, timeout=1.5)
+                try:
+                    puv = int(pcon.execute("PRAGMA user_version;").fetchone()[0])
+                    add_check(f"project_schema:{pid}", puv == SCHEMA_VERSION, f"user_version={puv}", critical=True)
+                    pcon.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1);")
+                    if puv >= 3:
+                        pcon.execute("INSERT INTO wal_staging_fts(wal_staging_fts, rank) VALUES('integrity-check', 1);")
+                    add_check(f"project_fts:{pid}", True, "integrity ok", critical=True)
+                except sqlite3.Error as exc:
+                    add_check(f"project_fts:{pid}", False, str(exc), critical=True)
+                finally:
+                    pcon.close()
+        except sqlite3.Error as exc:
+            add_check("registry_schema", False, str(exc), critical=True)
+    else:
+        add_check("registry_schema", True, "not initialized yet", critical=False)
+
+    for rel in ("bin/ag_memory_hook.py", "bin/ag_memory_mcp.py", "bin/ag_memory_gc_gate.py", "bin/pre_invocation_fast.sh", "hooks.json", "mcp_config.json"):
+        fp = _PLUGIN_DIR / rel
+        add_check(f"plugin_file:{rel}", fp.is_file(), str(fp), critical=True)
+
+    gate_src = _PLUGIN_DIR / "bin" / "ag_memory_gc_gate.py"
+    gate_mirror = Path(data_dir) / "bin" / "ag_memory_gc_gate.py"
+    if not gate_mirror.is_file():
+        add_check("gate_mirror", False, f"missing mirror: {gate_mirror}", critical=False)
+    elif gate_src.is_file():
+        src_sha = hashlib.sha256(gate_src.read_bytes()).hexdigest()
+        dst_sha = hashlib.sha256(gate_mirror.read_bytes()).hexdigest()
+        add_check(
+            "gate_mirror",
+            src_sha == dst_sha,
+            f"sha256 match ({dst_sha[:12]})" if src_sha == dst_sha else f"mismatch src={src_sha[:12]} dst={dst_sha[:12]}",
+            critical=True,
+        )
+    else:
+        add_check("gate_mirror", True, str(gate_mirror), critical=False)
+    sidecar_path = Path(os.path.expanduser("~/.gemini/config/sidecars/ag-memory-gc/sidecar.json"))
+    add_check("sidecar_json", sidecar_path.is_file(), str(sidecar_path), critical=False)
+
+    for tool_bin in ("git", "rg", "gitleaks"):
+        found = shutil.which(tool_bin)
+        add_check(f"tool:{tool_bin}", bool(found), found or "not found in PATH", critical=(tool_bin == "git"))
+
+    report = {
+        "version": __version__,
+        "schema_version": SCHEMA_VERSION,
+        "data_dir": data_dir,
+        "plugin_dir": str(_PLUGIN_DIR),
+        "ok": critical_failures == 0,
+        "critical_failures": critical_failures,
+        "checks": checks,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if critical_failures == 0 else 1
 
 
 def main() -> int:
@@ -385,35 +673,68 @@ def main() -> int:
     p_ap.add_argument("--paths", nargs="*", default=[])
     p_ap.add_argument("--symbols", nargs="*", default=[])
 
-    p_ex = sub.add_parser("export-md")
-    p_ex.add_argument("--workspace", required=True)
+    p_ex_md = sub.add_parser("export-md")
+    p_ex_md.add_argument("--workspace", required=True)
 
     sub.add_parser("backup")
+    sub.add_parser("doctor")
+
+    p_cfg = sub.add_parser("config")
+    cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
+    cfg_sub.add_parser("show")
+    p_cfg_set = cfg_sub.add_parser("set")
+    p_cfg_set.add_argument("key")
+    p_cfg_set.add_argument("value")
+    cfg_sub.add_parser("reset")
+
+    p_srch = sub.add_parser("search")
+    p_srch.add_argument("--workspace", required=True)
+    p_srch.add_argument("--query", default="")
+    p_srch.add_argument("--paths", nargs="*", default=[])
+    p_srch.add_argument("--limit", type=int, default=8)
+
+    p_get = sub.add_parser("get")
+    p_get.add_argument("--workspace", required=True)
+    p_get.add_argument("ids", nargs="+")
+
+    p_conf = sub.add_parser("conflicts")
+    p_conf.add_argument("--workspace", required=True)
+
+    p_mig = sub.add_parser("migrate")
+    p_mig.add_argument("--dry-run", action="store_true")
+
+    p_exp = sub.add_parser("export")
+    p_exp.add_argument("--workspace", required=True)
+    p_exp.add_argument("--format", choices=["json", "md"], default="json")
+    p_exp.add_argument("--output", "--out", dest="output", default=None)
+
+    p_imp = sub.add_parser("import")
+    p_imp.add_argument("--workspace", required=True)
+    p_imp.add_argument("--input", "--in", dest="input", required=True)
 
     args = parser.parse_args()
-    if args.cmd == "status":
-        return _cmd_status(args)
-    if args.cmd == "stats":
-        return _cmd_stats(args)
-    if args.cmd == "logs":
-        return _cmd_logs(args)
-    if args.cmd == "sweep":
-        return _cmd_sweep(args)
-    if args.cmd == "gc-batch":
-        return _cmd_gc_batch(args)
-    if args.cmd == "inspect":
-        return _cmd_inspect(args)
-    if args.cmd == "pin":
-        return _cmd_pin(args, 1)
-    if args.cmd == "unpin":
-        return _cmd_pin(args, 0)
-    if args.cmd == "add-pin":
-        return _cmd_add_pin(args)
-    if args.cmd == "export-md":
-        return _cmd_export_md(args)
-    if args.cmd == "backup":
-        return _cmd_backup(args)
-    return 1
+    dispatch = {
+        "status": _cmd_status,
+        "stats": _cmd_stats,
+        "logs": _cmd_logs,
+        "sweep": _cmd_sweep,
+        "gc-batch": _cmd_gc_batch,
+        "inspect": _cmd_inspect,
+        "pin": lambda a: _cmd_pin(a, 1),
+        "unpin": lambda a: _cmd_pin(a, 0),
+        "add-pin": _cmd_add_pin,
+        "export-md": _cmd_export_md,
+        "backup": _cmd_backup,
+        "doctor": _cmd_doctor,
+        "config": _cmd_config,
+        "search": _cmd_search,
+        "get": _cmd_get,
+        "conflicts": _cmd_conflicts,
+        "migrate": _cmd_migrate,
+        "export": _cmd_export,
+        "import": _cmd_import,
+    }
+    return dispatch[args.cmd](args)
 
 
 if __name__ == "__main__":

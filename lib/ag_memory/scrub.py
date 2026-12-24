@@ -94,6 +94,7 @@ _NON_SECRET_TOKEN_KEYS = (
 _READONLY_VERBS = {
     "ls",
     "pwd",
+    "ps",
     "rg",
     "fd",
     "cat",
@@ -104,12 +105,14 @@ _READONLY_VERBS = {
     "bat",
     "tree",
     "jq",
-    "yq",
     "which",
+    "type",
     "whereis",
     "tokei",
     "difft",
     "wc",
+    "du",
+    "df",
     "file",
     "stat",
     "echo",
@@ -155,6 +158,20 @@ _READONLY_GIT_SUBS = {
     "rev-list",
     "cherry",
 }
+_READONLY_GH_SUBS = {
+    ("repo", "view"),
+    ("auth", "status"),
+    ("pr", "list"),
+    ("pr", "view"),
+    ("issue", "list"),
+    ("issue", "view"),
+    ("run", "list"),
+    ("run", "view"),
+}
+_BENIGN_PAYLOAD_SECRET_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:sk-|ghp_|gho_|AKIA|AIza|eyJ)"
+    r"|(?i:-----BEGIN|(?:token|password|secret)\s*=)"
+)
 _BUILD_VERBS = ("mvn", "./mvnw", "mvnw", "gradle", "./gradlew", "cargo", "go", "npm", "pnpm", "yarn", "uv", "make", "cmake")
 _LEADING_ENV_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]+)\s+)+")
 
@@ -537,14 +554,101 @@ def _is_pdftotext_readonly(rest: list[str], has_redirect: bool, has_subshell: bo
     return len(pos_args) >= 2 and pos_args[-1] == "-"
 
 
-def sanitize_command_skeleton(cmd: str) -> tuple[str | None, str]:
-    """Classify a shell command using quote-aware unquoted tokens and return (category_or_None, redacted_skeleton)."""
+def _is_find_readonly(rest: list[str], has_redirect: bool, has_subshell: bool) -> bool:
+    if has_redirect or has_subshell:
+        return False
+    mutating_preds = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf"}
+    return not any(tk in mutating_preds for tk in rest)
+
+
+def _is_yq_readonly(rest: list[str], has_redirect: bool, has_subshell: bool) -> bool:
+    if has_redirect or has_subshell:
+        return False
+    for tk in rest:
+        if tk == "--":
+            break
+        if tk == "-i" or tk.startswith("--inplace") or (tk.startswith("-") and not tk.startswith("--") and "i" in tk[1:]):
+            return False
+    return True
+
+
+def _is_git_readonly(rest: list[str], has_redirect: bool, has_subshell: bool) -> tuple[bool, str]:
+    sub = ""
+    sub_idx = len(rest)
+    i = 0
+    while i < len(rest):
+        tk = rest[i]
+        if tk in ("-C", "-c", "--git-dir", "--work-tree"):
+            i += 2
+            continue
+        if tk.startswith("-"):
+            i += 1
+            continue
+        sub = tk.lower()
+        sub_idx = i
+        break
+    if has_redirect or has_subshell:
+        return False, sub
+    if not sub:
+        return True, ""
+    if sub not in _READONLY_GIT_SUBS:
+        return False, sub
+    tail = rest[sub_idx + 1 :]
+    if sub == "branch":
+        mut_flags = {"-d", "-D", "-m", "-M", "-c", "-C", "-u", "--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream"}
+        if any(tk in mut_flags or tk.startswith("--set-upstream-to=") for tk in tail):
+            return False, sub
+    elif sub == "remote":
+        for tk in tail:
+            if tk.startswith("-"):
+                continue
+            if tk.lower() in ("add", "remove", "rm", "rename", "set-url", "set-head", "set-branches", "prune", "update"):
+                return False, sub
+            break
+    elif sub == "tag" and any(tk in ("-d", "--delete", "-a", "--annotate", "-s", "--sign", "-f", "--force") for tk in tail):
+        return False, sub
+    return True, sub
+
+
+def _is_gh_readonly(rest: list[str], has_redirect: bool, has_subshell: bool) -> bool:
+    if has_redirect or has_subshell:
+        return False
+    subs: list[str] = []
+    i = 0
+    while i < len(rest) and len(subs) < 2:
+        tk = rest[i]
+        if tk in ("-R", "--repo"):
+            i += 2
+            continue
+        if tk.startswith("-"):
+            i += 1
+            continue
+        subs.append(tk.lower())
+        i += 1
+    return len(subs) >= 2 and (subs[0], subs[1]) in _READONLY_GH_SUBS
+
+
+def is_provably_benign_edit_payload(rel_path: str) -> bool:
+    """Return True only when rel_path is a short, non-secret relative path without credential/high-entropy markers."""
+    if not isinstance(rel_path, str):
+        return False
+    if not rel_path.strip() or len(rel_path) >= 200:
+        return False
+    if any(ch in rel_path for ch in ("\n", "\r", "\x00")):
+        return False
+    if is_secret_path(rel_path):
+        return False
+    return not (_BENIGN_PAYLOAD_SECRET_RE.search(rel_path) or _TOKEN_PREFIX_RE.search(rel_path))
+
+
+def sanitize_command_skeleton(cmd: str) -> tuple[str, str]:
+    """Classify a shell command using quote-aware unquoted tokens and return (category_or_empty, redacted_skeleton)."""
     if not cmd or not cmd.strip():
-        return None, ""
+        return "", ""
     stripped = _LEADING_ENV_RE.sub("", cmd.strip())
     segments = _split_shell_segments(stripped)
     if not segments:
-        return None, ""
+        return "", ""
 
     categories: list[str] = []
     for raw_seg, unquoted_seg, has_redirect, has_subshell in segments:
@@ -560,6 +664,16 @@ def sanitize_command_skeleton(cmd: str) -> tuple[str | None, str]:
 
         if verb in _READONLY_VERBS:
             if has_redirect or has_subshell:
+                categories.append("other")
+            continue
+
+        if verb == "find":
+            if not _is_find_readonly(rest, has_redirect, has_subshell):
+                categories.append("other")
+            continue
+
+        if verb == "yq":
+            if not _is_yq_readonly(rest, has_redirect, has_subshell):
                 categories.append("other")
             continue
 
@@ -591,24 +705,19 @@ def sanitize_command_skeleton(cmd: str) -> tuple[str | None, str]:
                 continue
 
         if verb == "git":
-            sub = ""
-            i = 0
-            while i < len(rest):
-                tk = rest[i]
-                if tk in ("-C", "-c", "--git-dir", "--work-tree"):
-                    i += 2
-                    continue
-                if tk.startswith("-"):
-                    i += 1
-                    continue
-                sub = tk.lower()
-                break
-            if not sub or sub in _READONLY_GIT_SUBS:
+            is_ro, sub = _is_git_readonly(rest, has_redirect, has_subshell)
+            if is_ro:
                 continue
             if sub in ("commit", "merge", "rebase", "cherry-pick", "checkout", "switch", "reset", "restore", "stash"):
                 categories.append("vcs")
             else:
                 categories.append("other")
+            continue
+
+        if verb == "gh":
+            if _is_gh_readonly(rest, has_redirect, has_subshell):
+                continue
+            categories.append("other")
             continue
 
         if verb in ("pytest", "vitest", "jest", "hyperfine") or (
@@ -632,7 +741,7 @@ def sanitize_command_skeleton(cmd: str) -> tuple[str | None, str]:
             categories.append("other")
 
     if not categories:
-        return None, ""
+        return "", ""
     for prio in ("test", "build", "lint", "vcs", "dep", "other"):
         if prio in categories:
             return prio, scrub_text(stripped, max_len=400)
@@ -640,10 +749,18 @@ def sanitize_command_skeleton(cmd: str) -> tuple[str | None, str]:
 
 
 def _find_gitleaks() -> str | None:
-    for cand in ("/opt/homebrew/bin/gitleaks", "/usr/local/bin/gitleaks"):
+    found = shutil.which("gitleaks")
+    if found:
+        return found
+    cands: list[str] = []
+    hb_prefix = os.environ.get("HOMEBREW_PREFIX", "").strip()
+    if hb_prefix:
+        cands.append(os.path.join(hb_prefix, "bin", "gitleaks"))
+    cands.extend(["/usr/local/bin/gitleaks", "/usr/bin/gitleaks"])
+    for cand in cands:
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
-    return shutil.which("gitleaks")
+    return None
 
 
 def gitleaks_clean(text: str) -> tuple[bool, str]:
