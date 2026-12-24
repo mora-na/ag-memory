@@ -5,6 +5,8 @@
     "{{PYTHON_BIN}}",
     "-B",
     "{{AG_MEMORY_DIR}}/bin/ag_memory_gc_gate.py",
+    "--data-dir",
+    "{{AG_MEMORY_DIR}}",
     "{{AGENTAPI_BIN}}",
     "new-conversation",
     "--model=flash",
@@ -23,6 +25,9 @@
   "sandbox": {
     "read_write_paths": [
       "{{AG_MEMORY_DIR}}"
+    ],
+    "read_only_paths": [
+      "{{PLUGIN_ROOT}}/lib"
     ]
   }
 }

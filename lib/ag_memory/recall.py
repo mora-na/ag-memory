@@ -28,16 +28,25 @@ __all__ = [
 ]
 
 
-def _core_tokens_of_row(row: sqlite3.Row, extra_stop_words: list[str] | None = None) -> dict[str, float]:
-    parts = [str(row["id"]), str(row["title"])]
-    for col in ("paths_json", "symbols_json", "tags_json"):
+def _core_tokens_of_row(row: sqlite3.Row, extra_stop_words: list[str] | None = None) -> tuple[dict[str, float], dict[str, float]]:
+    core_parts = [str(row["id"]), str(row["title"])]
+    for col in ("symbols_json", "tags_json"):
         try:
             vals = json.loads(row[col] or "[]")
             if isinstance(vals, list):
-                parts.extend(str(v) for v in vals)
+                core_parts.extend(str(v) for v in vals)
         except (ValueError, TypeError):
             pass
-    return tokenize_dual(" ".join(parts), for_index=True, extra_stop_words=extra_stop_words)
+    path_parts: list[str] = []
+    try:
+        pvals = json.loads(row["paths_json"] or "[]")
+        if isinstance(pvals, list):
+            path_parts.extend(str(v) for v in pvals)
+    except (ValueError, TypeError):
+        pass
+    m_core = tokenize_dual(" ".join(core_parts), for_index=True, extra_stop_words=extra_stop_words)
+    m_paths = tokenize_dual(" ".join(path_parts), for_index=True, extra_stop_words=extra_stop_words) if path_parts else {}
+    return m_core, m_paths
 
 
 def _time_decay(layer: str, pinned: int, age_days: float, hit_count: int) -> float:
@@ -100,6 +109,7 @@ def _compute_cov_star(
     m_core: dict[str, float],
     m_all: dict[str, float],
     idf_map: dict[str, float] | None = None,
+    m_paths: dict[str, float] | None = None,
 ) -> float:
     if not q_weights:
         return 0.0
@@ -113,6 +123,11 @@ def _compute_cov_star(
         for t, w in m_core.items()
         if query_has_unigram or not t.startswith("u_")
     }
+    eff_core_hit = dict(eff_core)
+    if m_paths:
+        for t, w in m_paths.items():
+            if query_has_unigram or not t.startswith("u_"):
+                add_weight(eff_core_hit, t, w * idf.get(t, 1.0))
     eff_all = {
         t: w * idf.get(t, 1.0)
         for t, w in m_all.items()
@@ -120,22 +135,26 @@ def _compute_cov_star(
     }
 
     w_q_total = sum(eff_q.values())
-    w_core_total = min(sum(eff_core.values()), 22.0)
-    core_overlap = sum(min(w, eff_core[t]) for t, w in eff_q.items() if t in eff_core)
+    w_core_total = min(sum(eff_core.values()), 12.0)
+    core_overlap = sum(min(w, eff_core_hit[t]) for t, w in eff_q.items() if t in eff_core_hit)
     all_overlap = sum(min(w, eff_all[t]) for t, w in eff_q.items() if t in eff_all)
+    spec_overlap = sum(min(w, eff_all[t]) for t, w in eff_q.items() if t in eff_all and q_weights[t] >= 1.0)
 
-    core_denom = max(w_core_total, 8.0 if len(eff_q) <= 2 else (10.0 if len(eff_q) == 3 else 14.0))
+    core_denom = max(w_core_total, 6.0 if len(eff_q) <= 2 else 8.0)
     cov_core = min(1.0, core_overlap / core_denom)
     if len(eff_q) == 1:
         q_denom = max(w_q_total, 1.0)
     elif len(eff_q) == 2:
         q_denom = max(w_q_total, 2.5)
-    elif w_q_total <= 40.0:
+    elif w_q_total <= 16.0:
         q_denom = max(w_q_total, 3.5)
     else:
-        q_denom = 40.0 + 0.35 * (w_q_total - 40.0)
+        q_denom = 16.0 + 3.5 * math.log1p((w_q_total - 16.0) / 6.0)
     cov_q_cap = min(1.0, all_overlap / q_denom)
-    return 0.60 * cov_core + 0.40 * cov_q_cap
+    cov = 0.60 * cov_core + 0.40 * cov_q_cap
+    if spec_overlap == 0.0 and all_overlap < 2.2:
+        cov = min(cov, 0.22)
+    return cov
 
 
 def _norm_bm25(raw_bm25: float) -> float:
@@ -193,10 +212,22 @@ def _apply_semantic_rerank(
     scored: list[dict[str, Any]],
     sem_cfg: dict[str, Any],
     lim: int,
+    *,
+    filter_paths: list[str] | None = None,
+    strict_paths: bool = True,
+    path_sql: str = "",
+    path_params: list[Any] | None = None,
+    extra_sql: str = "",
+    extra_params: list[Any] | None = None,
+    dampen_min_surfaced: int = 15,
+    decay_base: float = 0.90,
+    now: int = 0,
+    data_dir: str = "",
 ) -> list[dict[str, Any]]:
-    q_vec = fetch_embedding(q_clean, sem_cfg)
+    q_vec = fetch_embedding(q_clean, sem_cfg, data_dir=data_dir)
     if not q_vec:
         return scored
+    eff_now = now or int(time.time())
     model_id = str(sem_cfg.get("model") or "")
     blend_w = max(0.0, min(0.90, float(sem_cfg.get("blend_weight") or 0.35)))
     seen_ids = {item["id"] for item in scored}
@@ -206,10 +237,12 @@ def _apply_semantic_rerank(
         mvec = vec_map.get(item["id"])
         if mvec:
             cos_sim = max(0.0, cosine_similarity(q_vec, mvec))
+            item["semantic_score"] = round(cos_sim, 4)
             item["score"] = round((1.0 - blend_w) * float(item["score"]) + blend_w * cos_sim, 4)
 
-    # Low-hit fallback: scan stored vectors for semantic matches FTS missed
-    if len(scored) < lim:
+    high_cov_count = sum(1 for item in scored if float(item.get("cov_star") or 0.0) >= 0.20)
+    # Low-hit fallback: scan stored vectors for semantic matches FTS missed, respecting ALL filters
+    if high_cov_count < lim:
         try:
             branch_clause = "" if include_cross_branch else "AND m.scope_branch IN ('*', ?, ?)"
             b_params: list[Any] = [] if include_cross_branch else [cur_branch, default_branch]
@@ -224,10 +257,13 @@ def _apply_semantic_rerank(
                 LEFT JOIN memory_hits h ON h.memory_id = m.id
                 WHERE m.project_id = ? AND m.status = 'active'
                   {branch_clause}
+                  {path_sql}
+                  {extra_sql}
                   {m_clause}
+                ORDER BY m.updated_at DESC
                 LIMIT 200
                 """,
-                [project_id, *b_params, *m_params],
+                [project_id, *b_params, *(path_params or []), *(extra_params or []), *m_params],
             ).fetchall()
             from .semantic import unpack_vector
 
@@ -235,16 +271,33 @@ def _apply_semantic_rerank(
                 mid = str(row["id"])
                 if mid in seen_ids:
                     continue
+                try:
+                    mem_paths = json.loads(row["paths_json"] or "[]")
+                except (ValueError, TypeError):
+                    mem_paths = []
+                if filter_paths:
+                    path_hit = any(_path_matches(str(mp), fp) for fp in filter_paths for mp in mem_paths if mp)
+                    if strict_paths and not path_hit:
+                        continue
                 mvec = unpack_vector(bytes(row["vector_blob"]))
                 if not mvec:
                     continue
                 cos_sim = max(0.0, cosine_similarity(q_vec, mvec))
                 if cos_sim < 0.35:
                     continue
-                try:
-                    mem_paths = json.loads(row["paths_json"] or "[]")
-                except (ValueError, TypeError):
-                    mem_paths = []
+                pinned = int(row["pinned"])
+                hit_count = int(row["hit_count"])
+                surfaced_count = int(row["surfaced_count"])
+                age_days = max(0.0, (eff_now - int(row["updated_at"])) / 86400.0)
+                d_time = _time_decay(str(row["layer"]), pinned, age_days, hit_count)
+                p_drift = 0.65 if row["drift_status"] in ("symbol_missing", "path_missing") else 1.0
+                conf = float(row["confidence"])
+                imp = int(row["importance"])
+                q_mod = (0.82 + 0.18 * conf) * (0.88 + 0.03 * imp) * (0.80 + 0.20 * d_time) * p_drift
+                dampen_mult = 1.0
+                if pinned == 0 and surfaced_count >= int(dampen_min_surfaced) and hit_count == 0:
+                    excess = max(1, surfaced_count - int(dampen_min_surfaced) + 1)
+                    dampen_mult = max(0.75, decay_base**excess)
                 scored.append(
                     {
                         "id": mid,
@@ -252,19 +305,20 @@ def _apply_semantic_rerank(
                         "scope_branch": str(row["scope_branch"]),
                         "layer": str(row["layer"]),
                         "kind": str(row["kind"]),
-                        "pinned": int(row["pinned"]),
+                        "pinned": pinned,
                         "drift_status": str(row["drift_status"]),
-                        "importance": int(row["importance"]),
-                        "confidence": float(row["confidence"]),
+                        "importance": imp,
+                        "confidence": conf,
                         "title": str(row["title"]),
                         "summary": str(row["summary"]),
                         "paths": mem_paths,
                         "created_at": int(row["created_at"]),
                         "updated_at": int(row["updated_at"]),
-                        "hit_count": int(row["hit_count"]),
-                        "surfaced_count": int(row["surfaced_count"]),
+                        "hit_count": hit_count,
+                        "surfaced_count": surfaced_count,
                         "cov_star": 0.0,
-                        "score": round(blend_w * cos_sim, 4),
+                        "semantic_score": round(cos_sim, 4),
+                        "score": round(cos_sim * q_mod * dampen_mult, 4),
                     }
                 )
         except sqlite3.Error:
@@ -288,11 +342,12 @@ def search_memories(
     include_cross_branch: bool = False,
     limit: int = 8,
     strict_paths: bool = True,
-    dampen_min_surfaced: int = 8,
+    dampen_min_surfaced: int = 15,
     dampen_factor: float = 0.90,
     dampen_decay_base: float | None = None,
     extra_stop_words: list[str] | None = None,
     semantic_config: dict[str, Any] | None = None,
+    data_dir: str = "",
 ) -> list[dict[str, Any]]:
     """Hybrid FTS5 + IDF asymmetric coverage + temporal/path/branch + optional semantic rerank."""
     now = int(time.time())
@@ -345,7 +400,7 @@ def search_memories(
         sql = f"""
         SELECT m.*, coalesce(h.hit_count, 0) AS hit_count,
                coalesce(h.surfaced_count, 0) AS surfaced_count,
-               bm25(memories_fts, 3.0, 1.0, 2.5, 1.5) AS raw_bm25
+               bm25(memories_fts, 3.0, 1.2, 1.0, 0.5) AS raw_bm25
         FROM memories_fts
         JOIN memories m ON m.seq = memories_fts.rowid
         LEFT JOIN memory_hits h ON h.memory_id = m.id
@@ -356,7 +411,7 @@ def search_memories(
           {path_sql}
           {extra_sql}
         ORDER BY raw_bm25 ASC
-        LIMIT 60
+        LIMIT 100
         """
         params: list[Any] = [match_expr, project_id, *branch_params, *path_params, *extra_params]
         for r in con.execute(sql, params).fetchall():
@@ -394,12 +449,14 @@ def search_memories(
                 continue
 
         if q_weights:
-            m_core = _core_tokens_of_row(row, extra_stop_words=extra_stop_words)
+            m_core, m_paths = _core_tokens_of_row(row, extra_stop_words=extra_stop_words)
             m_all = dict(m_core)
+            for t, w in m_paths.items():
+                add_weight(m_all, t, w)
             body_text = f"{row['summary']} {row['why_context']} {row['body'][:4000]}"
             for t, w in tokenize_dual(body_text, for_index=True, extra_stop_words=extra_stop_words).items():
                 add_weight(m_all, t, w)
-            cov_star = _compute_cov_star(q_weights, m_core, m_all, idf_map=idf_map)
+            cov_star = _compute_cov_star(q_weights, m_core, m_all, idf_map=idf_map, m_paths=m_paths)
             s_bm25 = _norm_bm25(raw_bm25)
         else:
             cov_star = 1.0 if path_hit else 0.75
@@ -420,7 +477,7 @@ def search_memories(
         score = base_rel * q_mod
         if pinned == 0 and surfaced_count >= int(dampen_min_surfaced) and hit_count == 0:
             excess = max(1, surfaced_count - int(dampen_min_surfaced) + 1)
-            score *= max(0.55, decay_base**excess)
+            score *= max(0.75, decay_base**excess)
 
         scored.append(
             {
@@ -456,6 +513,16 @@ def search_memories(
             scored,
             semantic_config,
             lim,
+            filter_paths=filter_paths,
+            strict_paths=strict_paths,
+            path_sql=path_sql,
+            path_params=path_params,
+            extra_sql=extra_sql,
+            extra_params=extra_params,
+            dampen_min_surfaced=dampen_min_surfaced,
+            decay_base=decay_base,
+            now=now,
+            data_dir=data_dir,
         )
 
     if sort_by == "recent":
@@ -475,10 +542,13 @@ def search_recent_staging(
     limit: int = 2,
     extra_stop_words: list[str] | None = None,
     default_branch: str = "main",
+    exclude_conversation_id: str = "",
+    workspace_scope_prefix: str = "",
 ) -> list[dict[str, Any]]:
     """Query pre-aggregated wal_episodes via wal_staging_fts across cur_branch, default_branch, and '*'."""
     cutoff = int(time.time()) - max(1, int(hours)) * 3600
     f_paths = [normalize_rel_path(p) for p in (paths or []) if p and normalize_rel_path(p)]
+    ws_prefix = normalize_rel_path(workspace_scope_prefix) if workspace_scope_prefix else ""
 
     q_clean = (query or "").strip()
     q_weights = tokenize_dual(q_clean, for_index=False, extra_stop_words=extra_stop_words) if q_clean else {}
@@ -486,12 +556,15 @@ def search_recent_staging(
         return []
 
     idf_map = _load_query_idf(con, project_id, q_weights) if q_weights else {}
+    excl_sql = "AND e.conversation_id != ?" if exclude_conversation_id else ""
+    excl_params: list[Any] = [exclude_conversation_id] if exclude_conversation_id else []
+    excl_sql_plain = "AND conversation_id != ?" if exclude_conversation_id else ""
 
     cand_rows: dict[int, tuple[sqlite3.Row, float]] = {}
     if q_weights:
         match_expr = _build_fts_match_expr(q_weights, idf_map)
         rows = con.execute(
-            """
+            f"""
             SELECT e.ep_seq, e.project_id, e.conversation_id, e.scope_branch,
                    e.summary_text, e.paths_json, e.fts_tokens,
                    e.first_wal_id, e.last_wal_id, e.event_count, e.updated_at,
@@ -503,17 +576,18 @@ def search_recent_staging(
               AND e.scope_branch IN (?, ?, '*')
               AND e.has_meaningful = 1
               AND e.updated_at >= ?
+              {excl_sql}
             ORDER BY raw_bm25 ASC, e.updated_at DESC
             LIMIT 30
             """,
-            (match_expr, project_id, cur_branch, default_branch, cutoff),
+            (match_expr, project_id, cur_branch, default_branch, cutoff, *excl_params),
         ).fetchall()
         for r in rows:
             cand_rows[int(r["ep_seq"])] = (r, float(r["raw_bm25"] or 0.0))
 
     if not q_weights or f_paths:
         rows = con.execute(
-            """
+            f"""
             SELECT ep_seq, project_id, conversation_id, scope_branch,
                    summary_text, paths_json, fts_tokens,
                    first_wal_id, last_wal_id, event_count, updated_at,
@@ -523,10 +597,11 @@ def search_recent_staging(
               AND scope_branch IN (?, ?, '*')
               AND has_meaningful = 1
               AND updated_at >= ?
+              {excl_sql_plain}
             ORDER BY updated_at DESC
             LIMIT 30
             """,
-            (project_id, cur_branch, default_branch, cutoff),
+            (project_id, cur_branch, default_branch, cutoff, *excl_params),
         ).fetchall()
         for r in rows:
             ep_seq = int(r["ep_seq"])
@@ -546,27 +621,31 @@ def search_recent_staging(
             ep_paths = []
 
         path_hit = bool(f_paths and any(_path_matches(tp, fp) for fp in f_paths for tp in ep_paths))
+        scope_hit = bool(ws_prefix and any(_path_matches(tp, ws_prefix) for tp in ep_paths))
         if not q_weights and f_paths and not path_hit:
             continue
 
         if q_weights:
             ep_core = tokenize_dual(
-                f"{row['summary_text']} {' '.join(ep_paths)}",
+                str(row["summary_text"] or ""),
                 for_index=True,
                 extra_stop_words=extra_stop_words,
             )
+            ep_paths_toks = tokenize_dual(" ".join(ep_paths), for_index=True, extra_stop_words=extra_stop_words) if ep_paths else {}
             ep_all = dict(ep_core)
+            for tok, wt in ep_paths_toks.items():
+                add_weight(ep_all, tok, wt)
             for tok in str(row["fts_tokens"] or "").split():
-                if tok and tok != pt:
-                    add_weight(ep_all, tok, 1.5)
-            cov_star = _compute_cov_star(q_weights, ep_core, ep_all, idf_map=idf_map)
+                if tok and tok != pt and tok not in ep_all:
+                    add_weight(ep_all, tok, 0.9)
+            cov_star = _compute_cov_star(q_weights, ep_core, ep_all, idf_map=idf_map, m_paths=ep_paths_toks)
             if not (cov_star >= 0.25 or path_hit):
                 continue
             s_bm25 = _norm_bm25(raw_bm25)
-            score = 0.72 * cov_star + 0.28 * s_bm25 + (0.15 if path_hit else 0.0)
+            score = 0.72 * cov_star + 0.28 * s_bm25 + (0.15 if path_hit else 0.0) + (0.08 if scope_hit else 0.0)
         else:
             cov_star = 1.0 if path_hit else 0.75
-            score = cov_star + (0.15 if path_hit else 0.0)
+            score = cov_star + (0.15 if path_hit else 0.0) + (0.08 if scope_hit else 0.0)
 
         hits.append(
             {

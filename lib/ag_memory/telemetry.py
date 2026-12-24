@@ -23,6 +23,24 @@ _LOG_FILE_SUFFIX = ".jsonl"
 _LOG_NAME_RE = re.compile(r"^events-(\d{4}-\d{2})(?:-(\d{3}))?\.jsonl$")
 _DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 _VALID_LEVELS = {"info", "warn", "error"}
+_MAX_BYTES_CACHE: dict[str, tuple[int, int]] = {}
+
+
+def _get_max_log_bytes(data_dir: str) -> int:
+    cfg_file = os.path.join(data_dir, "config.json")
+    try:
+        st = os.stat(cfg_file)
+        cached = _MAX_BYTES_CACHE.get(cfg_file)
+        if cached and cached[0] == st.st_mtime_ns:
+            return cached[1]
+        val = int(load_config(data_dir).get("telemetry", {}).get("max_file_bytes", _DEFAULT_MAX_FILE_BYTES))
+        _MAX_BYTES_CACHE[cfg_file] = (st.st_mtime_ns, val)
+        return val
+    except OSError:
+        _MAX_BYTES_CACHE.pop(cfg_file, None)
+        return _DEFAULT_MAX_FILE_BYTES
+    except Exception:  # noqa: BLE001 — fail-open
+        return _DEFAULT_MAX_FILE_BYTES
 
 
 def _logs_dir(data_dir: str) -> str:
@@ -127,11 +145,7 @@ def log_event(
 
         ldir = ensure_dir_secure(_logs_dir(data_dir), 0o700)
         mkey = _month_key(now)
-        max_bytes = _DEFAULT_MAX_FILE_BYTES
-        try:
-            max_bytes = int(load_config(data_dir).get("telemetry", {}).get("max_file_bytes", _DEFAULT_MAX_FILE_BYTES))
-        except Exception:  # noqa: BLE001 — fail-open
-            max_bytes = _DEFAULT_MAX_FILE_BYTES
+        max_bytes = _get_max_log_bytes(data_dir)
         base_path = os.path.join(ldir, f"{_LOG_FILE_PREFIX}{mkey}{_LOG_FILE_SUFFIX}")
         lpath = base_path
         if os.path.isfile(base_path):
@@ -486,19 +500,23 @@ def collect_stats(
                         if has_split:
                             tot_row = con.execute(
                                 "SELECT COALESCE(SUM(surfaced_count), 0), COALESCE(SUM(hit_count), 0), "
-                                "COALESCE(SUM(recall_hit_count), 0), COALESCE(SUM(search_hit_count), 0) FROM memory_hits"
+                                "COALESCE(SUM(recall_hit_count), 0), COALESCE(SUM(search_hit_count), 0), "
+                                "COALESCE(SUM(MIN(recall_hit_count, surfaced_count)), 0) FROM memory_hits"
                             ).fetchone()
                             tot_surf = int(tot_row[0]) if tot_row else 0
                             tot_hits = int(tot_row[1]) if tot_row else 0
                             tot_recall_hits = int(tot_row[2]) if tot_row else 0
                             tot_search_hits = int(tot_row[3]) if tot_row else 0
+                            capped_adopted = int(tot_row[4]) if tot_row else 0
                         else:
                             tot_row = con.execute(
-                                "SELECT COALESCE(SUM(surfaced_count), 0), COALESCE(SUM(hit_count), 0) FROM memory_hits"
+                                "SELECT COALESCE(SUM(surfaced_count), 0), COALESCE(SUM(hit_count), 0), "
+                                "COALESCE(SUM(MIN(hit_count, surfaced_count)), 0) FROM memory_hits"
                             ).fetchone()
                             tot_surf = int(tot_row[0]) if tot_row else 0
                             tot_hits = int(tot_row[1]) if tot_row else 0
-                            tot_recall_hits = min(tot_hits, tot_surf)
+                            capped_adopted = int(tot_row[2]) if tot_row else 0
+                            tot_recall_hits = capped_adopted
                             tot_search_hits = max(0, tot_hits - tot_surf)
                         top_surf = [
                             {"id": str(r[0]), "surfaced": int(r[1]), "hits": int(r[2]), "title": clip_text(str(r[3]), 60)}
@@ -527,6 +545,7 @@ def collect_stats(
                         tot_surf = 0
                         tot_hits = int(tot_row[0]) if tot_row else 0
                         tot_search_hits = tot_hits
+                        capped_adopted = 0
                         top_surf = []
                         top_hits = [
                             {"id": str(r[0]), "hits": int(r[1]), "surfaced": 0, "title": clip_text(str(r[2]), 60)}
@@ -539,12 +558,14 @@ def collect_stats(
                                 """
                             ).fetchall()
                         ]
-                    adoption_rate = min(1.0, round(tot_recall_hits / tot_surf, 4)) if tot_surf > 0 else 0.0
+                    adoption_rate = min(1.0, round(capped_adopted / tot_surf, 4)) if tot_surf > 0 else 0.0
                     pinfo["memory_hits"] = {
+                        "window": "all_time",
                         "total_surfaced": tot_surf,
                         "total_get_hits": tot_hits,
                         "recall_hit_count": tot_recall_hits,
                         "search_hit_count": tot_search_hits,
+                        "adopted_unique_sum": capped_adopted,
                         "adoption_rate": adoption_rate,
                         "top_surfaced": top_surf,
                         "top_hits": top_hits,
@@ -555,6 +576,13 @@ def collect_stats(
 
     # Aggregate JSONL telemetry
     log_files = _list_log_files(data_dir, cutoff_ts)
+    all_log_files = _list_log_files(data_dir, 0)
+    total_log_bytes_all = 0
+    for _mk, af in all_log_files:
+        try:
+            total_log_bytes_all += os.path.getsize(af)
+        except OSError:
+            pass
     total_log_bytes = 0
     ev_by_comp: Counter[str] = Counter()
     error_count = 0
@@ -582,7 +610,7 @@ def collect_stats(
             ts = int(obj.get("ts") or 0)
             if ts and ts < cutoff_ts:
                 break
-            if target_pid and str(obj.get("project_id") or "") not in ("", target_pid):
+            if target_pid and str(obj.get("project_id") or "") != target_pid:
                 continue
             events_in_window += 1
             lvl = str(obj.get("level") or "info").lower()
@@ -655,18 +683,67 @@ def collect_stats(
             "log_files": {
                 "count": len(log_files),
                 "total_bytes": total_log_bytes,
+                "count_all": len(all_log_files),
+                "total_bytes_all": total_log_bytes_all,
             },
         },
     }
 
 
+def _evict_log_file(data_dir: str, ldir: str, fpath: str, name: str) -> tuple[bool, str | None]:
+    """Cross-platform safe trash chain (never direct unlink): safe-trash -> /usr/bin/trash -> gio trash -> trash-put -> .expired/."""
+    candidates: list[list[str]] = []
+    safe_trash = shutil.which("safe-trash") or os.path.expanduser("~/.local/bin/safe-trash")
+    if safe_trash and os.path.isfile(safe_trash) and os.access(safe_trash, os.X_OK):
+        candidates.append([safe_trash, fpath])
+    if os.path.isfile("/usr/bin/trash") and os.access("/usr/bin/trash", os.X_OK):
+        candidates.append(["/usr/bin/trash", fpath])
+    gio = shutil.which("gio")
+    if gio:
+        candidates.append([gio, "trash", fpath])
+    trash_put = shutil.which("trash-put")
+    if trash_put:
+        candidates.append([trash_put, fpath])
+
+    for cmd in candidates:
+        try:
+            proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+            if proc.returncode == 0:
+                return True, None
+        except OSError:
+            continue
+
+    exp_dir = ensure_dir_secure(os.path.join(ldir, ".expired"), 0o700)
+    dst = os.path.join(exp_dir, f"{name}.{int(time.time())}")
+    try:
+        os.replace(fpath, dst)
+        log_event(
+            data_dir,
+            "gc",
+            "log_prune",
+            level="warn",
+            outcome="quarantined_expired",
+            details={"file": name},
+        )
+        return False, f"{name}: quarantined_to_expired"
+    except OSError as exc:
+        log_event(
+            data_dir,
+            "gc",
+            "log_prune",
+            level="warn",
+            outcome="trash_deferred",
+            details={"file": name, "reason": str(exc)},
+        )
+        return False, f"{name}: trash_deferred"
+
+
 def prune_old_logs(data_dir: str, retain_days: int = 90) -> dict[str, Any]:
-    """Move JSONL log files older than `retain_days` to Trash via safe-trash (non-fatal)."""
+    """Move JSONL log files older than `retain_days` to Trash via safe cross-platform chain (never direct unlink)."""
     ldir = _logs_dir(data_dir)
     if not os.path.isdir(ldir):
         return {"pruned": 0, "warnings": []}
     cutoff_ts = int(time.time()) - max(7, int(retain_days)) * 86400
-    safe_trash = shutil.which("safe-trash") or os.path.expanduser("~/.local/bin/safe-trash")
     pruned = 0
     warnings: list[str] = []
     try:
@@ -683,30 +760,9 @@ def prune_old_logs(data_dir: str, retain_days: int = 90) -> dict[str, Any]:
         if end_ts is None or end_ts >= cutoff_ts:
             continue
         fpath = os.path.join(ldir, name)
-        if os.path.isfile(safe_trash) and os.access(safe_trash, os.X_OK):
-            proc = subprocess.run([safe_trash, fpath], text=True, capture_output=True, check=False)
-            if proc.returncode == 0:
-                pruned += 1
-            else:
-                msg = f"{name}: safe-trash exit={proc.returncode}"
-                warnings.append(msg)
-                log_event(
-                    data_dir,
-                    "gc",
-                    "log_prune",
-                    level="warn",
-                    outcome="trash_deferred",
-                    details={"file": name, "exit_code": proc.returncode},
-                )
-        else:
-            msg = f"{name}: safe-trash unavailable"
-            warnings.append(msg)
-            log_event(
-                data_dir,
-                "gc",
-                "log_prune",
-                level="warn",
-                outcome="trash_deferred",
-                details={"file": name, "reason": "safe-trash_unavailable"},
-            )
+        ok, warn = _evict_log_file(data_dir, ldir, fpath, name)
+        if ok:
+            pruned += 1
+        elif warn:
+            warnings.append(warn)
     return {"pruned": pruned, "warnings": warnings}

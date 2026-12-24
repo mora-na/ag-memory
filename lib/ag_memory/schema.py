@@ -1,4 +1,4 @@
-"""Single-source-of-truth SQLite DDL definitions and trigger helpers for ag-memory v4."""
+"""Single-source-of-truth SQLite DDL definitions and trigger helpers for ag-memory v5."""
 
 from __future__ import annotations
 
@@ -99,6 +99,12 @@ WAL_EVENTS_INDEX_STATE_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_wal_proj_state ON wal_events(project_id, processed_state, created_at ASC)"
 )
 WAL_EVENTS_INDEX_CONV_DDL = "CREATE INDEX IF NOT EXISTS idx_wal_conv ON wal_events(project_id, conversation_id, id ASC)"
+WAL_EVENTS_INDEX_STATE_ID_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_wal_proj_state_id ON wal_events(project_id, processed_state, id ASC)"
+)
+WAL_EVENTS_INDEX_CONV_STATE_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_wal_conv_state ON wal_events(project_id, conversation_id, processed_state, id ASC)"
+)
 
 WAL_EPISODES_TABLE_DDL = """
     CREATE TABLE IF NOT EXISTS wal_episodes (
@@ -321,6 +327,11 @@ V4_PROJECT_STATEMENTS: tuple[str, ...] = (
     NO_SELF_SUP_UPDATE_TRIGGER_DDL,
 )
 
+V5_PROJECT_STATEMENTS: tuple[str, ...] = (
+    WAL_EVENTS_INDEX_STATE_ID_DDL,
+    WAL_EVENTS_INDEX_CONV_STATE_DDL,
+)
+
 PROJECT_DDL_STATEMENTS: tuple[str, ...] = (
     SCHEMA_MIGRATIONS_DDL,
     WAL_EVENTS_TABLE_DDL,
@@ -339,6 +350,7 @@ PROJECT_DDL_STATEMENTS: tuple[str, ...] = (
     PIN_UPDATE_TRIGGER_DDL,
     PIN_DELETE_TRIGGER_DDL,
     *V4_PROJECT_STATEMENTS,
+    *V5_PROJECT_STATEMENTS,
 )
 
 
@@ -359,6 +371,14 @@ def drop_pin_triggers(con: sqlite3.Connection) -> None:
 def restore_pin_triggers(con: sqlite3.Connection) -> None:
     con.execute(PIN_UPDATE_TRIGGER_DDL)
     con.execute(PIN_DELETE_TRIGGER_DDL)
+
+
+def drop_mem_au_trigger(con: sqlite3.Connection) -> None:
+    con.execute("DROP TRIGGER IF EXISTS trg_mem_au;")
+
+
+def restore_mem_au_trigger(con: sqlite3.Connection) -> None:
+    con.execute(MEM_AU_TRIGGER_DDL)
 
 
 def drop_all_mem_and_wal_triggers(con: sqlite3.Connection) -> None:
@@ -384,8 +404,14 @@ def apply_v3_fts_and_staging_objects(con: sqlite3.Connection) -> None:
     try_create_fts5vocab(con)
     for stmt in V3_STAGING_STATEMENTS:
         con.execute(stmt)
+    con.execute("INSERT INTO wal_staging_fts(wal_staging_fts) VALUES('rebuild');")
 
 
 def apply_v4_project_objects(con: sqlite3.Connection) -> None:
     for stmt in V4_PROJECT_STATEMENTS:
+        con.execute(stmt)
+
+
+def apply_v5_project_objects(con: sqlite3.Connection) -> None:
+    for stmt in V5_PROJECT_STATEMENTS:
         con.execute(stmt)

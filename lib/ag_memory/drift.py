@@ -42,13 +42,16 @@ def check_memory_drift(
     *,
     allow_repo_fallback: bool = False,
     deadline: float | None = None,
+    skip_git_check: bool = False,
 ) -> str | None:
-    """Safely check path & symbol drift with deadline & timeout isolation; return None if unreachable/timed out."""
+    """Safely check path & symbol drift with secret exclusion, deadline & timeout isolation; return None if inconclusive."""
+    from .scrub import is_secret_path
+
     if deadline is not None and time.monotonic() >= deadline:
         return None
     if not root_path or not os.path.isdir(root_path):
         return None
-    if is_git:
+    if is_git and not skip_git_check:
         t_chk = _rem_timeout(deadline, 0.8)
         if t_chk is None:
             return None
@@ -58,11 +61,16 @@ def check_memory_drift(
 
     real_root = os.path.realpath(root_path)
     clean_paths = [normalize_rel_path(p, root_path) for p in paths if p and not p.startswith("-")]
-    clean_paths = [p for p in clean_paths if p]
+    clean_paths = [p for p in clean_paths if p and not is_secret_path(p, root_path=real_root)]
+    # If all referenced paths were secret files, never probe them as existence/symbol oracles
+    if paths and not clean_paths:
+        return None
     existing_targets: list[str] = []
     if clean_paths:
         for rel in clean_paths:
             full = real_root if rel == "." else os.path.realpath(os.path.join(real_root, rel))
+            if is_secret_path(full, root_path=real_root):
+                continue
             within_root = full == real_root or full.startswith(real_root.rstrip(os.sep) + os.sep)
             if within_root and (os.path.isfile(full) or os.path.isdir(full)):
                 existing_targets.append(full)
@@ -253,7 +261,8 @@ def tier0_sweep(
     try:
         rows = con_ro.execute(
             "SELECT id, scope_branch, pinned, drift_status, title, paths_json, symbols_json, base_sha, verified_sha, content_hash "
-            "FROM memories WHERE project_id = ? AND status = 'active'",
+            "FROM memories WHERE project_id = ? AND status = 'active' "
+            "ORDER BY verified_at ASC, pinned DESC",
             (ctx.project_id,),
         ).fetchall()
     finally:
@@ -266,6 +275,8 @@ def tier0_sweep(
     promotions_plan: list[tuple[str, str]] = []
     drift_plan: list[tuple[str, str]] = []
     pinned_alert_plan: list[tuple[str, str, str, list[str], list[str], str]] = []
+    pin_ok_ids: list[str] = []
+    ok_checked_ids: list[str] = []
     skipped_timeout = 0
     checked_count = 0
 
@@ -289,6 +300,7 @@ def tier0_sweep(
             if (
                 (not dirty_only)
                 and (not is_pin)
+                and (on_default or force)
                 and r_branch not in ("*", ctx.default_branch)
                 and ctx.is_git
                 and is_branch_memory_merged(
@@ -298,6 +310,7 @@ def tier0_sweep(
                     r["base_sha"],
                     r["verified_sha"],
                     paths,
+                    deadline=deadline,
                 )
             ):
                 promotions_plan.append((mem_id, str(r["content_hash"])))
@@ -313,6 +326,7 @@ def tier0_sweep(
                     r["verified_sha"],
                     allow_repo_fallback=allow_fallback,
                     deadline=deadline,
+                    skip_git_check=True,
                 )
                 if drift is None:
                     skipped_timeout += 1
@@ -321,8 +335,12 @@ def tier0_sweep(
                     if drift in ("path_missing", "symbol_missing"):
                         fp = f"{drift}:{r['verified_sha'] or ''}:{','.join(paths)}:{','.join(symbols)}"
                         pinned_alert_plan.append((mem_id, drift, str(r["title"]), paths, symbols, fp))
+                    elif drift == "ok":
+                        pin_ok_ids.append(mem_id)
                 elif drift != str(r["drift_status"]):
                     drift_plan.append((mem_id, drift))
+                else:
+                    ok_checked_ids.append(mem_id)
         except (OSError, subprocess.SubprocessError):
             skipped_timeout += 1
             continue
@@ -330,7 +348,7 @@ def tier0_sweep(
     promoted = 0
     drift_flagged = 0
     pinned_alerts = 0
-    if promotions_plan or drift_plan or pinned_alert_plan:
+    if promotions_plan or drift_plan or pinned_alert_plan or pin_ok_ids or ok_checked_ids:
         con = open_proj_rw(dbp)
         try:
             con.execute("BEGIN IMMEDIATE;")
@@ -375,6 +393,22 @@ def tier0_sweep(
                         (drift, now, mem_id),
                     )
 
+            for mem_id in ok_checked_ids:
+                con.execute(
+                    "UPDATE memories SET verified_at = ? "
+                    "WHERE id = ? AND status = 'active' AND pinned = 0",
+                    (now, mem_id),
+                )
+
+            for mem_id in pin_ok_ids:
+                # Auto-archive ONLY drift alerts emitted by tier0_sweep; never touch semantic contradiction conflicts
+                con.execute(
+                    "UPDATE memories SET status = 'archived', updated_at = ? "
+                    "WHERE project_id = ? AND status = 'conflict' AND supersedes_id = ? "
+                    "AND tags_json LIKE '%\"drift-alert\"%' AND why_context LIKE 'tier0_sweep detected %'",
+                    (now, ctx.project_id, mem_id),
+                )
+
             for mem_id, drift, title, paths, symbols, fp in pinned_alert_plan:
                 _, created = _upsert_conflict_alert(
                     con,
@@ -402,11 +436,11 @@ def tier0_sweep(
         finally:
             con.close()
 
-    # Do not poison last_sweep_sha on DETACHED HEAD where default-branch/'*' memories were skipped
+    # Do not poison last_sweep_sha on feature branches or DETACHED HEAD where default-branch/'*' memories were skipped
     is_detached = bool(ctx.is_git and ctx.branch.startswith("DETACHED:"))
     sweep_sha_update = (
         ctx.head_sha
-        if (ctx.is_git and ctx.head_sha and skipped_timeout == 0 and not is_detached)
+        if (ctx.is_git and ctx.head_sha and on_default and skipped_timeout == 0 and not is_detached)
         else None
     )
     sweep_at_update = now if (sweep_sha_update is not None or (not ctx.is_git and skipped_timeout == 0)) else None

@@ -6,10 +6,13 @@ import copy
 import json
 import math
 import os
+import re
 from typing import Any
 
 _IMMUTABLE_SECURITY_KEYS = frozenset({"security.scrubbing_enabled", "security.pinned_immutable"})
-_MCP_FORBIDDEN_CONFIG_KEYS = frozenset({"recall.semantic.allow_remote"})
+_MCP_FORBIDDEN_CONFIG_KEYS = frozenset({"recall.semantic.allow_remote", "recall.semantic.api_key_env"})
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_IANA_TZ_RE = re.compile(r"^[A-Za-z0-9_./+-]+$")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "plugin_lib_dir": "",
@@ -34,15 +37,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_recall_chars": 880,
         "max_pin_chars": 700,
         "reserve_staging_slot": True,
-        "dampen_min_surfaced": 8,
+        "dampen_min_surfaced": 15,
         "dampen_factor": 0.90,
         "dampen_decay_base": 0.90,
         "extra_stop_words": [],
         "semantic": {
             "enabled": False,
             "provider": "none",
-            "endpoint": "http://127.0.0.1:11434/api/embeddings",
+            "endpoint": "http://127.0.0.1:11434/api/embed",
             "model": "",
+            "api_key_env": "",
             "timeout_ms": 400,
             "blend_weight": 0.35,
             "allow_remote": False,
@@ -114,6 +118,7 @@ _STR_KEYS = frozenset(
         "recall.semantic.provider",
         "recall.semantic.endpoint",
         "recall.semantic.model",
+        "recall.semantic.api_key_env",
     }
 )
 _STR_LIST_KEYS = frozenset({"recall.extra_stop_words"})
@@ -240,6 +245,39 @@ def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
     return max(lo, min(hi, fv))
 
 
+def _is_valid_cron(val: str) -> bool:
+    parts = val.strip().split()
+    if len(parts) == 5:
+        return True
+    if len(parts) == 6 and parts[0].startswith("CRON_TZ="):
+        tz = parts[0][len("CRON_TZ=") :].strip()
+        if not tz or not _IANA_TZ_RE.match(tz):
+            return False
+        import contextlib
+        from zoneinfo import ZoneInfo
+
+        with contextlib.suppress(Exception):  # fallback to safe regex when tzdata absent
+            ZoneInfo(tz)
+        return True
+    return False
+
+
+def detect_local_timezone() -> str:
+    """Detect local IANA timezone name (macOS/Linux /etc/localtime -> TZ env -> UTC)."""
+    try:
+        real = os.path.realpath("/etc/localtime")
+        if "/zoneinfo/" in real:
+            tz = real.split("/zoneinfo/", 1)[1].strip()
+            if tz and _IANA_TZ_RE.match(tz):
+                return tz
+    except OSError:
+        pass
+    env_tz = (os.environ.get("TZ") or "").strip().lstrip(":")
+    if env_tz and _IANA_TZ_RE.match(env_tz) and "/" in env_tz:
+        return env_tz
+    return "UTC"
+
+
 def _normalize_section(prefix: str, src: dict[str, Any], dst: dict[str, Any]) -> None:
     # Preserve unknown keys for forward compatibility
     for k, v in src.items():
@@ -262,13 +300,16 @@ def _normalize_section(prefix: str, src: dict[str, Any], dst: dict[str, Any]) ->
             dst[key] = _clamp_float(val, lo_f, hi_f, float(def_val))
         elif dotted in _BOOL_KEYS:
             dst[key] = bool(val) if isinstance(val, bool) else bool(def_val)
-        elif dotted == "gc.cron" and isinstance(val, str) and len(val.strip().split()) == 5:
-            dst[key] = val.strip()
+        elif dotted == "gc.cron" and isinstance(val, str) and _is_valid_cron(val):
+            dst[key] = " ".join(val.strip().split())
         elif dotted == "recall.semantic.provider" and isinstance(val, str):
             pv = val.strip().lower()
             dst[key] = pv if pv in _VALID_SEMANTIC_PROVIDERS else str(def_val)
         elif dotted in ("recall.semantic.endpoint", "recall.semantic.model") and isinstance(val, str):
             dst[key] = val.strip()
+        elif dotted == "recall.semantic.api_key_env" and isinstance(val, str):
+            ev = val.strip()
+            dst[key] = ev if (ev == "" or _ENV_VAR_NAME_RE.match(ev)) else str(def_val)
         elif dotted == "gc.backoff_minutes":
             if isinstance(val, list) and val:
                 cleaned = [_clamp_int(x, 1, 1440, 30) for x in val[:6]]
@@ -366,8 +407,12 @@ def _parse_typed_value(dotted_key: str, raw_val: str) -> Any:
         raise ValueError(f"{dotted_key} must be a boolean")
     if dotted_key in _STR_KEYS:
         val = raw_val.strip()
-        if dotted_key == "gc.cron" and len(val.split()) != 5:
-            raise ValueError("gc.cron must be a 5-field cron expression")
+        if dotted_key == "gc.cron":
+            if not _is_valid_cron(val):
+                raise ValueError("gc.cron must be a 5-field cron expression or 'CRON_TZ=<IANA> <5-field>'")
+            return " ".join(val.split())
+        if dotted_key == "recall.semantic.api_key_env" and val and not _ENV_VAR_NAME_RE.match(val):
+            raise ValueError("recall.semantic.api_key_env must match ^[A-Z_][A-Z0-9_]*$ or be empty")
         if dotted_key == "recall.semantic.provider" and val.lower() not in _VALID_SEMANTIC_PROVIDERS:
             raise ValueError(f"recall.semantic.provider must be one of {sorted(_VALID_SEMANTIC_PROVIDERS)}")
         return val.lower() if dotted_key == "recall.semantic.provider" else val

@@ -1,4 +1,4 @@
-"""Public re-export facade for ag-memory v4 (private _ helpers removed)."""
+"""Public re-export facade for ag-memory v5 (private _ helpers removed)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ from .memory_crud import (
     normalize_default_branch_scopes,
     normalize_scope_branch,
     record_memory,
+    reindex_fts,
+    reindex_project_vectors,
     resolve_project_for_op,
     set_pin_state,
 )
@@ -41,6 +43,8 @@ __all__ = [
     "project_lock",
     "reclaim_expired_leases",
     "record_memory",
+    "reindex_fts",
+    "reindex_project_vectors",
     "resolve_conflict",
     "resolve_project_for_op",
     "set_pin_state",

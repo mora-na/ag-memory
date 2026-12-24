@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import ipaddress
 import json
 import math
+import os
+import re
+import socket
 import sqlite3
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -13,10 +19,87 @@ import urllib.request
 from typing import Any
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_CB_LOCK = threading.Lock()
+_CB_STATE: dict[tuple[str, str, str], tuple[int, float]] = {}
+_CB_FAIL_THRESHOLD = 3
+_CB_COOLDOWN_SEC = 120.0
 
 
-def validate_semantic_endpoint(endpoint: str, *, allow_remote: bool = False) -> tuple[bool, str]:
-    """Enforce http(s)-only scheme and localhost-only default to prevent SSRF / data exfiltration."""
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.URLError(f"redirect_blocked:{code}")
+
+
+def reset_circuit_breaker() -> None:
+    """Clear semantic embedding circuit-breaker state (primarily for tests)."""
+    with _CB_LOCK:
+        _CB_STATE.clear()
+
+
+def _unwrap_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    ip = ipaddress.ip_address(raw_ip)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _check_resolved_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, allow_remote: bool) -> tuple[bool, str]:
+    if not allow_remote:
+        if not ip.is_loopback:
+            return False, f"remote_ip_blocked:{ip}"
+        return True, ""
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        return False, f"disallowed_ip:{ip}"
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return False, f"disallowed_cgnat_ip:{ip}"
+    return True, ""
+
+
+def _resolve_and_check_host(host: str, port: int | None, allow_remote: bool) -> tuple[bool, str, bool]:
+    """Validate host IPs via DNS; return (ok, reason, all_loopback)."""
+    low_host = host.lower().strip("[]")
+    try:
+        ip = _unwrap_ip(low_host)
+        ok, reason = _check_resolved_ip(ip, allow_remote)
+        return ok, reason, ip.is_loopback
+    except ValueError:
+        pass
+
+    eff_port = int(port) if port else 443
+    try:
+        infos = socket.getaddrinfo(low_host, eff_port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        if low_host in _LOCAL_HOSTS:
+            return True, "", True
+        return False, f"dns_resolution_failed:{exc}", False
+    if not infos:
+        return False, "dns_empty", False
+
+    all_loopback = True
+    for info in infos:
+        sockaddr = info[4]
+        raw_addr = str(sockaddr[0])
+        try:
+            ip = _unwrap_ip(raw_addr)
+        except ValueError:
+            return False, f"invalid_resolved_ip:{raw_addr}", False
+        ok, reason = _check_resolved_ip(ip, allow_remote)
+        if not ok:
+            return False, reason, False
+        if not ip.is_loopback:
+            all_loopback = False
+    return True, "", all_loopback
+
+
+def validate_semantic_endpoint(
+    endpoint: str,
+    *,
+    allow_remote: bool = False,
+    resolve_dns: bool = True,
+) -> tuple[bool, str]:
+    """Enforce http(s)-only scheme, loopback-only default, and DNS IP SSRF protection."""
     raw = (endpoint or "").strip()
     if not raw:
         return False, "empty_endpoint"
@@ -26,8 +109,20 @@ def validate_semantic_endpoint(endpoint: str, *, allow_remote: bool = False) -> 
     host = (parsed.hostname or "").lower()
     if not host:
         return False, "missing_host"
-    if not allow_remote and host not in _LOCAL_HOSTS:
-        return False, f"remote_host_blocked:{host}"
+    try:
+        ip = _unwrap_ip(host.strip("[]"))
+    except ValueError:
+        if not allow_remote and host not in _LOCAL_HOSTS:
+            return False, f"remote_host_blocked:{host}"
+    else:
+        ok_ip, reason_ip = _check_resolved_ip(ip, allow_remote)
+        if not ok_ip:
+            return False, reason_ip
+        return True, ""
+    if resolve_dns:
+        ok, reason, _all_lo = _resolve_and_check_host(host, parsed.port, allow_remote)
+        if not ok:
+            return False, reason
     return True, ""
 
 
@@ -57,11 +152,30 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
     return max(-1.0, min(1.0, dot / (na * nb)))
 
 
+def _log_semantic_warn(data_dir: str, outcome: str, error: str, provider: str, model: str) -> None:
+    if not data_dir:
+        return
+    with contextlib.suppress(Exception):  # telemetry fail-open
+        from .telemetry import log_event
+
+        log_event(
+            data_dir,
+            "semantic",
+            "fetch_embedding",
+            level="warn",
+            outcome=outcome,
+            error=error,
+            details={"provider": provider, "model": model},
+        )
+
+
 def fetch_embedding(
     text: str,
     sem_cfg: dict[str, Any] | None,
+    *,
+    data_dir: str = "",
 ) -> list[float] | None:
-    """Fetch a single embedding vector over stdlib urllib with strict timeout & SSRF guard; fail-open to None."""
+    """Fetch a single embedding vector over stdlib urllib with strict timeout, no-redirect SSRF guard & circuit breaker."""
     if not sem_cfg or not bool(sem_cfg.get("enabled", False)):
         return None
     provider = str(sem_cfg.get("provider") or "none").strip().lower()
@@ -70,44 +184,87 @@ def fetch_embedding(
     endpoint = str(sem_cfg.get("endpoint") or "").strip()
     model = str(sem_cfg.get("model") or "").strip()
     allow_remote = bool(sem_cfg.get("allow_remote", False))
-    ok, _reason = validate_semantic_endpoint(endpoint, allow_remote=allow_remote)
-    if not ok:
+
+    cb_key = (provider, endpoint, model)
+    now_m = time.monotonic()
+    with _CB_LOCK:
+        fails, open_until = _CB_STATE.get(cb_key, (0, 0.0))
+        if open_until > now_m:
+            return None
+
+    parsed = urllib.parse.urlparse(endpoint)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        _log_semantic_warn(data_dir, "blocked", "invalid_endpoint", provider, model)
+        return None
+    if not allow_remote and host not in _LOCAL_HOSTS:
+        try:
+            if not _unwrap_ip(host.strip("[]")).is_loopback:
+                _log_semantic_warn(data_dir, "blocked", f"remote_host_blocked:{host}", provider, model)
+                return None
+        except ValueError:
+            _log_semantic_warn(data_dir, "blocked", f"remote_host_blocked:{host}", provider, model)
+            return None
+
+    ok_dns, dns_reason, all_loopback = _resolve_and_check_host(host, parsed.port, allow_remote)
+    if not ok_dns:
+        _log_semantic_warn(data_dir, "blocked", dns_reason, provider, model)
         return None
 
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    api_key_env = str(sem_cfg.get("api_key_env") or "").strip()
+    if api_key_env:
+        if not _ENV_VAR_RE.match(api_key_env):
+            _log_semantic_warn(data_dir, "blocked", "invalid_api_key_env", provider, model)
+            return None
+        if scheme == "http" and not all_loopback:
+            _log_semantic_warn(data_dir, "blocked", "refused_plaintext_api_key", provider, model)
+            return None
+        key_val = os.environ.get(api_key_env) or ""
+        if key_val:
+            headers["Authorization"] = f"Bearer {key_val}"
+
     timeout_sec = max(0.05, min(5.0, float(sem_cfg.get("timeout_ms") or 400) / 1000.0))
+    is_ollama_embed = provider == "ollama" and parsed.path.rstrip("/").endswith("/embed")
     if provider == "ollama":
-        payload = {"model": model, "prompt": text[:4000]}
+        payload = {"model": model, "input": text[:4000]} if is_ollama_embed else {"model": model, "prompt": text[:4000]}
     elif provider == "openai_compat":
         payload = {"model": model, "input": text[:4000]}
     else:
         return None
 
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        endpoint,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
     try:
-        host = (urllib.parse.urlparse(endpoint).hostname or "").lower()
-        opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            if host in _LOCAL_HOSTS
-            else urllib.request.build_opener()
-        )
+        if not allow_remote or all_loopback:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+        else:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
         with opener.open(req, timeout=timeout_sec) as resp:
             raw = resp.read(2 * 1024 * 1024)
         obj = json.loads(raw.decode("utf-8", errors="replace"))
         if provider == "ollama":
-            emb = obj.get("embedding")
+            if is_ollama_embed:
+                embs = obj.get("embeddings") or []
+                emb = embs[0] if (isinstance(embs, list) and embs and isinstance(embs[0], list)) else None
+            else:
+                emb = obj.get("embedding")
         else:
             data_arr = obj.get("data") or []
             emb = data_arr[0].get("embedding") if (isinstance(data_arr, list) and data_arr and isinstance(data_arr[0], dict)) else None
         if isinstance(emb, list) and emb and all(isinstance(v, (int, float)) for v in emb):
+            with _CB_LOCK:
+                _CB_STATE.pop(cb_key, None)
             return [float(v) for v in emb]
+        _log_semantic_warn(data_dir, "invalid_response", "missing_embedding_vector", provider, model)
         return None
-    except (OSError, ValueError, TypeError, urllib.error.URLError, TimeoutError):
+    except (OSError, ValueError, TypeError, urllib.error.URLError, TimeoutError) as exc:
+        with _CB_LOCK:
+            new_fails = fails + 1
+            new_open = (time.monotonic() + _CB_COOLDOWN_SEC) if new_fails >= _CB_FAIL_THRESHOLD else 0.0
+            _CB_STATE[cb_key] = (new_fails, new_open)
+        _log_semantic_warn(data_dir, "error", f"{type(exc).__name__}: {exc}", provider, model)
         return None
 
 

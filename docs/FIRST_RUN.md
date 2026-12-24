@@ -1,18 +1,24 @@
-# 首次运行与调优指南（First Run & Tuning — v4.0.0）
+# 首次运行与调优指南（First Run & Tuning — v5.0.0）
 
-## `config.json` v4 新增配置项
-
-除原有 `gc` / `recall` / `retention` / `security` 配置外，v4 新增并保留未知扩展键（保存时不再丢弃）：
+## `config.json` v5 配置要点
 
 ```json
 {
+  "gc": {
+    "cron": "0 */2 * * *"
+  },
   "recall": {
+    "min_cov_star": 0.30,
+    "min_score": 0.28,
+    "dampen_min_surfaced": 15,
+    "dampen_factor": 0.90,
     "dampen_decay_base": 0.90,
     "semantic": {
       "enabled": false,
       "provider": "none",
-      "endpoint": "http://127.0.0.1:11434/api/embeddings",
+      "endpoint": "http://127.0.0.1:11434/api/embed",
       "model": "",
+      "api_key_env": "",
       "timeout_ms": 400,
       "blend_weight": 0.35,
       "allow_remote": false
@@ -28,11 +34,17 @@
 }
 ```
 
-- **可选语义重排（默认关闭）**：仅允许 `http://`/`https://`，默认仅允许 `localhost`/`127.0.0.1`/`::1`；如需访问远端端点，须手动在 `config.json` 设置 `"allow_remote": true`（MCP 禁止修改）。
-- **漂移自愈**：持续漂移超过 `drift.auto_archive_days` 的非置顶 `L1_EPISODIC` 在 `gc_prune` 自动归档；`L2_SEMANTIC` 进入 `inspect(action="list_conflicts")` 队列待仲裁；`pinned = 1` 永不自动归档。
-- **日志分片**：单月日志达到 `telemetry.max_file_bytes`（默认 5 MB）自动切分为 `events-YYYY-MM-001.jsonl`。
+- **可选语义重排（默认关闭）**：
+  - 仅允许 `http://`/`https://`，禁用 3xx 重定向并做 DNS 解析后 IP 校验（默认仅允许 loopback）。
+  - Ollama 自动适配 `/api/embed`（`embeddings` 数组）与旧版 `/api/embeddings`（`embedding` 字段）。
+  - `api_key_env`（仅允许 `^[A-Z_][A-Z0-9_]*$`，MCP 禁止修改）用于 `openai_compat` 认证；拒绝通过明文 `http://` 向非环回主机发送密钥。
+  - 开启后可运行 `python3 -B ./bin/ag_memory_cli.py reindex-vectors --workspace .` 回填历史向量。
+- **漂移自愈与 `DRIFT-M-*` 仲裁**：
+  - 持续漂移超过 `drift.auto_archive_days` 的非置顶 `L1_EPISODIC` 在 `gc_prune` 自动归档；
+  - `L2_SEMANTIC` 以 `DRIFT-M-*` 出现在 `inspect(action="list_conflicts")`，可通过 `maintain(action="resolve_conflict", conflict_id="DRIFT-M-...", resolution_action="dismiss"|"relocate_scope"|"supersede")` 处理；
+  - `pinned = 1` 永不自动归档，其漂移告警在文件恢复 `ok` 后自动消警（不误伤语义冲突）。
 - **无损备份与恢复**：
   ```bash
-  python3 -B ./bin/ag_memory_cli.py export --workspace ~/path/to/repo --format json --output mem.json
-  python3 -B ./bin/ag_memory_cli.py import --workspace ~/path/to/repo --input mem.json --restore-pinned
+  python3 -B ./bin/ag_memory_cli.py export --workspace . --format json --output mem.json
+  python3 -B ./bin/ag_memory_cli.py import --workspace . --input mem.json --restore-pinned
   ```

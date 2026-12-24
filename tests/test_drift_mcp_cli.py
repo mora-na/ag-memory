@@ -159,7 +159,7 @@ class TestDriftMcpCli(unittest.TestCase):
                     proc.stdin.write(json.dumps(init_req) + "\n")
                     proc.stdin.flush()
                     init_resp = json.loads(proc.stdout.readline())
-                    self.assertEqual(init_resp["result"]["serverInfo"]["version"], "4.0.0")
+                    self.assertEqual(init_resp["result"]["serverInfo"]["version"], "5.0.0")
                     self.assertTrue(str(init_resp["result"].get("instructions") or "").strip())
 
                     get_req = {
@@ -274,6 +274,10 @@ class TestDriftMcpCli(unittest.TestCase):
             self.assertEqual(args[1], sys.executable)
             self.assertEqual(args[2], "-B")
             self.assertTrue(str(args[3]).endswith("ag_memory_gc_gate.py"))
+            self.assertEqual(args[4], "--data-dir")
+            self.assertEqual(args[5], os.path.realpath(data_dir))
+            self.assertTrue(str(args[0]).startswith("CRON_TZ="))
+            self.assertIn("read_only_paths", sc["sandbox"])
 
             src_sha = hashlib.sha256(Path(plugin_copy, "bin", "ag_memory_gc_gate.py").read_bytes()).hexdigest()
             dst_sha = hashlib.sha256(Path(data_dir, "bin", "ag_memory_gc_gate.py").read_bytes()).hexdigest()

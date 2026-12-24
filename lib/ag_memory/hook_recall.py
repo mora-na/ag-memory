@@ -29,41 +29,55 @@ def _fail_open(mode: str) -> None:
     sys.stdout.flush()
 
 
-def _transcript_lacks_user_input(transcript_path: str) -> bool:
+def _transcript_lacks_user_input(
+    transcript_path: str,
+    *,
+    require_explicit_subagent: bool = False,
+) -> bool:
     """Detect Antigravity subagents whose internal parentConversationId/trajectorySource were scrubbed.
 
-    Missing/empty transcripts on brand-new sessions default to False (main user session).
-    Only returns True when >=1 structured entries exist with no USER_INPUT/USER* source
-    AND at least one explicit non-user/subagent source marker is present.
+    Streams at most 32KB / 12 JSONL lines. When `require_explicit_subagent=True` (used when lastUserInput
+    is non-empty), only explicit SUBAGENT/SUBAGENT_INPUT/AGENT_API markers match so normal user sessions
+    with leading SYSTEM/CONTEXT_SUMMARY entries are never misclassified as subagents.
     """
     if not transcript_path or not os.path.isfile(transcript_path):
         return False
-    try:
-        with open(transcript_path, "rb") as fh:
-            head = fh.read(512 * 1024).decode("utf-8", errors="replace")
-    except OSError:
-        return False
     parsed = 0
     saw_explicit_non_user = False
-    for raw_line in head.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        parsed += 1
-        src = str(obj.get("source") or "").upper()
-        typ = str(obj.get("type") or "").upper()
-        if typ == "USER_INPUT" or src.startswith("USER"):
-            return False
-        if src in ("AGENT", "SUBAGENT", "SYSTEM", "TOOL", "AGENT_API") or "SUBAGENT" in src or typ == "SUBAGENT_INPUT":
-            saw_explicit_non_user = True
-        if parsed >= 12:
-            break
+    bytes_read = 0
+    try:
+        with open(transcript_path, "rb") as fh:
+            for raw_bytes in fh:
+                bytes_read += len(raw_bytes)
+                if bytes_read > 32768 and parsed > 0:
+                    break
+                line = raw_bytes.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                parsed += 1
+                src = str(obj.get("source") or "").upper()
+                typ = str(obj.get("type") or "").upper()
+                if typ == "USER_INPUT" or src.startswith("USER"):
+                    return False
+                if require_explicit_subagent:
+                    if "SUBAGENT" in src or typ == "SUBAGENT_INPUT" or src == "AGENT_API":
+                        saw_explicit_non_user = True
+                elif (
+                    src in ("AGENT", "SUBAGENT", "SYSTEM", "TOOL", "AGENT_API")
+                    or "SUBAGENT" in src
+                    or typ == "SUBAGENT_INPUT"
+                ):
+                    saw_explicit_non_user = True
+                if parsed >= 12:
+                    break
+    except OSError:
+        return False
     return parsed > 0 and saw_explicit_non_user
 
 
@@ -74,14 +88,19 @@ def _classify_isolation(payload: dict[str, Any]) -> tuple[bool, bool, bool]:
     last_in = str(payload.get("lastUserInput") or "")
     transcript_path = str(payload.get("transcriptPath") or "")
 
-    is_gc = ("[AG-MEMORY-GC]" in last_in) or traj.endswith("AGENT_API")
+    # Match [AG-MEMORY-GC] strictly at prompt start so discussing it in normal chat never kills the session
+    is_gc = last_in.lstrip().startswith("[AG-MEMORY-GC]") or traj.endswith("AGENT_API")
     is_structural_gate = (
         is_gc
         or bool(parent_id)
         or traj.endswith("SUBAGENT")
         or last_in.lstrip().startswith(_GATE_PREFIXES)
     )
-    is_subagent = is_structural_gate or ((not last_in.strip()) and _transcript_lacks_user_input(transcript_path))
+    has_nonempty_input = bool(last_in.strip())
+    is_subagent = is_structural_gate or _transcript_lacks_user_input(
+        transcript_path,
+        require_explicit_subagent=has_nonempty_input,
+    )
     return is_gc, is_structural_gate, is_subagent
 
 
@@ -273,8 +292,10 @@ def _format_recall_cards(
     chosen_staging: list[dict[str, Any]],
     avail: int,
     escape_card_field: Any,
+    *,
+    multi_root: bool = False,
 ) -> list[str]:
-    """Format formal and staging recall cards, adding short summary hints when budget permits."""
+    """Format formal and staging recall cards, adding [slug] in multi-root sessions and summary hints when budget permits."""
     formal_bases: list[str] = []
     formal_summaries: list[str] = []
     for h in chosen_formal:
@@ -283,14 +304,16 @@ def _format_recall_cards(
         hkind = escape_card_field(str(h["kind"]), 20)
         hbranch = escape_card_field(str(h["scope_branch"]), 32)
         htitle = escape_card_field(str(h["title"]), 120)
-        formal_bases.append(f"- [{hid} | {hkind} | {hbranch} | {dt}] {htitle}")
+        slug_pfx = f"[{escape_card_field(str(h.get('_slug') or ''), 20)}] " if (multi_root and h.get("_slug")) else ""
+        formal_bases.append(f"- {slug_pfx}[{hid} | {hkind} | {hbranch} | {dt}] {htitle}")
         formal_summaries.append(escape_card_field(str(h.get("summary") or ""), 90))
 
     staging_lines: list[str] = []
     for st in chosen_staging:
         sid = str(st["_sid"])
         ssumm = escape_card_field(str(st["summary"]), 140)
-        staging_lines.append(f"- [{sid} | recent-uncompacted] {ssumm}")
+        slug_pfx = f"[{escape_card_field(str(st.get('_slug') or ''), 20)}] " if (multi_root and st.get("_slug")) else ""
+        staging_lines.append(f"- {slug_pfx}[{sid} | recent-uncompacted] {ssumm}")
 
     all_base = formal_bases + staging_lines
     if not all_base:
@@ -343,6 +366,7 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
         clip_escaped_safe,
         escape_card_field,
         gitleaks_clean,
+        might_contain_secret,
         scrub_text,
     )
 
@@ -441,9 +465,12 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
                 dampen_decay_base=float(cfg["recall"].get("dampen_decay_base", dampen_factor)),
                 extra_stop_words=extra_sw,
                 semantic_config=cfg["recall"].get("semantic"),
+                data_dir=data_dir,
             )
             for h in hits:
-                if h["cov_star"] >= min_cov_star and h["score"] >= min_score and h["id"] not in surfaced_ids:
+                lex_ok = h["cov_star"] >= min_cov_star and h["score"] >= min_score
+                sem_ok = float(h.get("semantic_score") or 0.0) >= 0.62 and h["score"] >= min_score
+                if (lex_ok or sem_ok) and h["id"] not in surfaced_ids:
                     h["_slug"] = ctx.slug
                     h["_dbp"] = dbp
                     all_formal.append(h)
@@ -453,14 +480,15 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
                 ctx.project_id,
                 ctx.branch,
                 query=last_in,
-                paths=scope_paths,
                 limit=2,
                 extra_stop_words=extra_sw,
                 default_branch=ctx.default_branch,
+                exclude_conversation_id=conv_id,
+                workspace_scope_prefix=ctx.rel_prefix or "",
             )
             for st in stg:
                 sid = f"WAL-{st['wal_id']}"
-                if sid not in surfaced_ids:
+                if float(st.get("cov_star") or 0.0) >= 0.25 and sid not in surfaced_ids:
                     st["_sid"] = sid
                     st["_pid"] = ctx.project_id
                     st["_slug"] = ctx.slug
@@ -476,7 +504,7 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
             seen_card_ids.add(h["id"])
             dedup_formal.append(h)
 
-    all_staging.sort(key=lambda x: (x.get("cov_star", 0.0), x["created_at"]), reverse=True)
+    all_staging.sort(key=lambda x: (x.get("score", 0.0), x["created_at"]), reverse=True)
     dedup_staging: list[dict[str, Any]] = []
     for st in all_staging:
         sid = str(st["_sid"])
@@ -508,8 +536,8 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
         record_surfaced_nonblocking(dbp_key, mids)
 
     user_why = scrub_text(last_in, 600)
-    if user_why:
-        ok_why, _ = gitleaks_clean(user_why)
+    if user_why and might_contain_secret(user_why):
+        ok_why, _ = gitleaks_clean(user_why, timeout=0.5)
         if not ok_why:
             user_why = ""
     merged_ids = (surfaced_ids + new_ids)[-40:]
@@ -548,7 +576,13 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
     )
     suffix = "\n</ag-memory-recall>"
     avail = max(0, max_recall_chars - len(prefix) - len(suffix))
-    cards = _format_recall_cards(chosen_formal, chosen_staging, avail, escape_card_field)
+    cards = _format_recall_cards(
+        chosen_formal,
+        chosen_staging,
+        avail,
+        escape_card_field,
+        multi_root=len(seen_pids) > 1,
+    )
     body = clip_escaped_safe("\n".join(cards), avail)
     msg = f"{prefix}{body}{suffix}"
     sys.stdout.write(

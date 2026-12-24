@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -17,12 +18,6 @@ from .hook_recall import (
     _workspace_list,
 )
 
-_GATE_PREFIXES = (
-    "GOAL: Try to falsify",
-    "GOAL: Independently decide whether each frozen AC",
-    "WORKER (run_workflow,",
-    "[plan review]",
-)
 
 def _subagent_has_file_edits(data_dir: str, project_id: str, conv_id: str) -> bool:
     from ag_memory.db import find_project_db_by_id, open_proj_ro
@@ -89,7 +84,7 @@ def _append_wal(
     now = int(time.time())
     base_sha: str | None = None
     if ctx.is_git and event_type in ("plan_why", "turn_stop"):
-        base_sha, _ = compute_verified_binding(ctx.root_path, ctx.default_branch, target_paths, True)
+        base_sha, _ = compute_verified_binding(ctx.root_path, ctx.default_branch, target_paths, True, need_verified=False)
 
     bump_edit_seq = event_type in ("user_why", "plan_why", "file_edit", "cmd_fail", "cmd_fix")
     con = open_proj_rw(dbp)
@@ -181,16 +176,16 @@ def _extract_transcript_failure(obj: dict[str, Any], ec: int) -> str:
     return msg
 
 
-def _read_cmd_exit_from_transcript(transcript_path: str, step_idx: int | None = None) -> str | None:
-    """Read structured integer exit_code from transcript JSONL with dynamic window expansion."""
-    if not transcript_path or not os.path.isfile(transcript_path):
-        return None
+def _inspect_cmd_exit_from_transcript(transcript_path: str, step_idx: int | None = None) -> tuple[str, str | None]:
+    """Inspect structured exit_code in transcript JSONL; return ('found'|'missing', fail_msg_or_None)."""
+    if not transcript_path or not os.path.isfile(transcript_path) or step_idx is None:
+        return "missing", None
     try:
         sz = os.path.getsize(transcript_path)
     except OSError:
-        return None
+        return "missing", None
     if sz <= 0:
-        return None
+        return "missing", None
 
     for window in (65536, 262144, 1048576, 4194304):
         start = max(0, sz - window)
@@ -199,7 +194,7 @@ def _read_cmd_exit_from_transcript(transcript_path: str, step_idx: int | None = 
                 fh.seek(start)
                 chunk = fh.read().decode("utf-8", errors="replace")
         except OSError:
-            return None
+            return "missing", None
         lines = [ln for ln in chunk.splitlines() if ln.strip()]
         if start > 0:
             if len(lines) <= 1:
@@ -215,33 +210,264 @@ def _read_cmd_exit_from_transcript(transcript_path: str, step_idx: int | None = 
             if isinstance(obj, dict):
                 parsed_objs.append(obj)
 
-        if step_idx is not None:
-            min_seen: int | None = None
-            for obj in parsed_objs:
-                si = obj.get("step_index")
-                if si is None:
-                    si = obj.get("stepIndex")
-                if isinstance(si, int) and not isinstance(si, bool):
-                    min_seen = si if min_seen is None else min(min_seen, si)
-                    if si == step_idx:
-                        ec = obj.get("exit_code")
-                        if isinstance(ec, int) and not isinstance(ec, bool):
-                            return None if ec == 0 else _extract_transcript_failure(obj, ec)
-                        m = re.search(r"Command exited with code (\d+)", str(obj.get("content") or "")[:400])
-                        if m:
-                            code_num = int(m.group(1))
-                            return None if code_num == 0 else _extract_transcript_failure(obj, code_num)
-                        return None
-            if start > 0 and (min_seen is None or min_seen > step_idx):
-                continue
-            return None
-
+        min_seen: int | None = None
+        saw_step_match = False
+        saw_done_no_code = False
         for obj in parsed_objs:
-            ec = obj.get("exit_code")
-            if isinstance(ec, int) and not isinstance(ec, bool):
-                return None if ec == 0 else _extract_transcript_failure(obj, ec)
-        return None
-    return None
+            si = obj.get("step_index")
+            if si is None:
+                si = obj.get("stepIndex")
+            if isinstance(si, int) and not isinstance(si, bool):
+                min_seen = si if min_seen is None else min(min_seen, si)
+                if si == step_idx:
+                    saw_step_match = True
+                    ec = obj.get("exitCode") if "exitCode" in obj else obj.get("exit_code")
+                    if isinstance(ec, int) and not isinstance(ec, bool):
+                        return "found", (None if ec == 0 else _extract_transcript_failure(obj, ec))
+                    m = re.search(r"Command exited with code (\d+)", str(obj.get("content") or "")[:400])
+                    if m:
+                        code_num = int(m.group(1))
+                        return "found", (None if code_num == 0 else _extract_transcript_failure(obj, code_num))
+                    if str(obj.get("status") or "").upper() == "DONE":
+                        saw_done_no_code = True
+        if saw_step_match:
+            return ("found", None) if saw_done_no_code else ("missing", None)
+        if start > 0 and (min_seen is None or min_seen > step_idx):
+            continue
+        return "missing", None
+    return "missing", None
+
+
+def _read_cmd_exit_from_transcript(transcript_path: str, step_idx: int | None = None) -> str | None:
+    """Read structured integer exit_code from transcript JSONL with dynamic window expansion."""
+    _state, fail_msg = _inspect_cmd_exit_from_transcript(transcript_path, step_idx)
+    return fail_msg
+
+
+_PENDING_CMD_TTL_SEC = 600
+_PENDING_CMD_MAX_CONVS = 32
+_PENDING_CMD_MAX_PER_CONV = 16
+
+
+def _pending_cmd_paths(data_dir: str) -> tuple[str, str]:
+    return (
+        os.path.join(data_dir, "pending_cmds.json"),
+        os.path.join(data_dir, "pending_cmds.lock"),
+    )
+
+
+def _load_pending_cmds(qpath: str) -> dict[str, list[dict[str, Any]]]:
+    try:
+        with open(qpath, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            return {str(k): v for k, v in raw.items() if isinstance(v, list)}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _save_pending_cmds(qpath: str, data: dict[str, list[dict[str, Any]]]) -> None:
+    from ag_memory.config import open_file_secure
+
+    os.makedirs(os.path.dirname(qpath), mode=0o700, exist_ok=True)
+    tmp_path = f"{qpath}.tmp"
+    encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    fd = open_file_secure(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(encoded)
+            fh.flush()
+    except OSError:
+        return
+    os.replace(tmp_path, qpath)
+
+
+def _prune_pending_cmds(data: dict[str, list[dict[str, Any]]], now: int) -> bool:
+    changed = False
+    for k in list(data.keys()):
+        fresh = [
+            e
+            for e in data[k]
+            if isinstance(e, dict) and (now - int(e.get("ts") or 0)) <= _PENDING_CMD_TTL_SEC
+        ]
+        if len(fresh) != len(data[k]):
+            changed = True
+        if fresh:
+            data[k] = fresh[-_PENDING_CMD_MAX_PER_CONV:]
+        else:
+            data.pop(k, None)
+            changed = True
+    if len(data) > _PENDING_CMD_MAX_CONVS:
+        oldest_first = sorted(
+            data.keys(),
+            key=lambda k: max((int(e.get("ts") or 0) for e in data[k]), default=0),
+        )
+        for old_k in oldest_first[: len(data) - _PENDING_CMD_MAX_CONVS]:
+            data.pop(old_k, None)
+            changed = True
+    return changed
+
+
+def _enqueue_pending_cmd(data_dir: str, chash: str, entry: dict[str, Any]) -> None:
+    from ag_memory.config import open_file_secure
+
+    qpath, lock_path = _pending_cmd_paths(data_dir)
+    os.makedirs(data_dir, mode=0o700, exist_ok=True)
+    lfd = open_file_secure(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        now = int(time.time())
+        data = _load_pending_cmds(qpath)
+        _prune_pending_cmds(data, now)
+        lst = data.setdefault(chash, [])
+        step_idx = int(entry.get("step_idx") or -1)
+        lst = [e for e in lst if int(e.get("step_idx") or -2) != step_idx]
+        lst.append(entry)
+        data[chash] = lst[-_PENDING_CMD_MAX_PER_CONV:]
+        if len(data) > _PENDING_CMD_MAX_CONVS:
+            _prune_pending_cmds(data, now)
+        _save_pending_cmds(qpath, data)
+    except OSError:
+        pass
+    finally:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lfd)
+
+
+def _apply_cmd_outcome(
+    data_dir: str,
+    ctx: Any,
+    conv_id: str,
+    chash: str,
+    cat: str,
+    skel: str,
+    fail_msg: str,
+) -> tuple[str, bool]:
+    from ag_memory.db import open_registry_rw
+    from ag_memory.scrub import gitleaks_clean, scrub_text
+
+    reg = open_registry_rw(data_dir)
+    prev_fail = ""
+    try:
+        srow = reg.execute("SELECT last_failed_cat FROM session_seen WHERE conv_hash = ?", (chash,)).fetchone()
+        if srow is not None:
+            prev_fail = str(srow["last_failed_cat"] or "")
+        if fail_msg:
+            reg.execute("BEGIN IMMEDIATE;")
+            reg.execute(
+                """
+                INSERT INTO session_seen(conv_hash, project_id, is_isolated_gate, surfaced_ids_json, user_why, user_why_flushed, last_failed_cat, updated_at)
+                VALUES (?, ?, 0, '[]', '', 0, ?, ?)
+                ON CONFLICT(conv_hash) DO UPDATE SET last_failed_cat = excluded.last_failed_cat, updated_at = excluded.updated_at
+                """,
+                (chash, ctx.project_id, cat, int(time.time())),
+            )
+            reg.execute("COMMIT;")
+        elif prev_fail == cat:
+            reg.execute("BEGIN IMMEDIATE;")
+            reg.execute("UPDATE session_seen SET last_failed_cat = '', updated_at = ? WHERE conv_hash = ?", (int(time.time()), chash))
+            reg.execute("COMMIT;")
+    finally:
+        reg.close()
+
+    if fail_msg:
+        user_why_pending = _atomic_flush_user_why(data_dir, chash, ctx.project_id, int(time.time()))
+        if user_why_pending:
+            _append_wal(data_dir, ctx, conv_id, "user_why", "run_command", [], {"why": user_why_pending})
+        err_snip = scrub_text(fail_msg, 400)
+        if err_snip:
+            ok_err, _ = gitleaks_clean(err_snip)
+            if not ok_err:
+                err_snip = "[REDACTED_ERROR]"
+        _append_wal(data_dir, ctx, conv_id, "cmd_fail", "run_command", [], {"cat": cat, "cmd": skel, "err": err_snip})
+        return "cmd_fail", bool(user_why_pending)
+    if prev_fail == cat:
+        _append_wal(data_dir, ctx, conv_id, "cmd_fix", "run_command", [], {"cat": cat, "cmd": skel, "ok": True})
+        return "cmd_fix", False
+    return "cmd_ok", False
+
+
+def _reconcile_pending_cmds(data_dir: str, conv_id: str, chash: str, transcript_path: str) -> None:
+    """Resolve deferred run_command entries once Antigravity flushes exit_code to transcript.jsonl."""
+    qpath, lock_path = _pending_cmd_paths(data_dir)
+    if not os.path.isfile(qpath):
+        return
+    from ag_memory.config import open_file_secure
+
+    resolved: list[tuple[int, dict[str, Any], str | None]] = []
+    lfd = open_file_secure(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        now = int(time.time())
+        data = _load_pending_cmds(qpath)
+        changed = _prune_pending_cmds(data, now)
+        cur_list = data.get(chash, [])
+        if cur_list:
+            remaining: list[dict[str, Any]] = []
+            for e in cur_list:
+                tp = str(e.get("transcript_path") or transcript_path)
+                si_raw = e.get("step_idx")
+                si = int(si_raw) if (isinstance(si_raw, int) and not isinstance(si_raw, bool)) else None
+                state, fail_msg = _inspect_cmd_exit_from_transcript(tp, si)
+                if state == "found":
+                    resolved.append((si or 0, e, fail_msg))
+                    changed = True
+                else:
+                    remaining.append(e)
+            if remaining:
+                data[chash] = remaining[-_PENDING_CMD_MAX_PER_CONV:]
+            else:
+                data.pop(chash, None)
+        if changed:
+            _save_pending_cmds(qpath, data)
+    except OSError:
+        return
+    finally:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lfd)
+
+    if not resolved:
+        return
+
+    from ag_memory.db import open_registry_ro
+    from ag_memory.git_ctx import register_or_resolve_project, resolve_workspace
+    from ag_memory.telemetry import log_event
+
+    resolved.sort(key=lambda item: item[0])
+    for step_idx, entry, fail_msg in resolved:
+        ws = str(entry.get("ws") or entry.get("root_path") or "")
+        cat = str(entry.get("cat") or "")
+        skel = str(entry.get("skel") or "")
+        if not ws or not cat:
+            continue
+        ctx = resolve_workspace(ws, ws)
+        if ctx is None:
+            continue
+        reg_ro = open_registry_ro(data_dir)
+        if reg_ro is not None:
+            try:
+                ctx = register_or_resolve_project(reg_ro, ctx, create=False)
+            finally:
+                reg_ro.close()
+        outcome, flushed_why = _apply_cmd_outcome(data_dir, ctx, conv_id, chash, cat, skel, fail_msg or "")
+        if outcome in ("cmd_fail", "cmd_fix"):
+            log_event(
+                data_dir,
+                "hook:post-tool-use",
+                "cmd-reconciled",
+                outcome=outcome,
+                project_id=ctx.project_id,
+                slug=ctx.slug,
+                conv_hash=chash,
+                details={"cat": cat, "step_idx": step_idx, "flushed_why": flushed_why},
+            )
 
 
 def _append_or_dedup_file_edit(
@@ -366,13 +592,15 @@ def _handle_post_tool_use(payload: dict[str, Any], data_dir: str) -> dict[str, A
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "")
     args = tool_call.get("args") or {}
-    err = str(payload.get("error") or payload.get("stderr") or "")
+    err = str(payload.get("error") or "")
     conv_id = str(payload.get("conversationId") or "unknown")
     chash = _conv_hash(conv_id)
     parent_id = str(payload.get("parentConversationId") or "")
     parent_chash = _conv_hash(parent_id) if parent_id else ""
     ws_list = _workspace_list(payload)
     fallback_ws = ws_list[0] if ws_list else ""
+    transcript_path = str(payload.get("transcriptPath") or "")
+    _reconcile_pending_cmds(data_dir, conv_id, chash, transcript_path)
 
     if tool_name == "exit_plan_mode":
         from ag_memory.db import open_registry_ro
@@ -468,13 +696,9 @@ def _handle_post_tool_use(payload: dict[str, Any], data_dir: str) -> dict[str, A
         }
 
     if tool_name == "run_command":
-        from ag_memory.db import open_registry_ro, open_registry_rw
+        from ag_memory.db import open_registry_ro
         from ag_memory.git_ctx import register_or_resolve_project, resolve_workspace
-        from ag_memory.scrub import (
-            gitleaks_clean,
-            sanitize_command_skeleton,
-            scrub_text,
-        )
+        from ag_memory.scrub import sanitize_command_skeleton
 
         cmd = str(args.get("CommandLine") or "")
         cat, skel = sanitize_command_skeleton(cmd)
@@ -499,56 +723,46 @@ def _handle_post_tool_use(payload: dict[str, Any], data_dir: str) -> dict[str, A
 
         raw_si = payload.get("stepIdx") if payload.get("stepIdx") is not None else payload.get("stepIndex")
         step_idx = int(raw_si) if (isinstance(raw_si, int) and not isinstance(raw_si, bool)) else None
-        fail_msg = err or (_read_cmd_exit_from_transcript(str(payload.get("transcriptPath") or ""), step_idx) or "")
-
-        reg = open_registry_rw(data_dir)
-        prev_fail = ""
-        try:
-            srow = reg.execute("SELECT last_failed_cat FROM session_seen WHERE conv_hash = ?", (chash,)).fetchone()
-            if srow is not None:
-                prev_fail = str(srow["last_failed_cat"] or "")
-            if fail_msg:
-                reg.execute("BEGIN IMMEDIATE;")
-                reg.execute(
-                    """
-                    INSERT INTO session_seen(conv_hash, project_id, is_isolated_gate, surfaced_ids_json, user_why, user_why_flushed, last_failed_cat, updated_at)
-                    VALUES (?, ?, 0, '[]', '', 0, ?, ?)
-                    ON CONFLICT(conv_hash) DO UPDATE SET last_failed_cat = excluded.last_failed_cat, updated_at = excluded.updated_at
-                    """,
-                    (chash, ctx.project_id, cat, int(time.time())),
+        if not err and step_idx is not None and transcript_path and os.path.isfile(transcript_path):
+            t_state, t_fail = _inspect_cmd_exit_from_transcript(transcript_path, step_idx)
+            if t_state == "missing":
+                _enqueue_pending_cmd(
+                    data_dir,
+                    chash,
+                    {
+                        "step_idx": step_idx,
+                        "cat": cat,
+                        "skel": skel,
+                        "ws": fallback_ws or ctx.root_path,
+                        "root_path": ctx.root_path,
+                        "transcript_path": transcript_path,
+                        "ts": int(time.time()),
+                    },
                 )
-                reg.execute("COMMIT;")
-            elif prev_fail == cat:
-                reg.execute("BEGIN IMMEDIATE;")
-                reg.execute("UPDATE session_seen SET last_failed_cat = '', updated_at = ? WHERE conv_hash = ?", (int(time.time()), chash))
-                reg.execute("COMMIT;")
-        finally:
-            reg.close()
+                sys.stdout.write("{}\n")
+                return {
+                    "outcome": "cmd_deferred",
+                    "project_id": ctx.project_id,
+                    "slug": ctx.slug,
+                    "conv_hash": chash,
+                    "details": {"tool": tool_name, "cat": cat, "step_idx": step_idx},
+                }
+            fail_msg = t_fail or ""
+        else:
+            fail_msg = err or (_read_cmd_exit_from_transcript(transcript_path, step_idx) or "")
 
-        if fail_msg:
-            user_why_pending = _atomic_flush_user_why(data_dir, chash, ctx.project_id, int(time.time()))
-            if user_why_pending:
-                _append_wal(data_dir, ctx, conv_id, "user_why", tool_name, [], {"why": user_why_pending})
-            err_snip = scrub_text(fail_msg, 400)
-            if err_snip:
-                ok_err, _ = gitleaks_clean(err_snip)
-                if not ok_err:
-                    err_snip = "[REDACTED_ERROR]"
-            _append_wal(data_dir, ctx, conv_id, "cmd_fail", tool_name, [], {"cat": cat, "cmd": skel, "err": err_snip})
-            sys.stdout.write("{}\n")
-            return {
-                "outcome": "cmd_fail",
-                "project_id": ctx.project_id,
-                "slug": ctx.slug,
-                "conv_hash": chash,
-                "details": {"tool": tool_name, "cat": cat, "flushed_why": bool(user_why_pending)},
-            }
-        if prev_fail == cat:
-            _append_wal(data_dir, ctx, conv_id, "cmd_fix", tool_name, [], {"cat": cat, "cmd": skel, "ok": True})
-            sys.stdout.write("{}\n")
-            return {"outcome": "cmd_fix", "project_id": ctx.project_id, "slug": ctx.slug, "conv_hash": chash, "details": {"tool": tool_name, "cat": cat}}
+        cmd_outcome, flushed_why = _apply_cmd_outcome(data_dir, ctx, conv_id, chash, cat, skel, fail_msg)
         sys.stdout.write("{}\n")
-        return {"outcome": "cmd_ok", "project_id": ctx.project_id, "slug": ctx.slug, "conv_hash": chash, "details": {"tool": tool_name, "cat": cat}}
+        details: dict[str, Any] = {"tool": tool_name, "cat": cat}
+        if cmd_outcome == "cmd_fail":
+            details["flushed_why"] = flushed_why
+        return {
+            "outcome": cmd_outcome,
+            "project_id": ctx.project_id,
+            "slug": ctx.slug,
+            "conv_hash": chash,
+            "details": details,
+        }
 
     sys.stdout.write("{}\n")
     return {"outcome": "ignored_tool", "conv_hash": chash, "details": {"tool": tool_name}}
@@ -590,7 +804,7 @@ def _upsert_turn_stop(data_dir: str, ctx: Any, conv_id: str, touched_paths: list
     now = int(time.time())
     base_sha: str | None = None
     if ctx.is_git:
-        base_sha, _ = compute_verified_binding(ctx.root_path, ctx.default_branch, safe_paths, True)
+        base_sha, _ = compute_verified_binding(ctx.root_path, ctx.default_branch, safe_paths, True, need_verified=False)
 
     con = open_proj_rw(dbp)
     try:
@@ -687,11 +901,20 @@ def _handle_stop(payload: dict[str, Any], data_dir: str) -> dict[str, Any]:
         sys.stdout.write('{"decision":"allow"}\n')
         return {"outcome": "isolated", "skip_log": True}
 
+    term_reason = str(payload.get("terminationReason") or "").upper()
+    if term_reason in ("USER_CANCELED", "ERROR") or bool(payload.get("continuationActive", False)):
+        sys.stdout.write('{"decision":"allow"}\n')
+        return {
+            "outcome": "skipped_termination",
+            "details": {"reason": term_reason or "continuation_active"},
+        }
+
     from ag_memory.db import find_project_db_by_id, open_proj_ro, open_registry_ro
     from ag_memory.git_ctx import register_or_resolve_project, resolve_workspace
 
     conv_id = str(payload.get("conversationId") or "unknown")
     chash = _conv_hash(conv_id)
+    _reconcile_pending_cmds(data_dir, conv_id, chash, str(payload.get("transcriptPath") or ""))
     ws_list = _workspace_list(payload)
     seen_pids: set[str] = set()
     emitted = 0

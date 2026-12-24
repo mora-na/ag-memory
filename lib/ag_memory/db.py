@@ -1,4 +1,4 @@
-"""Per-project SQLite WAL+FTS5 v4 engine, version guards, hardware-locked authorizer, and hit buffer."""
+"""Per-project SQLite WAL+FTS5 v5 engine, version guards, hardware-locked authorizer, and hit buffer."""
 
 from __future__ import annotations
 
@@ -140,8 +140,12 @@ def _rw_authorizer(
     if action in _RW_DENY_ACTIONS:
         return sqlite3.SQLITE_DENY
     if action == sqlite3.SQLITE_PRAGMA:
-        if arg1 and arg1.lower() in _RW_OK_PRAGMAS:
-            return sqlite3.SQLITE_OK
+        if arg1:
+            p_name = arg1.lower()
+            if p_name == "user_version":
+                return sqlite3.SQLITE_OK if arg2 is None else sqlite3.SQLITE_DENY
+            if p_name in _RW_OK_PRAGMAS:
+                return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
     if action in _WRITE_ACTIONS and arg1 and arg1.lower() in _SCHEMA_TABLES:
         return sqlite3.SQLITE_DENY
@@ -187,7 +191,7 @@ def _init_fresh_registry_schema(con: sqlite3.Connection) -> None:
             for stmt in REGISTRY_DDL_STATEMENTS:
                 con.execute(stmt)
             con.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v4', ?)",
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v5', ?)",
                 (SCHEMA_VERSION, now),
             )
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
@@ -210,7 +214,7 @@ def _init_fresh_project_schema(con: sqlite3.Connection) -> None:
                 con.execute(stmt)
             try_create_fts5vocab(con)
             con.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v4', ?)",
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v5', ?)",
                 (SCHEMA_VERSION, now),
             )
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
@@ -266,7 +270,7 @@ def open_registry_rw(
         raise
 
 
-def _check_ro_schema_version(con: sqlite3.Connection, db_path: str) -> None:
+def _check_ro_schema_version(con: sqlite3.Connection, db_path: str) -> bool:
     uv, has_tables = _inspect_db_state(con)
     if uv > SCHEMA_VERSION:
         raise IncompatibleSchemaError(
@@ -276,9 +280,10 @@ def _check_ro_schema_version(con: sqlite3.Connection, db_path: str) -> None:
         raise SchemaMigrationRequiredError(
             f"{os.path.basename(db_path)} requires migration from user_version={uv} to {SCHEMA_VERSION}; run 'ag_memory_cli.py migrate' or 'install.py --migrate'"
         )
+    return has_tables
 
 
-def _open_sqlite_ro(db_path: str) -> sqlite3.Connection | None:
+def _open_sqlite_ro(db_path: str, *, raise_on_busy: bool = False) -> sqlite3.Connection | None:
     if not os.path.exists(db_path):
         return None
     uri_base = Path(db_path).resolve().as_uri()
@@ -287,7 +292,9 @@ def _open_sqlite_ro(db_path: str) -> sqlite3.Connection | None:
         con = sqlite3.connect(uri_base + "?mode=ro", uri=True, timeout=1.5, isolation_level=None)
         con.row_factory = sqlite3.Row
         con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-        _check_ro_schema_version(con, db_path)
+        if not _check_ro_schema_version(con, db_path):
+            con.close()
+            return None
         con.set_authorizer(_ro_authorizer)
         return con
     except (IncompatibleSchemaError, SchemaMigrationRequiredError):
@@ -305,6 +312,8 @@ def _open_sqlite_ro(db_path: str) -> sqlite3.Connection | None:
                 pass
         msg = str(exc).lower()
         if "locked" in msg or "busy" in msg:
+            if raise_on_busy:
+                raise
             return None
         if (
             not os.path.exists(db_path + "-wal")
@@ -316,7 +325,9 @@ def _open_sqlite_ro(db_path: str) -> sqlite3.Connection | None:
                 con2 = sqlite3.connect(uri_base + "?mode=ro&immutable=1", uri=True, timeout=1.5, isolation_level=None)
                 con2.row_factory = sqlite3.Row
                 con2.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-                _check_ro_schema_version(con2, db_path)
+                if not _check_ro_schema_version(con2, db_path):
+                    con2.close()
+                    return None
                 con2.set_authorizer(_ro_authorizer)
                 return con2
             except (IncompatibleSchemaError, SchemaMigrationRequiredError):
@@ -335,9 +346,9 @@ def _open_sqlite_ro(db_path: str) -> sqlite3.Connection | None:
         return None
 
 
-def open_registry_ro(data_dir: str | None = None) -> sqlite3.Connection | None:
+def open_registry_ro(data_dir: str | None = None, *, raise_on_busy: bool = False) -> sqlite3.Connection | None:
     root = get_data_dir(data_dir)
-    return _open_sqlite_ro(os.path.join(root, "registry.db"))
+    return _open_sqlite_ro(os.path.join(root, "registry.db"), raise_on_busy=raise_on_busy)
 
 
 def open_proj_rw(
@@ -383,8 +394,8 @@ def open_proj_rw(
         raise
 
 
-def open_proj_ro(db_path: str) -> sqlite3.Connection | None:
-    return _open_sqlite_ro(db_path)
+def open_proj_ro(db_path: str, *, raise_on_busy: bool = False) -> sqlite3.Connection | None:
+    return _open_sqlite_ro(db_path, raise_on_busy=raise_on_busy)
 
 
 def find_project_db_by_id(data_dir: str, project_id: str) -> str | None:
@@ -677,7 +688,7 @@ class HitBuffer:
         if should_flush:
             self.flush_db(db_path)
 
-    def flush_db(self, db_path: str) -> bool:
+    def flush_db(self, db_path: str, *, timeout_ms: int = 0) -> bool:
         """Atomically drain snapshot under lock so concurrent flushers never double-count; re-add on SQLite error."""
         if not db_path or not os.path.exists(db_path):
             return False
@@ -696,10 +707,14 @@ class HitBuffer:
             all_ids = set(snap_total.keys()) | set(snap_recall.keys()) | set(snap_search.keys())
 
         now = int(time.time())
+        eff_ms = max(0, int(timeout_ms))
         con: sqlite3.Connection | None = None
         try:
-            con = sqlite3.connect(db_path, timeout=0.0, isolation_level=None)
-            con.execute("PRAGMA busy_timeout = 0;")
+            con = sqlite3.connect(db_path, timeout=eff_ms / 1000.0, isolation_level=None)
+            con.execute(f"PRAGMA busy_timeout = {eff_ms};")
+            uv_row = con.execute("PRAGMA user_version;").fetchone()
+            if uv_row and int(uv_row[0]) > SCHEMA_VERSION:
+                return False
             con.execute("PRAGMA foreign_keys = ON;")
             con.execute("BEGIN IMMEDIATE;")
             for mid in all_ids:
@@ -745,11 +760,28 @@ class HitBuffer:
             if con is not None:
                 con.close()
 
-    def flush_all(self) -> None:
+    def flush_due(self, *, timeout_ms: int = 100) -> int:
+        """Flush any DB with buffered hits whose flush interval has elapsed."""
+        now_m = time.monotonic()
+        due_paths: list[str] = []
+        with self._lock:
+            for db_path, ctr in self._counts.items():
+                if not ctr:
+                    continue
+                last_f = self._last_flush_at.get(db_path, 0.0)
+                if last_f == 0.0 or (now_m - last_f) >= self._flush_interval_sec:
+                    due_paths.append(db_path)
+        flushed = 0
+        for db_path in due_paths:
+            if self.flush_db(db_path, timeout_ms=timeout_ms):
+                flushed += 1
+        return flushed
+
+    def flush_all(self, *, timeout_ms: int = 500) -> None:
         with self._lock:
             paths = list(self._counts.keys())
         for db_path in paths:
-            self.flush_db(db_path)
+            self.flush_db(db_path, timeout_ms=timeout_ms)
 
 
 HIT_BUFFER = HitBuffer(flush_threshold=1, flush_interval_sec=30.0)
@@ -767,6 +799,9 @@ def record_surfaced_nonblocking(db_path: str, mem_ids: list[str]) -> bool:
     try:
         con = sqlite3.connect(db_path, timeout=0.0, isolation_level=None)
         con.execute("PRAGMA busy_timeout = 0;")
+        uv_row = con.execute("PRAGMA user_version;").fetchone()
+        if uv_row and int(uv_row[0]) > SCHEMA_VERSION:
+            return False
         con.execute("PRAGMA foreign_keys = ON;")
         con.execute("BEGIN IMMEDIATE;")
         for mid in uniq_ids:
@@ -794,15 +829,24 @@ def record_surfaced_nonblocking(db_path: str, mem_ids: list[str]) -> bool:
             con.close()
 
 
-def cli_set_pinned(db_path: str, mem_id: str, pinned_val: int) -> bool:
+def cli_set_pinned(db_path: str, mem_id: str, pinned_val: int, *, project_id: str | None = None) -> bool:
     """Human-terminal-only helper to pin/unpin a memory while preserving status on unpin."""
     con = open_proj_rw(db_path, lock_ddl=False)
     try:
         con.execute("BEGIN IMMEDIATE;")
-        row = con.execute("SELECT id, status FROM memories WHERE id = ?", (mem_id,)).fetchone()
+        if project_id:
+            row = con.execute(
+                "SELECT id, status FROM memories WHERE id = ? AND project_id = ?",
+                (mem_id, project_id),
+            ).fetchone()
+        else:
+            row = con.execute("SELECT id, status FROM memories WHERE id = ?", (mem_id,)).fetchone()
         if row is None:
             con.execute("ROLLBACK;")
             return False
+        if pinned_val and str(row["status"]) == "conflict":
+            con.execute("ROLLBACK;")
+            raise ValueError(f"Cannot pin conflict alert {mem_id}; resolve it first via resolve_conflict")
         drop_pin_triggers(con)
         try:
             now = int(time.time())
@@ -831,8 +875,9 @@ def cli_set_pinned(db_path: str, mem_id: str, pinned_val: int) -> bool:
 
 
 def reindex_project_fts(db_path: str, project_id: str) -> int:
-    """Recompute core_tokens, detail_tokens, and fts_tokens (incl. pinned=1) and rebuild memories_fts."""
+    """Recompute core_tokens and detail_tokens (clearing redundant memories.fts_tokens) and rebuild both FTS5 indexes."""
     from .recall import build_split_fts_tokens
+    from .schema import drop_mem_au_trigger, restore_mem_au_trigger
 
     if not os.path.exists(db_path):
         return 0
@@ -841,6 +886,7 @@ def reindex_project_fts(db_path: str, project_id: str) -> int:
     try:
         con.execute("BEGIN IMMEDIATE;")
         drop_pin_triggers(con)
+        drop_mem_au_trigger(con)
         try:
             rows = con.execute(
                 "SELECT id, title, summary, why_context, body, paths_json, symbols_json, tags_json FROM memories WHERE project_id = ?",
@@ -850,7 +896,7 @@ def reindex_project_fts(db_path: str, project_id: str) -> int:
                 ps = json.loads(r["paths_json"] or "[]")
                 syms = json.loads(r["symbols_json"] or "[]")
                 tgs = json.loads(r["tags_json"] or "[]")
-                core_tok, detail_tok, fts_tok = build_split_fts_tokens(
+                core_tok, detail_tok, _fts_tok = build_split_fts_tokens(
                     project_id,
                     str(r["title"]),
                     str(r["summary"]),
@@ -862,14 +908,29 @@ def reindex_project_fts(db_path: str, project_id: str) -> int:
                     mem_id=str(r["id"]),
                 )
                 con.execute(
-                    "UPDATE memories SET core_tokens = ?, detail_tokens = ?, fts_tokens = ? WHERE id = ?",
-                    (core_tok, detail_tok, fts_tok, str(r["id"])),
+                    "UPDATE memories SET core_tokens = ?, detail_tokens = ?, fts_tokens = '' WHERE id = ?",
+                    (core_tok, detail_tok, str(r["id"])),
                 )
                 updated += 1
+            ep_convs = con.execute(
+                "SELECT DISTINCT conversation_id FROM wal_events WHERE project_id = ? AND processed_state IN ('pending', 'leased')",
+                (project_id,),
+            ).fetchall()
+            for ec in ep_convs:
+                recompute_wal_episode(
+                    con,
+                    project_id,
+                    str(ec["conversation_id"]),
+                    bump_edit_seq=False,
+                    mark_stop_synced=False,
+                )
         finally:
+            restore_mem_au_trigger(con)
             restore_pin_triggers(con)
         con.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild');")
+        con.execute("INSERT INTO wal_staging_fts(wal_staging_fts) VALUES('rebuild');")
         con.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1);")
+        con.execute("INSERT INTO wal_staging_fts(wal_staging_fts, rank) VALUES('integrity-check', 1);")
         con.execute("COMMIT;")
         con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     except BaseException:

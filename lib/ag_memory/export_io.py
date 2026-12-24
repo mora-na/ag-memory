@@ -56,7 +56,7 @@ def export_memories_impl(
         raise ValueError("Unable to resolve project")
     ctx, dbp = resolved
     items: list[dict[str, Any]] = []
-    con = open_proj_ro(dbp)
+    con = open_proj_ro(dbp, raise_on_busy=True)
     if con is not None:
         try:
             hcols = {str(r[1]) for r in con.execute("PRAGMA table_info(memory_hits);").fetchall()}
@@ -198,6 +198,11 @@ def import_memories_impl(
         drift = str(raw.get("drift_status") or "ok")
         if drift not in _VALID_DRIFT:
             drift = "ok"
+        raw_pinned = 1 if (restore_pinned and int(raw.get("pinned") or 0) == 1) else 0
+        # Enforce invariant: pinned=1 rows must be active so triggers never lock malformed archived/conflict rows
+        eff_pinned = 1 if (raw_pinned == 1 and st == "active") else 0
+        raw_chash = str(raw.get("content_hash") or "").strip()
+        eff_chash = raw_chash if (raw_chash and len(raw_chash) <= 64) else _content_hash(kind, title, summary)
         hits_raw = raw.get("hits") if isinstance(raw.get("hits"), dict) else {}
         prepared.append(
             {
@@ -205,7 +210,7 @@ def import_memories_impl(
                 "kind": kind,
                 "layer": layer,
                 "status": st,
-                "pinned": 1 if (restore_pinned and int(raw.get("pinned") or 0) == 1) else 0,
+                "pinned": eff_pinned,
                 "drift_status": drift,
                 "drifted_since": max(0, int(raw.get("drifted_since") or 0)),
                 "importance": max(1, min(5, int(raw.get("importance") or 3))),
@@ -221,7 +226,7 @@ def import_memories_impl(
                 "base_sha": raw.get("base_sha"),
                 "verified_sha": raw.get("verified_sha"),
                 "supersedes_id": str(raw.get("supersedes_id") or "").strip() or None,
-                "content_hash": _content_hash(kind, title, summary),
+                "content_hash": eff_chash,
                 "created_at": int(raw.get("created_at") or 0),
                 "updated_at": int(raw.get("updated_at") or 0),
                 "verified_at": int(raw.get("verified_at") or 0),
@@ -261,7 +266,7 @@ def import_memories_impl(
                     if int(existing["pinned"]) == 1 and not restore_pinned:
                         skipped_pinned += 1
                         continue
-                    core_tok, detail_tok, fts_tok = _split_tokens(
+                    core_tok, detail_tok, _fts_tok = _split_tokens(
                         ctx.project_id,
                         u["title"],
                         u["summary"],
@@ -272,22 +277,24 @@ def import_memories_impl(
                         why_context=u["why_context"],
                         mem_id=mem_id,
                     )
+                    eff_pinned = 1 if (u["pinned"] == 1 or int(existing["pinned"]) == 1) else 0
+                    eff_status = "active" if eff_pinned == 1 else u["status"]
                     con.execute(
                         """
                         UPDATE memories SET
-                            layer = ?, status = ?, pinned = CASE WHEN ? = 1 THEN 1 ELSE pinned END,
+                            layer = ?, status = ?, pinned = ?,
                             drift_status = ?, drifted_since = ?,
                             importance = ?, confidence = ?,
                             why_context = ?, body = ?, paths_json = ?, symbols_json = ?, tags_json = ?,
                             base_sha = COALESCE(?, base_sha), verified_sha = COALESCE(?, verified_sha),
-                            core_tokens = ?, detail_tokens = ?, fts_tokens = ?,
+                            core_tokens = ?, detail_tokens = ?, fts_tokens = '',
                             updated_at = ?, verified_at = ?
                         WHERE id = ?
                         """,
                         (
                             u["layer"],
-                            u["status"],
-                            u["pinned"],
+                            eff_status,
+                            eff_pinned,
                             u["drift_status"],
                             u["drifted_since"],
                             u["importance"],
@@ -301,7 +308,6 @@ def import_memories_impl(
                             u["verified_sha"],
                             core_tok,
                             detail_tok,
-                            fts_tok,
                             u["updated_at"] or now,
                             u["verified_at"] or now,
                             mem_id,
@@ -318,7 +324,7 @@ def import_memories_impl(
                     if cand_id:
                         id_map[cand_id] = mem_id
 
-                    core_tok, detail_tok, fts_tok = _split_tokens(
+                    core_tok, detail_tok, _fts_tok = _split_tokens(
                         ctx.project_id,
                         u["title"],
                         u["summary"],
@@ -337,7 +343,7 @@ def import_memories_impl(
                             paths_json, symbols_json, tags_json, base_sha, verified_sha,
                             supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
                             created_at, updated_at, verified_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, '', ?, ?, ?)
                         """,
                         (
                             mem_id,
@@ -363,7 +369,6 @@ def import_memories_impl(
                             u["content_hash"],
                             core_tok,
                             detail_tok,
-                            fts_tok,
                             u["created_at"] or now,
                             u["updated_at"] or now,
                             u["verified_at"] or now,
@@ -401,7 +406,7 @@ def import_memories_impl(
                         ),
                     )
 
-            # Second pass: restore valid supersedes_id links (never self-referencing)
+            # Second pass: restore valid supersedes_id links (never self-referencing, avoid conflict-dedup crash)
             for mem_id, orig_sup in sup_links:
                 mapped_sup = id_map.get(orig_sup, orig_sup)
                 if mapped_sup == mem_id:
@@ -410,11 +415,21 @@ def import_memories_impl(
                     "SELECT 1 FROM memories WHERE id = ? AND project_id = ?",
                     (mapped_sup, ctx.project_id),
                 ).fetchone()
-                if exists_sup is not None:
-                    con.execute(
-                        "UPDATE memories SET supersedes_id = ? WHERE id = ?",
-                        (mapped_sup, mem_id),
-                    )
+                if exists_sup is None:
+                    continue
+                mrow = con.execute("SELECT status FROM memories WHERE id = ?", (mem_id,)).fetchone()
+                if mrow is not None and str(mrow["status"]) == "conflict":
+                    dup_cf = con.execute(
+                        "SELECT id FROM memories WHERE project_id = ? AND supersedes_id = ? AND status = 'conflict' AND id != ?",
+                        (ctx.project_id, mapped_sup, mem_id),
+                    ).fetchone()
+                    if dup_cf is not None:
+                        con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ? AND pinned = 0", (now, mem_id))
+                        continue
+                con.execute(
+                    "UPDATE memories SET supersedes_id = ? WHERE id = ?",
+                    (mapped_sup, mem_id),
+                )
         finally:
             if restore_pinned:
                 restore_pin_triggers(con)

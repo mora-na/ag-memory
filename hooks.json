@@ -4,7 +4,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 -B ./bin/ag_memory_hook.py session-start",
+        "command": "/bin/sh ./bin/run_hook.sh session-start",
         "timeout": 3
       }
     ],
@@ -30,7 +30,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 -B ./bin/ag_memory_hook.py stop",
+        "command": "/bin/sh ./bin/run_hook.sh stop",
         "timeout": 3
       }
     ]

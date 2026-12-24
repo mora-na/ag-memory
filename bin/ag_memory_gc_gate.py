@@ -30,9 +30,28 @@ def _ensure_fallback_path() -> None:
     os.environ["PATH"] = os.pathsep.join(parts)
 
 
+def _parse_leading_data_dir(argv: list[str]) -> tuple[str | None, list[str]]:
+    """Strip ONLY leading --data-dir <path> / --data-dir=<path> so child agentapi flags stay untouched."""
+    if not argv:
+        return None, []
+    if argv[0] == "--data-dir" and len(argv) >= 2:
+        return argv[1], argv[2:]
+    if argv[0].startswith("--data-dir="):
+        return argv[0].split("=", 1)[1], argv[1:]
+    return None, list(argv)
+
+
+def _sibling_data_dir() -> str | None:
+    cand = Path(__file__).resolve().parent.parent
+    if (cand / "config.json").is_file() or (cand / "registry.db").is_file():
+        return str(cand)
+    return None
+
+
 def _bootstrap_lib_path() -> None:
-    """Resolve plugin lib directory; prefer sibling ../config.json first for PLUGIN_DATA installs."""
+    """Resolve plugin lib directory; prefer --data-dir / sibling ../config.json first for PLUGIN_DATA installs."""
     lib_candidates: list[str] = []
+    cli_data_dir, _ = _parse_leading_data_dir(sys.argv[1:])
 
     def _read_lib_from_cfg(cfg_path: str) -> None:
         if not cfg_path or not os.path.isfile(cfg_path):
@@ -44,6 +63,9 @@ def _bootstrap_lib_path() -> None:
                 lib_candidates.append(os.path.expanduser(obj["plugin_lib_dir"].strip()))
         except (OSError, ValueError, TypeError):
             pass
+
+    if cli_data_dir:
+        _read_lib_from_cfg(os.path.join(os.path.realpath(os.path.expanduser(cli_data_dir)), "config.json"))
 
     # 1. Sibling config.json relative to installed gate script (${DATA_DIR}/bin/ag_memory_gc_gate.py)
     _read_lib_from_cfg(str(Path(__file__).resolve().parent.parent / "config.json"))
@@ -414,7 +436,8 @@ def _evaluate_previous_spawn(
     return failures, next_retry_at, last_eval
 
 
-def _run_gate(data_dir: str) -> int:
+def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
+    spawn_cmd = list(child_argv) if child_argv is not None else _parse_leading_data_dir(sys.argv[1:])[1]
     t0 = time.monotonic()
     full_cfg = load_config(data_dir)
     gc_cfg = full_cfg["gc"]
@@ -477,7 +500,7 @@ def _run_gate(data_dir: str) -> int:
                 (now,),
             ).fetchone()
             active_leases = int(active_row[0]) if active_row else 0
-            project_rows = reg_ro.execute("SELECT project_id, has_pending_wal FROM projects").fetchall()
+            project_rows = reg_ro.execute("SELECT project_id, has_pending_wal, pending_wal_count FROM projects").fetchall()
         finally:
             reg_ro.close()
 
@@ -493,6 +516,9 @@ def _run_gate(data_dir: str) -> int:
         if not dbp or not os.path.exists(dbp):
             if int(r["has_pending_wal"]) != 0:
                 clear_missing.append(pid)
+            continue
+        # Skip idle write amplification on projects with zero pending WAL unless running the 24h prune cycle
+        if not pruned and int(r["has_pending_wal"]) == 0 and int(r["pending_wal_count"] or 0) == 0:
             continue
         with project_lock(data_dir, pid):
             pcon = open_proj_ro(dbp)
@@ -524,7 +550,7 @@ def _run_gate(data_dir: str) -> int:
     active_overlap = active_leases > 0 or spawn_guard_active
     in_backoff = next_retry_at > 0 and now < next_retry_at
 
-    if len(sys.argv) <= 1:
+    if not spawn_cmd:
         gate_reason = "no_command"
         triggered = False
     elif active_overlap:
@@ -592,7 +618,7 @@ def _run_gate(data_dir: str) -> int:
     timeout_sec = int(gc_cfg["spawn_timeout_sec"])
     try:
         proc = subprocess.run(
-            sys.argv[1:],
+            spawn_cmd,
             timeout=timeout_sec,
             capture_output=True,
             text=True,
@@ -741,7 +767,9 @@ def _run_gate(data_dir: str) -> int:
 
 
 def main() -> int:
-    data_dir = ensure_data_layout(get_data_dir())
+    cli_data_dir, child_argv = _parse_leading_data_dir(sys.argv[1:])
+    eff_override = cli_data_dir or _sibling_data_dir()
+    data_dir = ensure_data_layout(get_data_dir(eff_override))
     lock_path = os.path.join(data_dir, "gc_gate.lock")
     lock_fd = open_file_secure(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 
@@ -755,7 +783,7 @@ def main() -> int:
             raise
 
         try:
-            return _run_gate(data_dir)
+            return _run_gate(data_dir, child_argv=child_argv)
         except (IncompatibleSchemaError, SchemaMigrationRequiredError) as exc:
             log_event(
                 data_dir,

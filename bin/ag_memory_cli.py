@@ -26,15 +26,16 @@ if _LIB_DIR not in sys.path:
 from ag_memory import SCHEMA_VERSION, __version__
 from ag_memory.config import (
     config_path,
+    ensure_dir_secure,
     ensure_fallback_path,
     load_config,
     reset_config,
     set_config_value,
+    write_file_atomic_secure,
 )
 
 ensure_fallback_path()
 from ag_memory.db import (
-    cli_set_pinned,
     ensure_data_layout,
     find_project_db_by_id,
     get_data_dir,
@@ -44,12 +45,18 @@ from ag_memory.db import (
 from ag_memory.memory_crud import export_memories, get_memories_and_wal, import_memories
 from ag_memory.migrations import migrate_all
 from ag_memory.ops import (
+    archive_memory,
     commit_batch,
+    gc_prune,
     get_status,
     list_open_conflicts_with_slices,
     prepare_batch,
     record_memory,
+    reindex_fts,
+    reindex_project_vectors,
+    resolve_conflict,
     resolve_project_for_op,
+    set_pin_state,
     tier0_sweep,
 )
 from ag_memory.recall import search_memories, search_recent_staging
@@ -83,8 +90,9 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         print(f"  漂移分布: {drift}")
         print(f"  WAL 状态: {wal} | 最老待处理={p.get('oldest_pending_age_hours', 0)}h")
         print(
-            f"  召回漏斗: 展示={hits.get('total_surfaced', 0)} / get命中={hits.get('total_get_hits', 0)} "
-            f"(采纳率={round(float(hits.get('adoption_rate', 0)) * 100, 1)}%)"
+            f"  召回漏斗(全历史): 展示={hits.get('total_surfaced', 0)} / recall命中={hits.get('recall_hit_count', 0)} / "
+            f"search命中={hits.get('search_hit_count', 0)} / get总计={hits.get('total_get_hits', 0)} "
+            f"(校准采纳率={round(float(hits.get('adoption_rate', 0)) * 100, 1)}%)"
         )
     leases = data.get("gc_leases", {})
     print(
@@ -222,16 +230,12 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 def _cmd_pin(args: argparse.Namespace, pinned_val: int) -> int:
     data_dir = get_data_dir(args.data_dir)
-    res = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
-    if res is None:
-        print("Project not found", file=sys.stderr)
+    try:
+        res = set_pin_state(data_dir, args.workspace, args.memory_id, bool(pinned_val))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
-    ctx, dbp = res
-    ok = cli_set_pinned(dbp, args.memory_id, pinned_val)
-    if not ok:
-        print(f"Memory {args.memory_id} not found in {ctx.project_id}", file=sys.stderr)
-        return 1
-    print(f"OK: {args.memory_id} pinned={pinned_val}")
+    print(f"OK: {res['id']} pinned={1 if res['pinned'] else 0}")
     return 0
 
 
@@ -244,16 +248,91 @@ def _cmd_add_pin(args: argparse.Namespace) -> int:
         title=args.title,
         summary=args.summary,
         why_context=args.why,
+        body=getattr(args, "body", "") or "",
         paths=args.paths or [],
         symbols=args.symbols or [],
+        tags=getattr(args, "tags", None) or [],
+        layer=getattr(args, "layer", "L2_SEMANTIC") or "L2_SEMANTIC",
         importance=5,
         scope_branch="*",
     )
-    res = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
-    if res is not None:
-        cli_set_pinned(res[1], str(created["id"]), 1)
-    created["pinned"] = 1
+    if created.get("status") == "conflict":
+        print(json.dumps(created, ensure_ascii=False, indent=2))
+        print("Error: record conflicted with an existing rule; resolve conflict before pinning", file=sys.stderr)
+        return 1
+    pin_res = set_pin_state(data_dir, args.workspace, str(created["id"]), True)
+    created["pinned"] = 1 if pin_res.get("pinned") else 0
     print(json.dumps(created, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_archive(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    try:
+        res = archive_memory(data_dir, workspace_path=args.workspace, mem_id=args.memory_id)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_record(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    res = record_memory(
+        data_dir=data_dir,
+        workspace_path=args.workspace,
+        kind=args.kind,
+        title=args.title,
+        summary=args.summary,
+        why_context=args.why,
+        body=args.body or "",
+        paths=args.paths or [],
+        symbols=args.symbols or [],
+        tags=args.tags or [],
+        layer=args.layer,
+        importance=args.importance,
+        supersedes_id=args.supersedes_id,
+        scope_branch=args.scope_branch,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_gc_prune(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    res = gc_prune(data_dir, project_id=args.project_id)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_resolve_conflict(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    resolution = None
+    if args.resolution_json:
+        resolution = json.loads(args.resolution_json)
+    res = resolve_conflict(
+        data_dir,
+        workspace_path=args.workspace,
+        conflict_id=args.conflict_id,
+        action=args.action,
+        resolution=resolution,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_reindex(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    res = reindex_fts(data_dir, workspace_path=args.workspace)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_reindex_vectors(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    res = reindex_project_vectors(data_dir, workspace_path=args.workspace, limit=args.limit)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -272,22 +351,38 @@ def _format_memories_md(slug: str, project_id: str, rows: list[dict[str, Any]]) 
 
 def _cmd_export_md(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
-    res = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
-    if res is None:
-        return 1
-    ctx, dbp = res
-    con = open_proj_ro(dbp)
-    if con is None:
-        return 0
-    try:
-        rows = con.execute(
-            "SELECT * FROM memories WHERE project_id = ? AND status = 'active' ORDER BY pinned DESC, updated_at DESC",
-            (ctx.project_id,),
-        ).fetchall()
-        print(_format_memories_md(ctx.slug, ctx.project_id, [dict(r) for r in rows]))
-    finally:
-        con.close()
+    res = export_memories(data_dir, workspace_path=args.workspace, fmt="md")
+    print(res if isinstance(res, str) else "")
     return 0
+
+
+def _evict_backup_dir(parent: str, old: str) -> str | None:
+    bname = os.path.basename(old)
+    candidates: list[list[str]] = []
+    safe_trash = shutil.which("safe-trash") or os.path.expanduser("~/.local/bin/safe-trash")
+    if safe_trash and os.path.isfile(safe_trash) and os.access(safe_trash, os.X_OK):
+        candidates.append([safe_trash, old])
+    if os.path.isfile("/usr/bin/trash") and os.access("/usr/bin/trash", os.X_OK):
+        candidates.append(["/usr/bin/trash", old])
+    gio = shutil.which("gio")
+    if gio:
+        candidates.append([gio, "trash", old])
+    trash_put = shutil.which("trash-put")
+    if trash_put:
+        candidates.append([trash_put, old])
+    for cmd in candidates:
+        try:
+            proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+            if proc.returncode == 0:
+                return None
+        except OSError:
+            continue
+    exp_dir = ensure_dir_secure(os.path.join(parent, ".expired"), 0o700)
+    try:
+        os.replace(old, os.path.join(exp_dir, f"{bname}-{int(time.time())}"))
+        return f"{bname}: quarantined_to_expired"
+    except OSError as exc:
+        return f"{bname}: evict_failed ({exc})"
 
 
 def _backup_sqlite_file(src_path: str, dst_path: str) -> None:
@@ -297,6 +392,8 @@ def _backup_sqlite_file(src_path: str, dst_path: str) -> None:
         scon = sqlite3.connect(src_path, timeout=2.5)
         dcon = sqlite3.connect(dst_path, timeout=2.5)
         scon.backup(dcon)
+        if os.path.exists(dst_path):
+            os.chmod(dst_path, 0o600)
     finally:
         if dcon is not None:
             dcon.close()
@@ -306,14 +403,15 @@ def _backup_sqlite_file(src_path: str, dst_path: str) -> None:
 
 def _cmd_backup(args: argparse.Namespace) -> int:
     data_dir = ensure_data_layout(get_data_dir(args.data_dir))
+    retain_count = int(load_config(data_dir)["gc"]["backup_retain_count"])
+    parent = ensure_dir_secure(os.path.join(data_dir, "backups"), 0o700)
     ts = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-    bdir = os.path.join(data_dir, "backups", ts)
-    old_umask = os.umask(0o077)
+    tmp_dir = ensure_dir_secure(os.path.join(parent, f".tmp-{ts}"), 0o700)
+    bdir = os.path.join(parent, ts)
     try:
-        os.makedirs(bdir, mode=0o700, exist_ok=True)
         reg_src = os.path.join(data_dir, "registry.db")
         if os.path.exists(reg_src):
-            _backup_sqlite_file(reg_src, os.path.join(bdir, "registry.db"))
+            _backup_sqlite_file(reg_src, os.path.join(tmp_dir, "registry.db"))
         reg = open_registry_ro(data_dir)
         if reg is not None:
             try:
@@ -323,33 +421,28 @@ def _cmd_backup(args: argparse.Namespace) -> int:
             for pid in pids:
                 dbp = find_project_db_by_id(data_dir, pid)
                 if dbp and os.path.exists(dbp):
-                    _backup_sqlite_file(dbp, os.path.join(bdir, os.path.basename(dbp)))
-    finally:
-        os.umask(old_umask)
+                    _backup_sqlite_file(dbp, os.path.join(tmp_dir, os.path.basename(dbp)))
+        os.replace(tmp_dir, bdir)
+    except BaseException:
+        if os.path.isdir(tmp_dir):
+            _evict_backup_dir(parent, tmp_dir)
+        raise
 
-    parent = os.path.join(data_dir, "backups")
-    entries = sorted(
-        [
-            os.path.join(parent, n)
-            for n in os.listdir(parent)
-            if not n.startswith("plugin-") and not n.startswith("pre-migrate-") and os.path.isdir(os.path.join(parent, n))
-        ],
-        reverse=True,
-    )
-    safe_trash = os.path.expanduser("~/.local/bin/safe-trash")
+    def _is_regular_backup(n: str) -> bool:
+        return (
+            not n.startswith(".")
+            and not n.startswith("plugin-")
+            and not n.startswith("pre-migrate-")
+            and os.path.isdir(os.path.join(parent, n))
+        )
+
+    entries = sorted([os.path.join(parent, n) for n in os.listdir(parent) if _is_regular_backup(n)], reverse=True)
     trash_warnings: list[str] = []
-    for old in entries[5:]:
-        if os.path.isfile(safe_trash) and os.access(safe_trash, os.X_OK):
-            proc = subprocess.run([safe_trash, old], text=True, capture_output=True, check=False)
-            if proc.returncode != 0:
-                trash_warnings.append(f"{os.path.basename(old)}: exit={proc.returncode}")
-        else:
-            trash_warnings.append(f"{os.path.basename(old)}: safe-trash unavailable")
-    remaining = [
-        n
-        for n in os.listdir(parent)
-        if not n.startswith("plugin-") and not n.startswith("pre-migrate-") and os.path.isdir(os.path.join(parent, n))
-    ]
+    for old in entries[retain_count:]:
+        w = _evict_backup_dir(parent, old)
+        if w:
+            trash_warnings.append(w)
+    remaining = [n for n in os.listdir(parent) if _is_regular_backup(n)]
     out: dict[str, object] = {"backup_dir": bdir, "retained_snapshots": len(remaining)}
     if trash_warnings:
         out["trash_warnings"] = trash_warnings
@@ -381,6 +474,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
         print(json.dumps({"project_id": None, "results": [], "staging_recent": []}, ensure_ascii=False, indent=2))
         return 0
     ctx, dbp = resolved
+    rcfg = load_config(data_dir)["recall"]
     con = open_proj_ro(dbp)
     if con is None:
         print(json.dumps({"project_id": ctx.project_id, "results": [], "staging_recent": []}, ensure_ascii=False, indent=2))
@@ -393,8 +487,19 @@ def _cmd_search(args: argparse.Namespace) -> int:
             default_branch=ctx.default_branch,
             query=args.query or "",
             paths=args.paths or None,
+            kinds=args.kinds or None,
+            layer=args.layer,
+            since_days=args.since_days,
+            sort_by=args.sort_by,
+            include_cross_branch=bool(args.include_cross_branch),
             limit=args.limit,
             strict_paths=True,
+            dampen_min_surfaced=int(rcfg["dampen_min_surfaced"]),
+            dampen_factor=float(rcfg["dampen_factor"]),
+            dampen_decay_base=float(rcfg.get("dampen_decay_base", rcfg["dampen_factor"])),
+            extra_stop_words=list(rcfg.get("extra_stop_words") or []),
+            semantic_config=rcfg.get("semantic"),
+            data_dir=data_dir,
         )
         stg = search_recent_staging(
             con,
@@ -403,6 +508,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
             query=args.query or "",
             paths=args.paths or None,
             limit=2,
+            extra_stop_words=list(rcfg.get("extra_stop_words") or []),
+            default_branch=ctx.default_branch,
         )
     finally:
         con.close()
@@ -448,7 +555,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     else:
         text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False, indent=2) + "\n"
     if args.output:
-        Path(args.output).write_text(text, encoding="utf-8")
+        write_file_atomic_secure(args.output, text, 0o600)
         print(json.dumps({"status": "ok", "output": args.output, "format": args.format}, ensure_ascii=False))
     else:
         sys.stdout.write(text)
@@ -472,8 +579,34 @@ def _cmd_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _strip_cron_tz(expr: str) -> str:
+    parts = expr.strip().split()
+    if len(parts) == 6 and parts[0].startswith(("CRON_TZ=", "TZ=")):
+        return " ".join(parts[1:])
+    return " ".join(parts)
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
+    fixes_applied: list[str] = []
+    if getattr(args, "fix", False):
+        gate_src = _PLUGIN_DIR / "bin" / "ag_memory_gc_gate.py"
+        gate_dst = Path(data_dir) / "bin" / "ag_memory_gc_gate.py"
+        if gate_src.is_file():
+            ensure_dir_secure(str(gate_dst.parent), 0o700)
+            tmp_g = gate_dst.with_name(f"{gate_dst.name}.tmp.{os.getpid()}")
+            shutil.copy2(gate_src, tmp_g)
+            os.chmod(tmp_g, 0o755)
+            os.replace(tmp_g, gate_dst)
+            fixes_applied.append(f"synced gate_mirror -> {gate_dst}")
+        cfg_file = config_path(data_dir)
+        if os.path.isfile(cfg_file):
+            cur_cfg = load_config(data_dir)
+            want_lib = str(_PLUGIN_DIR / "lib")
+            if cur_cfg.get("plugin_lib_dir") != want_lib:
+                set_config_value(data_dir, "plugin_lib_dir", want_lib)
+                fixes_applied.append(f"updated plugin_lib_dir -> {want_lib}")
+
     checks: list[dict[str, Any]] = []
     critical_failures = 0
 
@@ -526,15 +659,20 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         add_check("config_json", True, f"defaults active ({cfg_file} absent)", critical=False)
 
     def _open_ro_checked(db_path: str) -> tuple[sqlite3.Connection, bool]:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+        uri_base = Path(db_path).resolve().as_uri()
+        con = sqlite3.connect(uri_base + "?mode=ro", uri=True, timeout=1.5)
         try:
             con.execute("PRAGMA user_version;").fetchone()
             return con, False
         except sqlite3.OperationalError as exc:
             con.close()
             msg = str(exc).lower()
-            if "readonly" in msg or "unable to open" in msg:
-                imm = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=1.5)
+            if (
+                not os.path.exists(db_path + "-wal")
+                and not os.path.exists(db_path + "-shm")
+                and ("readonly" in msg or "unable to open" in msg)
+            ):
+                imm = sqlite3.connect(uri_base + "?mode=ro&immutable=1", uri=True, timeout=1.5)
                 imm.execute("PRAGMA user_version;").fetchone()
                 return imm, True
             raise
@@ -546,8 +684,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             rcon.row_factory = sqlite3.Row
             try:
                 uv = int(rcon.execute("PRAGMA user_version;").fetchone()[0])
-                reg_detail = f"user_version={uv} (expected {SCHEMA_VERSION})" + (" (ro-immutable)" if reg_immutable else "")
-                add_check("registry_schema", uv == SCHEMA_VERSION, reg_detail, critical=True)
+                qchk = rcon.execute("PRAGMA quick_check;").fetchone()
+                qok = bool(qchk and str(qchk[0]).lower() == "ok")
+                reg_detail = f"user_version={uv} (expected {SCHEMA_VERSION}) quick_check={qchk[0] if qchk else 'none'}" + (" (ro-immutable)" if reg_immutable else "")
+                add_check("registry_schema", uv == SCHEMA_VERSION and qok, reg_detail, critical=True)
                 pids = [str(r["project_id"]) for r in rcon.execute("SELECT project_id FROM projects").fetchall()]
             finally:
                 rcon.close()
@@ -558,50 +698,32 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                     continue
                 schema_checked = False
                 try:
-                    pcon = sqlite3.connect(dbp, timeout=1.5)
+                    pcon_ro, p_imm = _open_ro_checked(dbp)
                     try:
-                        puv = int(pcon.execute("PRAGMA user_version;").fetchone()[0])
-                        add_check(f"project_schema:{pid}", puv == SCHEMA_VERSION, f"user_version={puv}", critical=True)
+                        puv = int(pcon_ro.execute("PRAGMA user_version;").fetchone()[0])
+                        pqchk = pcon_ro.execute("PRAGMA quick_check;").fetchone()
+                        pqok = bool(pqchk and str(pqchk[0]).lower() == "ok")
+                        detail = f"user_version={puv} quick_check={pqchk[0] if pqchk else 'none'}" + (" (ro-immutable)" if p_imm else "")
+                        add_check(f"project_schema:{pid}", puv == SCHEMA_VERSION and pqok, detail, critical=True)
                         schema_checked = True
-                        pcon.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1);")
+                        pcon_ro.execute("SELECT count(*) FROM memories_fts;").fetchone()
                         if puv >= 3:
-                            pcon.execute("INSERT INTO wal_staging_fts(wal_staging_fts, rank) VALUES('integrity-check', 1);")
-                        add_check(f"project_fts:{pid}", True, "integrity ok", critical=True)
+                            pcon_ro.execute("SELECT count(*) FROM wal_staging_fts;").fetchone()
+                        add_check(f"project_fts:{pid}", True, "read-only check ok", critical=True)
                     finally:
-                        pcon.close()
-                except sqlite3.OperationalError as exc:
-                    msg = str(exc).lower()
-                    if "readonly" in msg or "unable to open" in msg:
-                        try:
-                            pcon_ro, p_imm = _open_ro_checked(dbp)
-                            try:
-                                puv = int(pcon_ro.execute("PRAGMA user_version;").fetchone()[0])
-                                if not schema_checked:
-                                    detail = f"user_version={puv}" + (" (ro-immutable)" if p_imm else "")
-                                    add_check(f"project_schema:{pid}", puv == SCHEMA_VERSION, detail, critical=True)
-                                pcon_ro.execute("SELECT count(*) FROM memories_fts;").fetchone()
-                                if puv >= 3:
-                                    pcon_ro.execute("SELECT count(*) FROM wal_staging_fts;").fetchone()
-                                add_check(
-                                    f"project_fts:{pid}",
-                                    True,
-                                    "read-only check ok (write integrity-check skipped)",
-                                    critical=True,
-                                )
-                            finally:
-                                pcon_ro.close()
-                        except sqlite3.Error as ro_exc:
-                            add_check(f"project_fts:{pid}", False, str(ro_exc), critical=True)
+                        pcon_ro.close()
+                except sqlite3.Error as ro_exc:
+                    if not schema_checked:
+                        add_check(f"project_schema:{pid}", False, str(ro_exc), critical=True)
                     else:
-                        add_check(f"project_fts:{pid}", False, str(exc), critical=True)
-                except sqlite3.Error as exc:
-                    add_check(f"project_fts:{pid}", False, str(exc), critical=True)
+                        add_check(f"project_fts:{pid}", False, str(ro_exc), critical=True)
         except sqlite3.Error as exc:
             add_check("registry_schema", False, str(exc), critical=True)
     else:
         add_check("registry_schema", True, "not initialized yet", critical=False)
 
     for rel in (
+        "bin/run_hook.sh",
         "bin/ag_memory_hook.py",
         "bin/ag_memory_mcp.py",
         "bin/ag_memory_gc_gate.py",
@@ -612,6 +734,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     ):
         fp = _PLUGIN_DIR / rel
         add_check(f"plugin_file:{rel}", fp.is_file(), str(fp), critical=True)
+        if fp.is_file() and rel.endswith(".json"):
+            try:
+                json.loads(fp.read_text(encoding="utf-8"))
+                add_check(f"json_valid:{rel}", True, "valid json", critical=True)
+            except (OSError, ValueError) as exc:
+                add_check(f"json_valid:{rel}", False, str(exc), critical=True)
 
     # Check quarantined backups in backups/.expired/
     exp_dir = Path(data_dir) / "backups" / ".expired"
@@ -684,19 +812,26 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             cfg_cron = str(load_config(data_dir)["gc"]["cron"])
             add_check(
                 "sidecar_cron_sync",
-                sc_cron == cfg_cron,
+                _strip_cron_tz(sc_cron) == _strip_cron_tz(cfg_cron),
                 f"sidecar='{sc_cron}' vs config='{cfg_cron}'"
-                + ("" if sc_cron == cfg_cron else " (re-run install.py --install-sidecar to sync)"),
+                + ("" if _strip_cron_tz(sc_cron) == _strip_cron_tz(cfg_cron) else " (re-run install.py --install-sidecar to sync)"),
                 critical=False,
             )
         except (OSError, ValueError, TypeError) as exc:
             add_check("sidecar_cron_sync", False, str(exc), critical=False)
 
-    for tool_bin in ("git", "rg", "gitleaks"):
+    for tool_bin in ("git", "jq", "rg", "gitleaks"):
         found = shutil.which(tool_bin)
         add_check(f"tool:{tool_bin}", bool(found), found or "not found in PATH", critical=(tool_bin == "git"))
+    agentapi_found = shutil.which("agentapi") or os.path.expanduser("~/.gemini/antigravity/bin/agentapi")
+    add_check(
+        "tool:agentapi",
+        bool(agentapi_found and os.path.isfile(agentapi_found) and os.access(agentapi_found, os.X_OK)),
+        agentapi_found if (agentapi_found and os.path.isfile(agentapi_found)) else "not found",
+        critical=False,
+    )
 
-    report = {
+    report: dict[str, Any] = {
         "version": __version__,
         "schema_version": SCHEMA_VERSION,
         "data_dir": data_dir,
@@ -705,6 +840,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "critical_failures": critical_failures,
         "checks": checks,
     }
+    if fixes_applied:
+        report["fixes_applied"] = fixes_applied
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if critical_failures == 0 else 1
 
@@ -713,6 +850,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="ag-memory CLI")
     parser.add_argument("--data-dir", default=None)
     sub = parser.add_subparsers(dest="cmd", required=True)
+    cwd_default = os.getcwd()
 
     p_st = sub.add_parser("status")
     p_st.add_argument("--workspace", default=None)
@@ -731,7 +869,7 @@ def main() -> int:
     p_logs.add_argument("--json", action="store_true")
 
     p_sw = sub.add_parser("sweep")
-    p_sw.add_argument("--workspace", required=True)
+    p_sw.add_argument("--workspace", default=cwd_default)
     p_sw.add_argument("--force", action="store_true")
 
     p_gb = sub.add_parser("gc-batch")
@@ -744,31 +882,57 @@ def main() -> int:
     p_gbc.add_argument("--lease-id", required=True)
     p_gbc.add_argument("--payload-file", required=True)
 
+    p_gp = sub.add_parser("gc-prune")
+    p_gp.add_argument("--project-id", default=None)
+
     p_in = sub.add_parser("inspect")
-    p_in.add_argument("--workspace", required=True)
+    p_in.add_argument("--workspace", default=cwd_default)
 
     p_pin = sub.add_parser("pin")
-    p_pin.add_argument("--workspace", required=True)
+    p_pin.add_argument("--workspace", default=cwd_default)
     p_pin.add_argument("memory_id")
 
     p_unpin = sub.add_parser("unpin")
-    p_unpin.add_argument("--workspace", required=True)
+    p_unpin.add_argument("--workspace", default=cwd_default)
     p_unpin.add_argument("memory_id")
 
+    p_arch = sub.add_parser("archive")
+    p_arch.add_argument("--workspace", default=cwd_default)
+    p_arch.add_argument("memory_id")
+
+    p_rec = sub.add_parser("record")
+    p_rec.add_argument("--workspace", default=cwd_default)
+    p_rec.add_argument("--kind", required=True, choices=["decision", "gotcha", "architecture", "convention", "runbook", "episode"])
+    p_rec.add_argument("--title", required=True)
+    p_rec.add_argument("--summary", required=True)
+    p_rec.add_argument("--why", required=True)
+    p_rec.add_argument("--body", default="")
+    p_rec.add_argument("--layer", choices=["L1_EPISODIC", "L2_SEMANTIC"], default="L2_SEMANTIC")
+    p_rec.add_argument("--importance", type=int, default=3)
+    p_rec.add_argument("--supersedes-id", default=None)
+    p_rec.add_argument("--scope-branch", default=None)
+    p_rec.add_argument("--paths", nargs="*", default=[])
+    p_rec.add_argument("--symbols", nargs="*", default=[])
+    p_rec.add_argument("--tags", nargs="*", default=[])
+
     p_ap = sub.add_parser("add-pin")
-    p_ap.add_argument("--workspace", required=True)
+    p_ap.add_argument("--workspace", default=cwd_default)
     p_ap.add_argument("--kind", default="decision")
     p_ap.add_argument("--title", required=True)
     p_ap.add_argument("--summary", required=True)
     p_ap.add_argument("--why", required=True)
+    p_ap.add_argument("--body", default="")
+    p_ap.add_argument("--layer", choices=["L1_EPISODIC", "L2_SEMANTIC"], default="L2_SEMANTIC")
     p_ap.add_argument("--paths", nargs="*", default=[])
     p_ap.add_argument("--symbols", nargs="*", default=[])
+    p_ap.add_argument("--tags", nargs="*", default=[])
 
     p_ex_md = sub.add_parser("export-md")
-    p_ex_md.add_argument("--workspace", required=True)
+    p_ex_md.add_argument("--workspace", default=cwd_default)
 
     sub.add_parser("backup")
-    sub.add_parser("doctor")
+    p_doc = sub.add_parser("doctor")
+    p_doc.add_argument("--fix", action="store_true", help="Sync gate_mirror and plugin_lib_dir automatically")
 
     p_cfg = sub.add_parser("config")
     cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
@@ -779,28 +943,46 @@ def main() -> int:
     cfg_sub.add_parser("reset")
 
     p_srch = sub.add_parser("search")
-    p_srch.add_argument("--workspace", required=True)
+    p_srch.add_argument("--workspace", default=cwd_default)
     p_srch.add_argument("--query", default="")
     p_srch.add_argument("--paths", nargs="*", default=[])
+    p_srch.add_argument("--kinds", nargs="*", default=[])
+    p_srch.add_argument("--layer", choices=["L1_EPISODIC", "L2_SEMANTIC"], default=None)
+    p_srch.add_argument("--since-days", type=int, default=None)
+    p_srch.add_argument("--include-cross-branch", action="store_true")
+    p_srch.add_argument("--sort-by", choices=["relevance", "recent"], default="relevance")
     p_srch.add_argument("--limit", type=int, default=8)
 
     p_get = sub.add_parser("get")
-    p_get.add_argument("--workspace", required=True)
+    p_get.add_argument("--workspace", default=cwd_default)
     p_get.add_argument("ids", nargs="+")
 
     p_conf = sub.add_parser("conflicts")
-    p_conf.add_argument("--workspace", required=True)
+    p_conf.add_argument("--workspace", default=cwd_default)
+
+    p_rc = sub.add_parser("resolve-conflict")
+    p_rc.add_argument("--workspace", default=cwd_default)
+    p_rc.add_argument("conflict_id")
+    p_rc.add_argument("action", choices=["dismiss", "relocate_scope", "supersede"])
+    p_rc.add_argument("--resolution-json", default=None)
+
+    p_ri = sub.add_parser("reindex")
+    p_ri.add_argument("--workspace", default=cwd_default)
+
+    p_riv = sub.add_parser("reindex-vectors")
+    p_riv.add_argument("--workspace", default=cwd_default)
+    p_riv.add_argument("--limit", type=int, default=200)
 
     p_mig = sub.add_parser("migrate")
     p_mig.add_argument("--dry-run", action="store_true")
 
     p_exp = sub.add_parser("export")
-    p_exp.add_argument("--workspace", required=True)
+    p_exp.add_argument("--workspace", default=cwd_default)
     p_exp.add_argument("--format", choices=["json", "md"], default="json")
     p_exp.add_argument("--output", "--out", dest="output", default=None)
 
     p_imp = sub.add_parser("import")
-    p_imp.add_argument("--workspace", required=True)
+    p_imp.add_argument("--workspace", default=cwd_default)
     p_imp.add_argument("--input", "--in", dest="input", required=True)
     p_imp.add_argument("--restore-pinned", action="store_true", help="Restore pinned=1 memories from backup export")
 
@@ -811,9 +993,12 @@ def main() -> int:
         "logs": _cmd_logs,
         "sweep": _cmd_sweep,
         "gc-batch": _cmd_gc_batch,
+        "gc-prune": _cmd_gc_prune,
         "inspect": _cmd_inspect,
         "pin": lambda a: _cmd_pin(a, 1),
         "unpin": lambda a: _cmd_pin(a, 0),
+        "archive": _cmd_archive,
+        "record": _cmd_record,
         "add-pin": _cmd_add_pin,
         "export-md": _cmd_export_md,
         "backup": _cmd_backup,
@@ -822,6 +1007,9 @@ def main() -> int:
         "search": _cmd_search,
         "get": _cmd_get,
         "conflicts": _cmd_conflicts,
+        "resolve-conflict": _cmd_resolve_conflict,
+        "reindex": _cmd_reindex,
+        "reindex-vectors": _cmd_reindex_vectors,
         "migrate": _cmd_migrate,
         "export": _cmd_export,
         "import": _cmd_import,

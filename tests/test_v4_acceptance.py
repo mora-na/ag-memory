@@ -484,9 +484,10 @@ class TestV4Acceptance(unittest.TestCase):
             self.assertFalse(tools["inspect"]["annotations"]["destructiveHint"])
             self.assertIn("properties", tools["maintain"]["inputSchema"]["properties"]["upserts"]["items"])
 
-            # Deprecated read-only pass-through still works on maintain
+            # Deprecated read-only actions are now cleanly rejected with actionable redirect hint to inspect
             resp_old = mcp_mod._handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "maintain", "arguments": {"action": "status", "workspace_path": repo_dir}}}, data_dir)
-            self.assertFalse(resp_old["result"]["isError"])
+            self.assertTrue(resp_old["result"]["isError"])
+            self.assertIn("inspect", resp_old["result"]["content"][0]["text"])
 
             # Resources list + read
             res_list = mcp_mod._handle_request({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}, data_dir)
@@ -564,12 +565,12 @@ class TestV4Acceptance(unittest.TestCase):
             res = migrate_all(tmp)
             self.assertEqual(res["target_version"], SCHEMA_VERSION)
             bdir = str(res["backup_dir"])
-            self.assertTrue(os.path.basename(bdir).startswith("pre-migrate-v4-"))
+            self.assertTrue(os.path.basename(bdir).startswith("pre-migrate-v5-"))
 
             p2 = sqlite3.connect(proj_path)
             p2.row_factory = sqlite3.Row
             try:
-                self.assertEqual(p2.execute("PRAGMA user_version").fetchone()[0], 4)
+                self.assertEqual(p2.execute("PRAGMA user_version").fetchone()[0], 5)
                 m = p2.execute("SELECT supersedes_id, drifted_since FROM memories WHERE id='M-self'").fetchone()
                 self.assertIsNone(m["supersedes_id"])
                 self.assertEqual(m["drifted_since"], 0)

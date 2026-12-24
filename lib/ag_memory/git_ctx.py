@@ -488,7 +488,10 @@ def register_or_resolve_project(reg_con: sqlite3.Connection, ctx: ProjectCtx, cr
                 )
                 reg_con.execute("COMMIT;")
             except BaseException:
-                reg_con.execute("ROLLBACK;")
+                try:
+                    reg_con.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
                 raise
         return ctx
 
@@ -525,7 +528,10 @@ def register_or_resolve_project(reg_con: sqlite3.Connection, ctx: ProjectCtx, cr
         )
         reg_con.execute("COMMIT;")
     except BaseException:
-        reg_con.execute("ROLLBACK;")
+        try:
+            reg_con.execute("ROLLBACK;")
+        except sqlite3.Error:
+            pass
         raise
     return ctx
 
@@ -538,13 +544,24 @@ def _default_ref(root_path: str, default_branch: str) -> str | None:
     return None
 
 
+def _rem_git_timeout(deadline: float | None, cap: float) -> float | None:
+    if deadline is None:
+        return cap
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        return None
+    return min(cap, max(0.05, rem))
+
+
 def compute_verified_binding(
     root_path: str,
     default_branch: str,
     paths: list[str],
     is_git: bool = True,
+    *,
+    need_verified: bool = True,
 ) -> tuple[str | None, str | None]:
-    """Return (base_sha, verified_sha), setting verified_sha=None if dirty or equal to base_sha."""
+    """Return (base_sha, verified_sha), setting verified_sha=None if dirty, equal to base_sha, or need_verified=False."""
     if not is_git or not os.path.isdir(root_path):
         return None, None
     head_p = run_git_ro(root_path, ["rev-parse", "--verify", "-q", "HEAD"])
@@ -558,6 +575,9 @@ def compute_verified_binding(
         mb = run_git_ro(root_path, ["merge-base", "HEAD", def_ref])
         if mb.returncode == 0 and mb.stdout.strip():
             base_sha = mb.stdout.strip()
+
+    if not need_verified:
+        return base_sha, None
 
     clean_paths = [normalize_rel_path(p, root_path) for p in paths if p and not p.startswith("-")]
     clean_paths = [p for p in clean_paths if p]
@@ -582,9 +602,20 @@ def compute_verified_binding(
     return base_sha, verified_sha
 
 
-def _patch_id_of_diff(root_path: str, diff_args: list[str]) -> str | None:
-    d = run_git_ro(root_path, diff_args, timeout=2.0)
+def _patch_id_of_diff(
+    root_path: str,
+    diff_args: list[str],
+    *,
+    deadline: float | None = None,
+) -> str | None:
+    t_diff = _rem_git_timeout(deadline, 2.0)
+    if t_diff is None:
+        return None
+    d = run_git_ro(root_path, diff_args, timeout=t_diff)
     if d.returncode != 0 or not d.stdout.strip():
+        return None
+    t_pid = _rem_git_timeout(deadline, 1.5)
+    if t_pid is None:
         return None
     try:
         pid = subprocess.run(
@@ -592,7 +623,7 @@ def _patch_id_of_diff(root_path: str, diff_args: list[str]) -> str | None:
             input=d.stdout,
             text=True,
             capture_output=True,
-            timeout=1.5,
+            timeout=t_pid,
             check=False,
         )
         if pid.returncode == 0 and pid.stdout.strip():
@@ -609,21 +640,34 @@ def is_branch_memory_merged(
     base_sha: str | None,
     verified_sha: str | None,
     paths: list[str],
+    *,
+    deadline: float | None = None,
 ) -> bool:
     """3-level branch->default merge verification (Ancestor / Rebase-Cherry / Path-Scoped Squash Patch-ID)."""
     if scope_branch in ("*", default_branch) or not base_sha or not verified_sha or verified_sha == base_sha:
+        return False
+    if deadline is not None and time.monotonic() >= deadline:
         return False
     def_ref = _default_ref(root_path, default_branch)
     if not def_ref:
         return False
 
-    l1 = run_git_ro(root_path, ["merge-base", "--is-ancestor", verified_sha, def_ref])
+    t1 = _rem_git_timeout(deadline, 1.5)
+    if t1 is None:
+        return False
+    l1 = run_git_ro(root_path, ["merge-base", "--is-ancestor", verified_sha, def_ref], timeout=t1)
     if l1.returncode == 0:
         return True
 
-    has_parent = run_git_ro(root_path, ["rev-parse", "--verify", "-q", f"{verified_sha}^"])
+    t2 = _rem_git_timeout(deadline, 1.5)
+    if t2 is None:
+        return False
+    has_parent = run_git_ro(root_path, ["rev-parse", "--verify", "-q", f"{verified_sha}^"], timeout=t2)
     if has_parent.returncode == 0:
-        l2 = run_git_ro(root_path, ["cherry", def_ref, verified_sha, f"{verified_sha}^"])
+        t3 = _rem_git_timeout(deadline, 1.5)
+        if t3 is None:
+            return False
+        l2 = run_git_ro(root_path, ["cherry", def_ref, verified_sha, f"{verified_sha}^"], timeout=t3)
         if l2.returncode == 0 and any(line.startswith("- ") for line in l2.stdout.splitlines()):
             return True
 
@@ -631,25 +675,40 @@ def is_branch_memory_merged(
     clean_paths = [p for p in clean_paths if p]
     if not clean_paths:
         return False
-    branch_changed = run_git_ro(root_path, ["diff", "--quiet", base_sha, verified_sha, "--", *clean_paths])
+    t4 = _rem_git_timeout(deadline, 1.5)
+    if t4 is None:
+        return False
+    branch_changed = run_git_ro(root_path, ["diff", "--quiet", base_sha, verified_sha, "--", *clean_paths], timeout=t4)
     if branch_changed.returncode != 1:
         return False
 
-    same_tree = run_git_ro(root_path, ["diff", "--quiet", verified_sha, def_ref, "--", *clean_paths])
+    t5 = _rem_git_timeout(deadline, 1.5)
+    if t5 is None:
+        return False
+    same_tree = run_git_ro(root_path, ["diff", "--quiet", verified_sha, def_ref, "--", *clean_paths], timeout=t5)
     if same_tree.returncode == 0:
         return True
 
-    branch_pid = _patch_id_of_diff(root_path, ["diff", base_sha, verified_sha, "--", *clean_paths])
+    branch_pid = _patch_id_of_diff(root_path, ["diff", base_sha, verified_sha, "--", *clean_paths], deadline=deadline)
     if not branch_pid:
         return False
-    commits_p = run_git_ro(root_path, ["rev-list", "--no-merges", "-n", "30", f"{base_sha}..{def_ref}", "--", *clean_paths])
+    t6 = _rem_git_timeout(deadline, 1.5)
+    if t6 is None:
+        return False
+    commits_p = run_git_ro(
+        root_path,
+        ["rev-list", "--no-merges", "-n", "30", f"{base_sha}..{def_ref}", "--", *clean_paths],
+        timeout=t6,
+    )
     if commits_p.returncode != 0:
         return False
     for sha in commits_p.stdout.splitlines():
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
         sha = sha.strip()
         if not sha:
             continue
-        c_pid = _patch_id_of_diff(root_path, ["diff-tree", "-p", sha, "--", *clean_paths])
+        c_pid = _patch_id_of_diff(root_path, ["diff-tree", "-p", sha, "--", *clean_paths], deadline=deadline)
         if c_pid and c_pid == branch_pid:
             return True
     return False
@@ -672,11 +731,13 @@ _MAX_PY_WALK_FILES = 300
 _MAX_PY_FILE_BYTES = 1_048_576
 
 
-def _collect_walk_files(targets: list[str], max_files: int = _MAX_PY_WALK_FILES) -> list[str]:
+def _collect_walk_files(targets: list[str], max_files: int = _MAX_PY_WALK_FILES) -> tuple[list[str], bool]:
     files_out: list[str] = []
     seen: set[str] = set()
+    truncated = False
     for target in targets:
         if len(files_out) >= max_files:
+            truncated = True
             break
         if os.path.isfile(target):
             if target not in seen:
@@ -693,8 +754,8 @@ def _collect_walk_files(targets: list[str], max_files: int = _MAX_PY_WALK_FILES)
                     seen.add(fp)
                     files_out.append(fp)
                     if len(files_out) >= max_files:
-                        return files_out
-    return files_out
+                        return files_out, True
+    return files_out, truncated
 
 
 def _rg_or_py_match(
@@ -703,7 +764,7 @@ def _rg_or_py_match(
     word_boundary: bool = False,
     timeout: float = 0.8,
 ) -> bool | None:
-    """Return True if found, False if confirmed absent, None if timed out/errored (inconclusive)."""
+    """Return True if found, False if confirmed absent, None if timed out/errored/truncated (inconclusive)."""
     if not needle:
         return True
     if not targets:
@@ -724,7 +785,7 @@ def _rg_or_py_match(
             return None
         except (OSError, subprocess.SubprocessError):
             return None
-    file_targets = _collect_walk_files(targets, max_files=_MAX_PY_WALK_FILES)
+    file_targets, truncated = _collect_walk_files(targets, max_files=_MAX_PY_WALK_FILES)
     if not file_targets:
         return False
     pat = re.compile(r"\b" + re.escape(needle) + r"\b") if word_boundary else None
@@ -738,6 +799,8 @@ def _rg_or_py_match(
                     return True
         except OSError:
             return None
+    if truncated:
+        return None
     return False
 
 
@@ -785,7 +848,7 @@ def symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> bool
     owner_full, delim, member = split
     if delim == "." and member.lower() in _FILE_EXTS:
         return False
-    if not _IDENT_MIN3_RE.match(member):
+    if not _IDENT_MIN2_RE.match(member):
         return False
     m3 = _rg_or_py_match(targets, member, word_boundary=True, timeout=timeout)
     if m3 is not True:
@@ -827,7 +890,9 @@ _root_has_source_files = root_has_source_files
 
 
 def read_code_slices(root_path: str, paths: list[str], symbols: list[str], max_chars: int = 2400) -> str:
-    """Extract small read-only code snippets around cited symbols/files for Tier-2 arbitration."""
+    """Extract small read-only, secret-blocked, scrubbed code snippets around cited symbols/files for Tier-2 arbitration."""
+    from .scrub import is_secret_path, redact_with_gitleaks, scrub_text
+
     if not root_path or not os.path.isdir(root_path):
         return ""
     real_root = os.path.realpath(root_path)
@@ -837,8 +902,12 @@ def read_code_slices(root_path: str, paths: list[str], symbols: list[str], max_c
         norm = normalize_rel_path(rel, root_path)
         if not norm or norm == ".":
             continue
+        if is_secret_path(norm, root_path=real_root):
+            continue
         full = os.path.realpath(os.path.join(real_root, norm))
         if not full.startswith(real_root.rstrip(os.sep) + os.sep) or not os.path.isfile(full):
+            continue
+        if is_secret_path(full, root_path=real_root):
             continue
         try:
             with open(full, "r", encoding="utf-8", errors="replace") as fh:
@@ -851,7 +920,9 @@ def read_code_slices(root_path: str, paths: list[str], symbols: list[str], max_c
                 hit_idx = max(0, idx - 10)
                 break
         snippet = "".join(lines[hit_idx : hit_idx + 25])
-        chunk = f"--- {norm} (L{hit_idx + 1}-L{min(len(lines), hit_idx + 25)}) ---\n{snippet}"
+        safe_snip = scrub_text(snippet, max_len=1200)
+        safe_snip, _flagged = redact_with_gitleaks(safe_snip, max_len=1200)
+        chunk = f"--- {norm} (L{hit_idx + 1}-L{min(len(lines), hit_idx + 25)}) ---\n{safe_snip}"
         if total + len(chunk) > max_chars:
             break
         out.append(chunk)

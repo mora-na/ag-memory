@@ -38,9 +38,9 @@ from .memory_crud import (
     _content_hash,
     _json_list,
     _split_tokens,
-    _upsert_conflict_alert,
     normalize_scope_branch,
     resolve_project_for_op,
+    upsert_memory_tx,
 )
 from .scrub import gitleaks_clean, scrub_text
 from .telemetry import log_event, prune_old_logs
@@ -73,13 +73,18 @@ def _sync_pid_stats(data_dir: str, dbp: str, pid: str) -> None:
         p_ro.close()
 
 
+def _chunked(items: list[Any], size: int = 400) -> Iterator[list[Any]]:
+    for idx in range(0, len(items), size):
+        yield items[idx : idx + size]
+
+
 def _reclaim_single_project_locked(
     data_dir: str,
     pid: str,
     dbp: str,
     now: int,
 ) -> tuple[int, int]:
-    """Reclaim expired/orphan leases for ONE project while holding project_lock(data_dir, pid).
+    """Reclaim expired/orphan leases and immediately heal ANY uncommitted lease found in committed_leases.
 
     Strict lock order: project_lock(pid) -> project.db -> short registry.db RW.
     Returns (reclaimed_wal_rows, healed_leases).
@@ -101,16 +106,19 @@ def _reclaim_single_project_locked(
 
     active_lids: set[str] = set()
     uncommitted_lids: dict[str, int] = {}
+    all_uncommitted: set[str] = set()
     for lr in lease_rows:
         lid = str(lr["lease_id"])
         ca = lr["committed_at"]
         exp = int(lr["expires_at"])
         if ca is None:
+            all_uncommitted.add(lid)
             if exp >= now:
                 active_lids.add(lid)
             else:
                 uncommitted_lids[lid] = exp
         elif int(ca) == -1:
+            all_uncommitted.add(lid)
             uncommitted_lids[lid] = exp
 
     p_ro = open_proj_ro(dbp)
@@ -120,7 +128,7 @@ def _reclaim_single_project_locked(
     orphan_ids: list[int] = []
     orphan_lids: set[str] = set()
     try:
-        check_lids = set(uncommitted_lids.keys())
+        check_lids = set(all_uncommitted)
         leased_rows = p_ro.execute(
             "SELECT id, lease_id FROM wal_events WHERE project_id = ? AND processed_state = 'leased'",
             (pid,),
@@ -129,18 +137,17 @@ def _reclaim_single_project_locked(
             wlid = str(wr["lease_id"] or "")
             if wlid:
                 check_lids.add(wlid)
-        if check_lids:
-            ph = ",".join("?" for _ in check_lids)
+        for chunk in _chunked(list(check_lids)):
+            ph = ",".join("?" for _ in chunk)
             for cr in p_ro.execute(
                 f"SELECT lease_id, committed_at FROM committed_leases WHERE lease_id IN ({ph})",
-                list(check_lids),
+                chunk,
             ).fetchall():
                 committed_map[str(cr["lease_id"])] = int(cr["committed_at"])
 
         for wr in leased_rows:
             wlid = str(wr["lease_id"] or "")
             if wlid in committed_map:
-                # Commit already landed in project.db; do NOT reset WAL rows.
                 continue
             if (not wlid) or (wlid not in active_lids):
                 orphan_ids.append(int(wr["id"]))
@@ -149,10 +156,12 @@ def _reclaim_single_project_locked(
     finally:
         p_ro.close()
 
-    for lid in uncommitted_lids:
+    # Heal ANY uncommitted lease present in committed_leases immediately (even if unexpired)
+    for lid in all_uncommitted:
         if lid in committed_map:
             healed.append((lid, committed_map[lid]))
-        elif lid not in active_lids:
+    for lid in uncommitted_lids:
+        if lid not in committed_map and lid not in active_lids:
             aborted.append(lid)
     for lid in orphan_lids:
         if lid not in committed_map and lid not in active_lids and lid not in aborted:
@@ -162,28 +171,32 @@ def _reclaim_single_project_locked(
         p_rw = open_proj_rw(dbp)
         try:
             p_rw.execute("BEGIN IMMEDIATE;")
-            ph = ",".join("?" for _ in orphan_ids)
-            cur = p_rw.execute(
-                f"UPDATE wal_events SET processed_state = 'pending', lease_id = NULL "
-                f"WHERE id IN ({ph}) AND processed_state = 'leased'",
-                orphan_ids,
-            )
-            reclaimed += cur.rowcount or 0
-            if (cur.rowcount or 0) > 0:
-                conv_rows = p_rw.execute(
-                    f"SELECT DISTINCT conversation_id FROM wal_events WHERE project_id = ? AND id IN ({ph})",
-                    [pid, *orphan_ids],
-                ).fetchall()
-                for cr in conv_rows:
-                    recompute_wal_episode(
-                        p_rw,
-                        pid,
-                        str(cr["conversation_id"]),
-                        bump_edit_seq=False,
-                        mark_stop_synced=False,
-                    )
+            conv_set: set[str] = set()
+            for chunk in _chunked(orphan_ids):
+                ph = ",".join("?" for _ in chunk)
+                cur = p_rw.execute(
+                    f"UPDATE wal_events SET processed_state = 'pending', lease_id = NULL "
+                    f"WHERE id IN ({ph}) AND processed_state = 'leased'",
+                    chunk,
+                )
+                reclaimed += cur.rowcount or 0
+                if (cur.rowcount or 0) > 0:
+                    conv_rows = p_rw.execute(
+                        f"SELECT DISTINCT conversation_id FROM wal_events WHERE project_id = ? AND id IN ({ph})",
+                        [pid, *chunk],
+                    ).fetchall()
+                    for cr in conv_rows:
+                        conv_set.add(str(cr["conversation_id"]))
+            for cid in conv_set:
+                recompute_wal_episode(
+                    p_rw,
+                    pid,
+                    cid,
+                    bump_edit_seq=False,
+                    mark_stop_synced=False,
+                )
             p_rw.execute("COMMIT;")
-            if (cur.rowcount or 0) > 0:
+            if reclaimed > 0:
                 sync_project_pending_stats(data_dir, p_rw, pid)
         except BaseException:
             try:
@@ -309,140 +322,135 @@ def prepare_batch(
 
     reclaim_expired_leases(None, data_dir, now)
 
+    candidates: list[tuple[str, str, str, str, str]] = []
     reg = open_registry_rw(data_dir)
     try:
         if workspace_path:
             ctx = resolve_workspace(workspace_path, workspace_path)
             if ctx is not None:
                 ctx = register_or_resolve_project(reg, ctx, create=False)
-                target_pid = ctx.project_id
-                root_path = ctx.root_path
-                slug = ctx.slug
-                cur_branch = ctx.branch
-                default_branch = ctx.default_branch
+                candidates.append((ctx.project_id, ctx.root_path, ctx.slug, ctx.branch, ctx.default_branch))
         elif project_id:
             row = reg.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
             if row is not None:
-                target_pid = str(row["project_id"])
-                root_path = str(row["root_path"])
-                slug = str(row["slug"])
-                default_branch = str(row["default_branch"])
-                cur_branch = default_branch
+                def_br = str(row["default_branch"])
+                candidates.append((str(row["project_id"]), str(row["root_path"]), str(row["slug"]), def_br, def_br))
         else:
-            row = reg.execute(
+            rows = reg.execute(
                 "SELECT * FROM projects WHERE has_pending_wal = 1 "
-                "ORDER BY last_gc_at ASC, oldest_pending_at ASC LIMIT 1"
-            ).fetchone()
-            if row is not None:
-                target_pid = str(row["project_id"])
-                root_path = str(row["root_path"])
-                slug = str(row["slug"])
-                default_branch = str(row["default_branch"])
-                cur_branch = default_branch
+                "ORDER BY last_gc_at ASC, oldest_pending_at ASC"
+            ).fetchall()
+            for row in rows:
+                def_br = str(row["default_branch"])
+                candidates.append((str(row["project_id"]), str(row["root_path"]), str(row["slug"]), def_br, def_br))
     finally:
         reg.close()
 
-    if not target_pid:
+    if not candidates:
         return {"lease_id": None, "status": "NO_WORK"}
 
-    dbp = find_project_db_by_id(data_dir, target_pid)
     eff_limit = max(1, min(int(limit or cfg["gc"]["batch_limit"]), 80))
     aligned_extra = 0
+    selected_info: tuple[str, str, str, str, str, str] | None = None
+    wal_rows: list[sqlite3.Row] = []
+    ev_ids: list[int] = []
 
-    with project_lock(data_dir, target_pid):
-        if not dbp or not os.path.exists(dbp):
-            reg_clr = open_registry_rw(data_dir)
+    for c_pid, c_root, c_slug, c_branch, c_def_br in candidates:
+        dbp_c = find_project_db_by_id(data_dir, c_pid)
+        with project_lock(data_dir, c_pid):
+            if not dbp_c or not os.path.exists(dbp_c):
+                reg_clr = open_registry_rw(data_dir)
+                try:
+                    reg_clr.execute("BEGIN IMMEDIATE;")
+                    reg_clr.execute(
+                        "UPDATE projects SET has_pending_wal = 0, pending_wal_count = 0, oldest_pending_at = 0 WHERE project_id = ?",
+                        (c_pid,),
+                    )
+                    reg_clr.execute("COMMIT;")
+                finally:
+                    reg_clr.close()
+                continue
+
+            con = open_proj_rw(dbp_c)
+            lease_inserted = False
             try:
-                reg_clr.execute("BEGIN IMMEDIATE;")
-                reg_clr.execute(
-                    "UPDATE projects SET has_pending_wal = 0, pending_wal_count = 0, oldest_pending_at = 0 WHERE project_id = ?",
-                    (target_pid,),
+                con.execute("BEGIN IMMEDIATE;")
+                cand_wal = list(
+                    con.execute(
+                        """
+                        SELECT * FROM wal_events
+                        WHERE project_id = ? AND processed_state = 'pending'
+                        ORDER BY id ASC LIMIT ?
+                        """,
+                        (c_pid, eff_limit),
+                    ).fetchall()
                 )
-                reg_clr.execute("COMMIT;")
-            finally:
-                reg_clr.close()
-            return {"lease_id": None, "status": "NO_WORK"}
+                if not cand_wal:
+                    con.execute("COMMIT;")
+                    sync_project_pending_stats(data_dir, con, c_pid)
+                    continue
 
-        reg_ins = open_registry_rw(data_dir)
-        try:
-            reg_ins.execute("BEGIN IMMEDIATE;")
-            reg_ins.execute(
-                """
-                INSERT INTO gc_leases(lease_id, project_id, model_tier, max_wal_id, event_ids_json, claimed_at, expires_at, committed_at)
-                VALUES (?, ?, ?, 0, '[]', ?, ?, NULL)
-                """,
-                (lease_id, target_pid, model_tier, now, now + lease_ttl),
-            )
-            reg_ins.execute("COMMIT;")
-        finally:
-            reg_ins.close()
+                if len(cand_wal) == eff_limit and len(cand_wal) < 100:
+                    last_conv = str(cand_wal[-1]["conversation_id"])
+                    last_id = int(cand_wal[-1]["id"])
+                    extra_cap = min(25, 100 - len(cand_wal))
+                    tail_rows = con.execute(
+                        """
+                        SELECT * FROM wal_events
+                        WHERE project_id = ? AND processed_state = 'pending' AND id > ?
+                        ORDER BY id ASC LIMIT ?
+                        """,
+                        (c_pid, last_id, extra_cap),
+                    ).fetchall()
+                    for tr in tail_rows:
+                        if str(tr["conversation_id"]) != last_conv:
+                            break
+                        cand_wal.append(tr)
+                        aligned_extra += 1
 
-        con = open_proj_rw(dbp)
-        try:
-            con.execute("BEGIN IMMEDIATE;")
-            wal_rows = list(
+                ev_ids = [int(r["id"]) for r in cand_wal]
+                max_wal_id = max(ev_ids)
+
+                # Register lease ONLY after confirming non-empty pending WAL (zero fake aborted leases on NO_WORK)
+                reg_ins = open_registry_rw(data_dir)
+                try:
+                    reg_ins.execute("BEGIN IMMEDIATE;")
+                    reg_ins.execute(
+                        """
+                        INSERT INTO gc_leases(lease_id, project_id, model_tier, max_wal_id, event_ids_json, claimed_at, expires_at, committed_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                        """,
+                        (lease_id, c_pid, model_tier, max_wal_id, json.dumps(ev_ids), now, now + lease_ttl),
+                    )
+                    reg_ins.execute("COMMIT;")
+                    lease_inserted = True
+                finally:
+                    reg_ins.close()
+
+                placeholders = ",".join("?" for _ in ev_ids)
                 con.execute(
-                    """
-                    SELECT * FROM wal_events
-                    WHERE project_id = ? AND processed_state = 'pending'
-                    ORDER BY id ASC LIMIT ?
-                    """,
-                    (target_pid, eff_limit),
-                ).fetchall()
-            )
-            if not wal_rows:
+                    f"UPDATE wal_events SET processed_state = 'leased', lease_id = ? WHERE id IN ({placeholders})",
+                    [lease_id, *ev_ids],
+                )
                 con.execute("COMMIT;")
-                _abort_lease(data_dir, lease_id, clear_pending_pid=target_pid)
-                sync_project_pending_stats(data_dir, con, target_pid)
-                return {"lease_id": None, "status": "NO_WORK"}
+                sync_project_pending_stats(data_dir, con, c_pid)
+                wal_rows = cand_wal
+                selected_info = (c_pid, c_root, c_slug, c_branch, c_def_br, dbp_c)
+                break
+            except BaseException:
+                try:
+                    con.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                if lease_inserted:
+                    _abort_lease(data_dir, lease_id)
+                raise
+            finally:
+                con.close()
 
-            if len(wal_rows) == eff_limit and len(wal_rows) < 100:
-                last_conv = str(wal_rows[-1]["conversation_id"])
-                last_id = int(wal_rows[-1]["id"])
-                extra_cap = min(25, 100 - len(wal_rows))
-                tail_rows = con.execute(
-                    """
-                    SELECT * FROM wal_events
-                    WHERE project_id = ? AND processed_state = 'pending' AND id > ?
-                    ORDER BY id ASC LIMIT ?
-                    """,
-                    (target_pid, last_id, extra_cap),
-                ).fetchall()
-                for tr in tail_rows:
-                    if str(tr["conversation_id"]) != last_conv:
-                        break
-                    wal_rows.append(tr)
-                    aligned_extra += 1
-
-            ev_ids = [int(r["id"]) for r in wal_rows]
-            max_wal_id = max(ev_ids)
-            placeholders = ",".join("?" for _ in ev_ids)
-            con.execute(
-                f"UPDATE wal_events SET processed_state = 'leased', lease_id = ? WHERE id IN ({placeholders})",
-                [lease_id, *ev_ids],
-            )
-            con.execute("COMMIT;")
-            sync_project_pending_stats(data_dir, con, target_pid)
-        except BaseException:
-            try:
-                con.execute("ROLLBACK;")
-            except sqlite3.Error:
-                pass
-            _abort_lease(data_dir, lease_id)
-            raise
-        finally:
-            con.close()
-
-        reg2 = open_registry_rw(data_dir)
-        try:
-            reg2.execute("BEGIN IMMEDIATE;")
-            reg2.execute(
-                "UPDATE gc_leases SET max_wal_id = ?, event_ids_json = ? WHERE lease_id = ?",
-                (max_wal_id, json.dumps(ev_ids), lease_id),
-            )
-            reg2.execute("COMMIT;")
-        finally:
-            reg2.close()
+    if selected_info is None:
+        return {"lease_id": None, "status": "NO_WORK"}
+    target_pid, root_path, slug, cur_branch, default_branch, dbp = selected_info
 
     con_ro = open_proj_ro(dbp)
     pinned_redlines: list[dict[str, Any]] = []
@@ -529,6 +537,7 @@ def _prepare_commit_upserts(
     is_git: bool,
     *,
     sem_cfg: dict[str, Any] | None = None,
+    data_dir: str = "",
 ) -> list[dict[str, Any]]:
     from .semantic import fetch_embedding
 
@@ -556,7 +565,7 @@ def _prepare_commit_upserts(
         if not ok:
             raise ValueError(reason)
         base_sha, verified_sha = compute_verified_binding(root_path, default_branch, ps, is_git)
-        sem_vec = fetch_embedding(f"{t}\n{s}", sem_cfg) if sem_model else None
+        sem_vec = fetch_embedding(f"{t}\n{s}", sem_cfg, data_dir=data_dir) if sem_model else None
         prepared.append(
             {
                 "kind": kind,
@@ -619,15 +628,17 @@ def commit_batch(
     arch_list = archive_ids or []
     sem_cfg = load_config(data_dir).get("recall", {}).get("semantic")
     # Pre-validate secrets, compute embeddings, and pre-compute git verified bindings strictly OUTSIDE project write txns
-    prepared = _prepare_commit_upserts(upserts or [], root_path, default_branch, is_git, sem_cfg=sem_cfg)
-    from .semantic import upsert_memory_vector
+    prepared = _prepare_commit_upserts(upserts or [], root_path, default_branch, is_git, sem_cfg=sem_cfg, data_dir=data_dir)
 
     committed_ids: list[str] = []
     archived_count = 0
     ev_ids: list[int] = []
     still_pending = 0
+    registry_sync_deferred = False
 
     with project_lock(data_dir, target_pid):
+        # Refresh timestamp AFTER external I/O and lock wait to prevent stale lease expiry checks
+        now = int(time.time())
         reg_chk = open_registry_rw(data_dir)
         try:
             lrow2 = reg_chk.execute("SELECT * FROM gc_leases WHERE lease_id = ?", (lease_id,)).fetchone()
@@ -670,173 +681,31 @@ def commit_batch(
                 archived_count += 1
 
             for u in prepared:
-                sup = u["supersedes_id"]
-                c_hash = _content_hash(u["kind"], u["title"], u["summary"])
-                existing = con.execute(
-                    "SELECT id, pinned, status, supersedes_id FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
-                    (target_pid, u["scope_branch"], c_hash),
-                ).fetchone()
-
-                if sup:
-                    trow = con.execute(
-                        "SELECT id, pinned FROM memories WHERE id = ? AND project_id = ?",
-                        (str(sup), target_pid),
-                    ).fetchone()
-                    if trow is None:
-                        raise ValueError(f"supersedes_id cross-project or missing: {sup}")
-                    if u["status"] == "conflict":
-                        cid, _ = _upsert_conflict_alert(
-                            con,
-                            target_pid,
-                            str(trow["id"]),
-                            u["title"],
-                            u["summary"],
-                            u["why_context"],
-                            u["paths"],
-                            u["symbols"],
-                            u["tags"],
-                            now,
-                            drift_fingerprint="",
-                            scope_branch="*",
-                        )
-                        committed_ids.append(cid)
-                        continue
-                    if int(trow["pinned"]) == 1:
-                        raise ValueError(f"Cannot supersede pinned=1 target {sup} with status=active")
-                    # Guard self-supersede: do NOT mark row superseded or reactivate a superseded row with same hash
-                    if existing is not None and str(existing["id"]) == str(sup):
-                        if str(existing["status"]) == "superseded":
-                            committed_ids.append(str(existing["id"]))
-                            continue
-                    else:
-                        con.execute(
-                            "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND pinned = 0",
-                            (now, str(sup)),
-                        )
-                elif u["status"] == "conflict":
-                    cid, _ = _upsert_conflict_alert(
-                        con,
-                        target_pid,
-                        None,
-                        u["title"],
-                        u["summary"],
-                        u["why_context"],
-                        u["paths"],
-                        u["symbols"],
-                        u["tags"],
-                        now,
-                        drift_fingerprint="",
-                        scope_branch=u["scope_branch"],
-                    )
-                    committed_ids.append(cid)
-                    continue
-
-                base_sha, verified_sha = u["base_sha"], u["verified_sha"]
-                if existing is not None:
-                    if int(existing["pinned"]) == 1:
-                        committed_ids.append(str(existing["id"]))
-                        continue
-                    mem_id = str(existing["id"])
-                    # Prevent self-referencing supersedes_id
-                    safe_sup = None if (sup and str(sup) == mem_id) else sup
-                    core_tok, detail_tok, fts_tok = _split_tokens(
-                        target_pid,
-                        u["title"],
-                        u["summary"],
-                        u["paths"],
-                        u["symbols"],
-                        u["tags"],
-                        u["body"],
-                        why_context=u["why_context"],
-                        mem_id=mem_id,
-                    )
-                    con.execute(
-                        """
-                        UPDATE memories SET
-                            layer = ?, status = 'active', drift_status = 'ok', drifted_since = 0,
-                            importance = ?, confidence = ?,
-                            why_context = ?, body = ?, paths_json = ?, symbols_json = ?, tags_json = ?,
-                            base_sha = ?, verified_sha = ?, supersedes_id = COALESCE(?, supersedes_id),
-                            core_tokens = ?, detail_tokens = ?, fts_tokens = ?, updated_at = ?, verified_at = ?
-                        WHERE id = ? AND pinned = 0
-                        """,
-                        (
-                            u["layer"],
-                            u["importance"],
-                            u["confidence"],
-                            u["why_context"],
-                            u["body"],
-                            json.dumps(u["paths"], ensure_ascii=False),
-                            json.dumps(u["symbols"], ensure_ascii=False),
-                            json.dumps(u["tags"], ensure_ascii=False),
-                            base_sha,
-                            verified_sha,
-                            safe_sup,
-                            core_tok,
-                            detail_tok,
-                            fts_tok,
-                            now,
-                            now,
-                            mem_id,
-                        ),
-                    )
-                    if u.get("sem_vec") and u.get("sem_model"):
-                        upsert_memory_vector(con, mem_id, str(u["sem_model"]), c_hash, u["sem_vec"])
-                    committed_ids.append(mem_id)
-                    continue
-
-                mid = make_memory_id()
-                core_tok, detail_tok, fts_tok = _split_tokens(
+                res_u = upsert_memory_tx(
+                    con,
                     target_pid,
-                    u["title"],
-                    u["summary"],
-                    u["paths"],
-                    u["symbols"],
-                    u["tags"],
-                    u["body"],
+                    kind=u["kind"],
+                    layer=u["layer"],
+                    status=u["status"],
+                    title=u["title"],
+                    summary=u["summary"],
                     why_context=u["why_context"],
-                    mem_id=mid,
+                    body=u["body"],
+                    paths=u["paths"],
+                    symbols=u["symbols"],
+                    tags=u["tags"],
+                    scope_branch=u["scope_branch"],
+                    importance=u["importance"],
+                    confidence=u["confidence"],
+                    base_sha=u["base_sha"],
+                    verified_sha=u["verified_sha"],
+                    supersedes_id=u["supersedes_id"],
+                    now=now,
+                    sem_model=str(u.get("sem_model") or ""),
+                    sem_vec=u.get("sem_vec"),
+                    on_pinned_supersede="error",
                 )
-                con.execute(
-                    """
-                    INSERT INTO memories(
-                        id, project_id, scope_branch, layer, kind, status, pinned, drift_status, drifted_since,
-                        importance, confidence, title, summary, why_context, body,
-                        paths_json, symbols_json, tags_json, base_sha, verified_sha,
-                        supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
-                        created_at, updated_at, verified_at
-                    ) VALUES (?, ?, ?, ?, ?, 'active', 0, 'ok', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        mid,
-                        target_pid,
-                        u["scope_branch"],
-                        u["layer"],
-                        u["kind"],
-                        u["importance"],
-                        u["confidence"],
-                        u["title"],
-                        u["summary"],
-                        u["why_context"],
-                        u["body"],
-                        json.dumps(u["paths"], ensure_ascii=False),
-                        json.dumps(u["symbols"], ensure_ascii=False),
-                        json.dumps(u["tags"], ensure_ascii=False),
-                        base_sha,
-                        verified_sha,
-                        sup,
-                        c_hash,
-                        core_tok,
-                        detail_tok,
-                        fts_tok,
-                        now,
-                        now,
-                        now,
-                    ),
-                )
-                if u.get("sem_vec") and u.get("sem_model"):
-                    upsert_memory_vector(con, mid, str(u["sem_model"]), c_hash, u["sem_vec"])
-                committed_ids.append(mid)
+                committed_ids.append(str(res_u["id"]))
 
             if ev_ids:
                 final_state = "distilled" if (prepared or arch_list) else "discarded"
@@ -870,32 +739,45 @@ def commit_batch(
             ).fetchone()
             still_pending = 1 if (rem and int(rem["c"]) > 0) else 0
             con.execute("COMMIT;")
-
-            reg2 = open_registry_rw(data_dir)
-            try:
-                reg2.execute("BEGIN IMMEDIATE;")
-                reg2.execute(
-                    "UPDATE gc_leases SET committed_at = ? WHERE lease_id = ? AND (committed_at IS NULL OR committed_at = -1)",
-                    (now, lease_id),
-                )
-                reg2.execute("COMMIT;")
-            finally:
-                reg2.close()
-
-            # Always advance last_gc_at on commit so high-volume projects cannot starve siblings.
-            sync_project_pending_stats(
-                data_dir,
-                con,
-                target_pid,
-                last_gc_at=now,
-                last_seen_at=None,
-            )
         except BaseException:
             try:
                 con.execute("ROLLBACK;")
             except sqlite3.Error:
                 pass
             raise
+        else:
+            # Post-commit registry sync is decoupled so a transient registry lock never triggers rollback/false error
+            try:
+                reg2 = open_registry_rw(data_dir)
+                try:
+                    reg2.execute("BEGIN IMMEDIATE;")
+                    reg2.execute(
+                        "UPDATE gc_leases SET committed_at = ? WHERE lease_id = ? AND (committed_at IS NULL OR committed_at = -1)",
+                        (now, lease_id),
+                    )
+                    reg2.execute("COMMIT;")
+                finally:
+                    reg2.close()
+                sync_project_pending_stats(
+                    data_dir,
+                    con,
+                    target_pid,
+                    last_gc_at=now,
+                    last_seen_at=None,
+                )
+            except sqlite3.Error as exc:
+                registry_sync_deferred = True
+                log_event(
+                    data_dir,
+                    "gc",
+                    "commit_batch_registry_sync",
+                    level="warn",
+                    project_id=target_pid,
+                    slug=slug,
+                    outcome="deferred",
+                    error=f"{type(exc).__name__}: {exc}",
+                    details={"lease_id": lease_id},
+                )
         finally:
             con.close()
 
@@ -912,9 +794,10 @@ def commit_batch(
             "archived": archived_count,
             "distilled_wal": len(ev_ids),
             "remaining_pending": still_pending,
+            "registry_sync_deferred": registry_sync_deferred,
         },
     )
-    return {
+    out_commit: dict[str, Any] = {
         "status": "committed",
         "project_id": target_pid,
         "committed_ids": committed_ids,
@@ -922,6 +805,9 @@ def commit_batch(
         "distilled_wal_count": len(ev_ids),
         "remaining_pending": still_pending,
     }
+    if registry_sync_deferred:
+        out_commit["registry_sync_deferred"] = True
+    return out_commit
 
 
 def resolve_conflict(
@@ -932,7 +818,7 @@ def resolve_conflict(
     resolution: dict[str, Any] | None = None,
     project_id: str | None = None,
 ) -> dict[str, Any]:
-    """Tier-2 arbiter conflict resolution (`dismiss` | `relocate_scope` | `supersede`) in a single atomic txn."""
+    """Tier-2 arbiter resolution for M-* conflicts AND synthetic DRIFT-M-* stale_drift items under project_lock."""
     if action not in ("dismiss", "relocate_scope", "supersede"):
         raise ValueError(f"Unsupported conflict resolution action: {action}")
     resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path, project_id=project_id, create=False)
@@ -942,32 +828,60 @@ def resolve_conflict(
     if not os.path.exists(dbp):
         raise ValueError("Project DB missing")
 
+    is_stale_drift = str(conflict_id or "").startswith("DRIFT-")
+    drift_target_id = conflict_id[len("DRIFT-") :] if is_stale_drift else ""
     res = resolution or {}
-    now = int(time.time())
+    sem_cfg = load_config(data_dir).get("recall", {}).get("semantic")
+    sem_model = str(sem_cfg.get("model") or "") if (isinstance(sem_cfg, dict) and sem_cfg.get("enabled")) else ""
 
     con_ro = open_proj_ro(dbp)
     if con_ro is None:
         raise ValueError("Unable to open project DB read-only")
     try:
-        crow0 = con_ro.execute(
-            "SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'conflict'",
-            (conflict_id, ctx.project_id),
-        ).fetchone()
-        if crow0 is None:
-            raise ValueError(f"Open conflict not found: {conflict_id}")
-        target_id = str(crow0["supersedes_id"]) if crow0["supersedes_id"] else None
-        trow0 = None
-        if target_id:
+        if is_stale_drift:
+            crow0 = None
+            target_id: str | None = drift_target_id
             trow0 = con_ro.execute(
-                "SELECT * FROM memories WHERE id = ? AND project_id = ?",
-                (target_id, ctx.project_id),
+                "SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'active'",
+                (drift_target_id, ctx.project_id),
             ).fetchone()
             if trow0 is None:
-                raise ValueError("Target memory missing")
+                raise ValueError(f"Stale-drift target memory not found or inactive: {conflict_id}")
+        else:
+            crow0 = con_ro.execute(
+                "SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'conflict'",
+                (conflict_id, ctx.project_id),
+            ).fetchone()
+            if crow0 is None:
+                raise ValueError(f"Open conflict not found: {conflict_id}")
+            target_id = str(crow0["supersedes_id"]) if crow0["supersedes_id"] else None
+            trow0 = None
+            if target_id:
+                trow0 = con_ro.execute(
+                    "SELECT * FROM memories WHERE id = ? AND project_id = ?",
+                    (target_id, ctx.project_id),
+                ).fetchone()
+                if trow0 is None:
+                    raise ValueError("Target memory missing")
     finally:
         con_ro.close()
 
-    if action == "relocate_scope":
+    base_sha: str | None = None
+    verified_sha: str | None = None
+    sem_vec: list[float] | None = None
+    new_paths: list[str] = []
+    new_syms: list[str] = []
+    clean_title = clean_summary = clean_why = clean_body = branch_val = new_kind = new_layer = ""
+    clean_paths: list[str] = []
+    clean_syms: list[str] = []
+    clean_tags: list[str] = []
+    imp = 3
+
+    if action == "dismiss" and is_stale_drift:
+        assert trow0 is not None
+        d_paths = json.loads(trow0["paths_json"] or "[]")
+        base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, d_paths, ctx.is_git)
+    elif action == "relocate_scope":
         if not target_id or trow0 is None:
             raise ValueError("Conflict has no target supersedes_id for relocate_scope")
         if int(trow0["pinned"]) == 1:
@@ -977,10 +891,12 @@ def resolve_conflict(
         ok, reason = gitleaks_clean("\n".join([*new_paths, *new_syms]))
         if not ok:
             raise ValueError(reason)
+        base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, new_paths, ctx.is_git)
     elif action == "supersede":
         if trow0 is not None and int(trow0["pinned"]) == 1:
             raise ValueError("Target memory is pinned=1; run ag_memory_cli.py unpin/edit in user terminal")
         src = trow0 if trow0 is not None else crow0
+        assert src is not None
         new_kind = str(res.get("kind") or src["kind"])
         new_layer = str(res.get("layer") or "L2_SEMANTIC")
         if new_kind not in _VALID_KINDS or new_layer not in _VALID_LAYERS:
@@ -1004,93 +920,208 @@ def resolve_conflict(
             raise ValueError(reason)
         base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, clean_paths, ctx.is_git)
         imp = max(1, min(5, int(res.get("importance") or src["importance"])))
+        if sem_model:
+            from .semantic import fetch_embedding
 
-    con = open_proj_rw(dbp)
-    try:
-        con.execute("BEGIN IMMEDIATE;")
-        crow = con.execute(
-            "SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'conflict'",
-            (conflict_id, ctx.project_id),
-        ).fetchone()
-        if crow is None:
-            con.execute("ROLLBACK;")
-            raise ValueError(f"Open conflict not found: {conflict_id}")
+            sem_vec = fetch_embedding(f"{clean_title}\n{clean_summary}", sem_cfg, data_dir=data_dir)
 
-        if action == "dismiss":
-            con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (now, conflict_id))
-            con.execute("COMMIT;")
-            log_event(
-                data_dir,
-                "ops",
-                "resolve_conflict",
-                project_id=ctx.project_id,
-                slug=ctx.slug,
-                outcome="dismissed",
-                details={"conflict_id": conflict_id},
-            )
-            return {"status": "dismissed", "conflict_id": conflict_id}
+    from .semantic import upsert_memory_vector
 
-        if action == "relocate_scope":
-            assert target_id is not None and trow0 is not None
-            core_tok, detail_tok, fts_tok = _split_tokens(
-                ctx.project_id,
-                str(trow0["title"]),
-                str(trow0["summary"]),
-                new_paths,
-                new_syms,
-                json.loads(trow0["tags_json"] or "[]"),
-                str(trow0["body"]),
-                why_context=str(trow0["why_context"]),
-                mem_id=target_id,
-            )
-            con.execute(
-                "UPDATE memories SET paths_json = ?, symbols_json = ?, drift_status = 'ok', drifted_since = 0, "
-                "core_tokens = ?, detail_tokens = ?, fts_tokens = ?, verified_at = ?, updated_at = ? "
-                "WHERE id = ? AND pinned = 0",
-                (
-                    json.dumps(new_paths, ensure_ascii=False),
-                    json.dumps(new_syms, ensure_ascii=False),
-                    core_tok,
-                    detail_tok,
-                    fts_tok,
-                    now,
-                    now,
-                    target_id,
-                ),
-            )
-            con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (now, conflict_id))
-            con.execute("COMMIT;")
-            log_event(
-                data_dir,
-                "ops",
-                "resolve_conflict",
-                project_id=ctx.project_id,
-                slug=ctx.slug,
-                outcome="relocated",
-                details={"conflict_id": conflict_id, "target_id": target_id},
-            )
-            return {"status": "relocated", "target_id": target_id, "conflict_id": conflict_id}
+    with project_lock(data_dir, ctx.project_id):
+        now = int(time.time())
+        con = open_proj_rw(dbp)
+        try:
+            con.execute("BEGIN IMMEDIATE;")
+            if is_stale_drift:
+                trow = con.execute(
+                    "SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'active'",
+                    (drift_target_id, ctx.project_id),
+                ).fetchone()
+                if trow is None:
+                    con.execute("ROLLBACK;")
+                    raise ValueError(f"Stale-drift target memory not found or inactive: {conflict_id}")
+                if int(trow["pinned"]) == 1:
+                    con.execute("ROLLBACK;")
+                    raise ValueError("Target memory is pinned=1; run ag_memory_cli.py unpin/edit in user terminal")
+                crow = None
+            else:
+                crow = con.execute(
+                    "SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'conflict'",
+                    (conflict_id, ctx.project_id),
+                ).fetchone()
+                if crow is None:
+                    con.execute("ROLLBACK;")
+                    raise ValueError(f"Open conflict not found: {conflict_id}")
+                trow = None
+                if target_id:
+                    trow = con.execute(
+                        "SELECT * FROM memories WHERE id = ? AND project_id = ?",
+                        (target_id, ctx.project_id),
+                    ).fetchone()
+                    if trow is None:
+                        con.execute("ROLLBACK;")
+                        raise ValueError("Target memory missing")
+                    if action in ("relocate_scope", "supersede") and int(trow["pinned"]) == 1:
+                        con.execute("ROLLBACK;")
+                        raise ValueError("Target memory is pinned=1; run ag_memory_cli.py unpin/edit in user terminal")
 
-        if target_id:
-            con.execute(
-                "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND pinned = 0",
-                (now, target_id),
-            )
-        con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (now, conflict_id))
+            if action == "dismiss":
+                if is_stale_drift:
+                    cur_d = con.execute(
+                        "UPDATE memories SET drift_status = 'ok', drifted_since = 0, "
+                        "base_sha = COALESCE(?, base_sha), verified_sha = COALESCE(?, verified_sha), "
+                        "verified_at = ?, updated_at = ? WHERE id = ? AND pinned = 0",
+                        (base_sha, verified_sha, now, now, drift_target_id),
+                    )
+                    if (cur_d.rowcount or 0) == 0:
+                        con.execute("ROLLBACK;")
+                        raise ValueError(f"Failed to dismiss stale_drift target: {drift_target_id}")
+                else:
+                    con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (now, conflict_id))
+                con.execute("COMMIT;")
+                log_event(
+                    data_dir,
+                    "ops",
+                    "resolve_conflict",
+                    project_id=ctx.project_id,
+                    slug=ctx.slug,
+                    outcome="dismissed",
+                    details={"conflict_id": conflict_id, "is_stale_drift": is_stale_drift},
+                )
+                return {"status": "dismissed", "conflict_id": conflict_id, "target_id": target_id}
 
-        c_hash = _content_hash(new_kind, clean_title, clean_summary)
-        clash = con.execute(
-            "SELECT id, pinned, status FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
-            (ctx.project_id, branch_val, c_hash),
-        ).fetchone()
-        if (
-            clash is not None
-            and str(clash["id"]) not in (target_id, conflict_id)
-            and int(clash["pinned"]) == 0
-            and str(clash["status"]) != "active"
-        ):
-            reuse_id = str(clash["id"])
-            core_tok, detail_tok, fts_tok = _split_tokens(
+            if action == "relocate_scope":
+                assert target_id is not None and trow is not None
+                core_tok, detail_tok, _fts_tok = _split_tokens(
+                    ctx.project_id,
+                    str(trow["title"]),
+                    str(trow["summary"]),
+                    new_paths,
+                    new_syms,
+                    json.loads(trow["tags_json"] or "[]"),
+                    str(trow["body"]),
+                    why_context=str(trow["why_context"]),
+                    mem_id=target_id,
+                )
+                cur_r = con.execute(
+                    "UPDATE memories SET paths_json = ?, symbols_json = ?, drift_status = 'ok', drifted_since = 0, "
+                    "base_sha = COALESCE(?, base_sha), verified_sha = COALESCE(?, verified_sha), "
+                    "core_tokens = ?, detail_tokens = ?, fts_tokens = '', verified_at = ?, updated_at = ? "
+                    "WHERE id = ? AND pinned = 0",
+                    (
+                        json.dumps(new_paths, ensure_ascii=False),
+                        json.dumps(new_syms, ensure_ascii=False),
+                        base_sha,
+                        verified_sha,
+                        core_tok,
+                        detail_tok,
+                        now,
+                        now,
+                        target_id,
+                    ),
+                )
+                if (cur_r.rowcount or 0) == 0:
+                    con.execute("ROLLBACK;")
+                    raise ValueError(f"Target memory is pinned=1 or missing: {target_id}")
+                if not is_stale_drift:
+                    con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (now, conflict_id))
+                con.execute("COMMIT;")
+                log_event(
+                    data_dir,
+                    "ops",
+                    "resolve_conflict",
+                    project_id=ctx.project_id,
+                    slug=ctx.slug,
+                    outcome="relocated",
+                    details={"conflict_id": conflict_id, "target_id": target_id, "is_stale_drift": is_stale_drift},
+                )
+                return {"status": "relocated", "target_id": target_id, "conflict_id": conflict_id}
+
+            # action == "supersede"
+            if target_id:
+                cur_s = con.execute(
+                    "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND pinned = 0",
+                    (now, target_id),
+                )
+                if (cur_s.rowcount or 0) == 0:
+                    con.execute("ROLLBACK;")
+                    raise ValueError(f"Target memory is pinned=1 or missing: {target_id}")
+            if not is_stale_drift:
+                con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (now, conflict_id))
+
+            c_hash = _content_hash(new_kind, clean_title, clean_summary)
+            clash = con.execute(
+                "SELECT id, pinned, status FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
+                (ctx.project_id, branch_val, c_hash),
+            ).fetchone()
+            if (
+                clash is not None
+                and str(clash["id"]) not in (target_id, conflict_id)
+                and int(clash["pinned"]) == 0
+                and str(clash["status"]) != "active"
+            ):
+                reuse_id = str(clash["id"])
+                core_tok, detail_tok, _fts_tok = _split_tokens(
+                    ctx.project_id,
+                    clean_title,
+                    clean_summary,
+                    clean_paths,
+                    clean_syms,
+                    clean_tags,
+                    clean_body,
+                    why_context=clean_why,
+                    mem_id=reuse_id,
+                )
+                con.execute(
+                    """
+                    UPDATE memories
+                    SET layer = ?, kind = ?, status = 'active', drift_status = 'ok', drifted_since = 0,
+                        importance = ?, confidence = 0.9,
+                        title = ?, summary = ?, why_context = ?, body = ?,
+                        paths_json = ?, symbols_json = ?, tags_json = ?, base_sha = ?, verified_sha = ?,
+                        supersedes_id = ?, core_tokens = ?, detail_tokens = ?, fts_tokens = '',
+                        updated_at = ?, verified_at = ?
+                    WHERE id = ? AND pinned = 0
+                    """,
+                    (
+                        new_layer,
+                        new_kind,
+                        imp,
+                        clean_title,
+                        clean_summary,
+                        clean_why,
+                        clean_body,
+                        json.dumps(clean_paths, ensure_ascii=False),
+                        json.dumps(clean_syms, ensure_ascii=False),
+                        json.dumps(clean_tags, ensure_ascii=False),
+                        base_sha,
+                        verified_sha,
+                        target_id or conflict_id,
+                        core_tok,
+                        detail_tok,
+                        now,
+                        now,
+                        reuse_id,
+                    ),
+                )
+                if sem_vec and sem_model:
+                    upsert_memory_vector(con, reuse_id, sem_model, c_hash, sem_vec)
+                con.execute("COMMIT;")
+                log_event(
+                    data_dir,
+                    "ops",
+                    "resolve_conflict",
+                    project_id=ctx.project_id,
+                    slug=ctx.slug,
+                    outcome="superseded",
+                    details={"conflict_id": conflict_id, "old_id": target_id, "new_id": reuse_id},
+                )
+                return {"status": "superseded", "old_id": target_id, "new_id": reuse_id, "conflict_id": conflict_id}
+
+            new_id = make_memory_id()
+            if clash is not None:
+                c_hash = _content_hash(new_kind, f"{clean_title}:superseded:{conflict_id}:{new_id}", clean_summary)
+            core_tok, detail_tok, _fts_tok = _split_tokens(
                 ctx.project_id,
                 clean_title,
                 clean_summary,
@@ -1099,20 +1130,22 @@ def resolve_conflict(
                 clean_tags,
                 clean_body,
                 why_context=clean_why,
-                mem_id=reuse_id,
+                mem_id=new_id,
             )
             con.execute(
                 """
-                UPDATE memories
-                SET layer = ?, kind = ?, status = 'active', drift_status = 'ok', drifted_since = 0,
-                    importance = ?, confidence = 0.9,
-                    title = ?, summary = ?, why_context = ?, body = ?,
-                    paths_json = ?, symbols_json = ?, tags_json = ?, base_sha = ?, verified_sha = ?,
-                    supersedes_id = ?, core_tokens = ?, detail_tokens = ?, fts_tokens = ?,
-                    updated_at = ?, verified_at = ?
-                WHERE id = ? AND pinned = 0
+                INSERT INTO memories(
+                    id, project_id, scope_branch, layer, kind, status, pinned, drift_status, drifted_since,
+                    importance, confidence, title, summary, why_context, body,
+                    paths_json, symbols_json, tags_json, base_sha, verified_sha,
+                    supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
+                    created_at, updated_at, verified_at
+                ) VALUES (?, ?, ?, ?, ?, 'active', 0, 'ok', 0, ?, 0.9, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
                 """,
                 (
+                    new_id,
+                    ctx.project_id,
+                    branch_val,
                     new_layer,
                     new_kind,
                     imp,
@@ -1126,14 +1159,16 @@ def resolve_conflict(
                     base_sha,
                     verified_sha,
                     target_id or conflict_id,
+                    c_hash,
                     core_tok,
                     detail_tok,
-                    fts_tok,
                     now,
                     now,
-                    reuse_id,
+                    now,
                 ),
             )
+            if sem_vec and sem_model:
+                upsert_memory_vector(con, new_id, sem_model, c_hash, sem_vec)
             con.execute("COMMIT;")
             log_event(
                 data_dir,
@@ -1142,79 +1177,17 @@ def resolve_conflict(
                 project_id=ctx.project_id,
                 slug=ctx.slug,
                 outcome="superseded",
-                details={"conflict_id": conflict_id, "old_id": target_id, "new_id": reuse_id},
+                details={"conflict_id": conflict_id, "old_id": target_id, "new_id": new_id},
             )
-            return {"status": "superseded", "old_id": target_id, "new_id": reuse_id, "conflict_id": conflict_id}
-
-        new_id = make_memory_id()
-        if clash is not None:
-            c_hash = _content_hash(new_kind, f"{clean_title}:superseded:{conflict_id}:{new_id}", clean_summary)
-        core_tok, detail_tok, fts_tok = _split_tokens(
-            ctx.project_id,
-            clean_title,
-            clean_summary,
-            clean_paths,
-            clean_syms,
-            clean_tags,
-            clean_body,
-            why_context=clean_why,
-            mem_id=new_id,
-        )
-        con.execute(
-            """
-            INSERT INTO memories(
-                id, project_id, scope_branch, layer, kind, status, pinned, drift_status, drifted_since,
-                importance, confidence, title, summary, why_context, body,
-                paths_json, symbols_json, tags_json, base_sha, verified_sha,
-                supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
-                created_at, updated_at, verified_at
-            ) VALUES (?, ?, ?, ?, ?, 'active', 0, 'ok', 0, ?, 0.9, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                new_id,
-                ctx.project_id,
-                branch_val,
-                new_layer,
-                new_kind,
-                imp,
-                clean_title,
-                clean_summary,
-                clean_why,
-                clean_body,
-                json.dumps(clean_paths, ensure_ascii=False),
-                json.dumps(clean_syms, ensure_ascii=False),
-                json.dumps(clean_tags, ensure_ascii=False),
-                base_sha,
-                verified_sha,
-                target_id or conflict_id,
-                c_hash,
-                core_tok,
-                detail_tok,
-                fts_tok,
-                now,
-                now,
-                now,
-            ),
-        )
-        con.execute("COMMIT;")
-        log_event(
-            data_dir,
-            "ops",
-            "resolve_conflict",
-            project_id=ctx.project_id,
-            slug=ctx.slug,
-            outcome="superseded",
-            details={"conflict_id": conflict_id, "old_id": target_id, "new_id": new_id},
-        )
-        return {"status": "superseded", "old_id": target_id, "new_id": new_id, "conflict_id": conflict_id}
-    except BaseException:
-        try:
-            con.execute("ROLLBACK;")
-        except sqlite3.Error:
-            pass
-        raise
-    finally:
-        con.close()
+            return {"status": "superseded", "old_id": target_id, "new_id": new_id, "conflict_id": conflict_id}
+        except BaseException:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            con.close()
 
 
 def list_open_conflicts_with_slices(data_dir: str, project_id: str) -> list[dict[str, Any]]:
@@ -1296,6 +1269,9 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
         reg.execute("DELETE FROM gc_leases WHERE expires_at < ?", (now - 7 * 86400,))
         reg.execute("COMMIT;")
         if project_id:
+            chk_p = reg.execute("SELECT 1 FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            if chk_p is None:
+                raise ValueError(f"Unknown project_id: {project_id}")
             pids = [project_id]
         else:
             pids = [str(r["project_id"]) for r in reg.execute("SELECT project_id FROM projects").fetchall()]
@@ -1306,6 +1282,7 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
     total_l1_archived = 0
     total_drift_archived = 0
     total_leases_pruned = 0
+    total_memories_pruned = 0
     for pid in pids:
         dbp = find_project_db_by_id(data_dir, pid)
         if not dbp or not os.path.exists(dbp):
@@ -1346,6 +1323,17 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
                     (now - 14 * 86400,),
                 )
                 total_leases_pruned += cur3.rowcount or 0
+                cur4 = con.execute(
+                    """
+                    DELETE FROM memories
+                    WHERE project_id = ? AND pinned = 0
+                      AND status IN ('archived', 'superseded')
+                      AND updated_at < ?
+                      AND id NOT IN (SELECT supersedes_id FROM memories WHERE supersedes_id IS NOT NULL)
+                    """,
+                    (pid, now - wal_days * 86400),
+                )
+                total_memories_pruned += cur4.rowcount or 0
                 con.execute("COMMIT;")
 
                 # Run FTS optimization, integrity checks, vacuum & checkpoint OUTSIDE BEGIN IMMEDIATE
@@ -1366,6 +1354,7 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
         "drift_l1_archived": total_drift_archived,
         "wal_pruned": total_wal_pruned,
         "committed_leases_pruned": total_leases_pruned,
+        "archived_memories_pruned": total_memories_pruned,
         "logs_pruned": log_res["pruned"],
     }
     if log_res["warnings"]:
@@ -1382,6 +1371,7 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
             "drift_l1_archived": total_drift_archived,
             "wal_pruned": total_wal_pruned,
             "committed_leases_pruned": total_leases_pruned,
+            "archived_memories_pruned": total_memories_pruned,
             "logs_pruned": log_res["pruned"],
         },
     )

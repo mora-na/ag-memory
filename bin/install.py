@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable installer for ag-memory v4: leaves plugin dir immutable, configures data dir, gate mirror, sidecar & migration."""
+"""Portable installer for ag-memory v5: leaves plugin dir immutable, prevents PLUGIN_DATA split-brain, configures CRON_TZ sidecar & migration."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ if _LIB_DIR not in sys.path:
 from ag_memory import SCHEMA_VERSION, __version__
 from ag_memory.config import (
     config_path,
+    detect_local_timezone,
     ensure_dir_secure,
     ensure_fallback_path,
     load_config,
@@ -28,7 +29,7 @@ from ag_memory.config import (
     save_config,
     write_file_atomic_secure,
 )
-from ag_memory.db import ensure_data_layout
+from ag_memory.db import ensure_data_layout, open_registry_rw
 from ag_memory.migrations import migrate_all
 from ag_memory.telemetry import log_event
 
@@ -47,7 +48,7 @@ def _render_template(src: Path, mapping: dict[str, str]) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Portable ag-memory v4 installer (immutable plugin dir)")
+    parser = argparse.ArgumentParser(description="Portable ag-memory v5 installer (immutable plugin dir)")
     parser.add_argument("--plugin-dir", default=str(_DEFAULT_PLUGIN_DIR))
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--install-sidecar", action="store_true")
@@ -80,6 +81,11 @@ def main() -> int:
     python_bin = args.python_bin or sys.executable or shutil.which("python3") or "python3"
     agentapi_bin = args.agentapi_bin or shutil.which("agentapi") or "agentapi"
     gc_cron = args.cron or str(existing_cfg["gc"]["cron"])
+    if not gc_cron.strip().startswith(("CRON_TZ=", "TZ=")):
+        tz_name = detect_local_timezone()
+        sidecar_cron = f"CRON_TZ={tz_name} {gc_cron.strip()}"
+    else:
+        sidecar_cron = gc_cron.strip()
     max_batches = str(existing_cfg["gc"]["max_batches_per_run"])
     batch_limit = str(existing_cfg["gc"]["batch_limit"])
 
@@ -94,7 +100,7 @@ def main() -> int:
         "PYTHON_BIN": python_bin,
         "AG_MEMORY_DIR": data_dir,
         "AGENTAPI_BIN": agentapi_bin,
-        "GC_CRON": gc_cron,
+        "GC_CRON": sidecar_cron,
         "MAX_BATCHES": max_batches,
         "BATCH_LIMIT": batch_limit,
         "PLUGIN_ROOT": str(plugin_dir),
@@ -160,6 +166,10 @@ def main() -> int:
         raise RuntimeError("gate mirror checksum mismatch")
 
     mig_res = migrate_all(data_dir, dry_run=False) if args.migrate else None
+    # Initialize empty registry.db on fresh installs AFTER --migrate so Hooks/MCP never split onto $PLUGIN_DATA
+    reg_file = Path(data_dir) / "registry.db"
+    if not reg_file.exists():
+        open_registry_rw(data_dir).close()
 
     result = {
         "status": "ok",
@@ -173,8 +183,13 @@ def main() -> int:
         "gate_sha256": gate_sha,
         "migrated": mig_res,
         "python": python_bin,
+        "sidecar_cron": sidecar_cron if sidecar_target is not None else "",
         "warnings": warnings,
     }
+    if sidecar_target is not None:
+        result["sidecar_note"] = (
+            "Newly created Antigravity scheduled automations start DISABLED until you enable them in the Automations dashboard."
+        )
     log_event(
         data_dir,
         "cli:install",

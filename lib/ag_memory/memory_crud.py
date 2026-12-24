@@ -86,12 +86,16 @@ def _json_list(val: list[str] | None, max_items: int = 24) -> list[str]:
 
 
 def _clean_paths(val: list[str] | None, root_path: str = "", max_items: int = 24) -> list[str]:
+    from .scrub import is_secret_path
+
     if not val:
         return []
     out: list[str] = []
     for item in val[:max_items]:
         s = normalize_rel_path(scrub_text(str(item), max_len=240), root_path)
-        if s and s not in out:
+        if not s or is_secret_path(s, root_path=root_path):
+            continue
+        if s not in out:
             out.append(s)
     return out
 
@@ -262,6 +266,212 @@ def _upsert_conflict_alert(
     return new_id, True
 
 
+def upsert_memory_tx(
+    con: sqlite3.Connection,
+    project_id: str,
+    *,
+    kind: str,
+    layer: str,
+    status: str,
+    title: str,
+    summary: str,
+    why_context: str,
+    body: str,
+    paths: list[str],
+    symbols: list[str],
+    tags: list[str],
+    scope_branch: str,
+    importance: int,
+    confidence: float,
+    base_sha: str | None,
+    verified_sha: str | None,
+    supersedes_id: str | None,
+    now: int,
+    sem_model: str = "",
+    sem_vec: list[float] | None = None,
+    on_pinned_supersede: str = "conflict",
+) -> dict[str, Any]:
+    """Unified transactional memory upsert shared by record_memory, commit_batch, and resolve_conflict."""
+    from .semantic import upsert_memory_vector
+
+    c_hash = _content_hash(kind, title, summary)
+    existing = con.execute(
+        "SELECT id, pinned, status, supersedes_id FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
+        (project_id, scope_branch, c_hash),
+    ).fetchone()
+
+    if supersedes_id:
+        tgt = con.execute(
+            "SELECT id, pinned FROM memories WHERE id = ? AND project_id = ?",
+            (str(supersedes_id), project_id),
+        ).fetchone()
+        if tgt is None:
+            raise ValueError(f"supersedes_id not found in project: {supersedes_id}")
+        if status == "conflict" or (int(tgt["pinned"]) == 1 and on_pinned_supersede == "conflict"):
+            cid, _ = _upsert_conflict_alert(
+                con,
+                project_id,
+                str(tgt["id"]),
+                title,
+                summary,
+                why_context,
+                paths,
+                symbols,
+                tags,
+                now,
+                drift_fingerprint="",
+                scope_branch="*",
+            )
+            return {"id": cid, "project_id": project_id, "status": "conflict", "target_id": str(tgt["id"])}
+        if int(tgt["pinned"]) == 1:
+            raise ValueError(f"Cannot supersede pinned=1 target {supersedes_id} with status=active")
+        if existing is not None and str(existing["id"]) == str(supersedes_id):
+            if str(existing["status"]) == "superseded":
+                return {
+                    "id": str(existing["id"]),
+                    "project_id": project_id,
+                    "status": "superseded",
+                    "scope_branch": scope_branch,
+                    "upserted": False,
+                }
+        else:
+            con.execute(
+                "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND pinned = 0",
+                (now, str(supersedes_id)),
+            )
+    elif status == "conflict":
+        cid, _ = _upsert_conflict_alert(
+            con,
+            project_id,
+            None,
+            title,
+            summary,
+            why_context,
+            paths,
+            symbols,
+            tags,
+            now,
+            drift_fingerprint="",
+            scope_branch=scope_branch,
+        )
+        return {"id": cid, "project_id": project_id, "status": "conflict", "target_id": None}
+
+    if existing is not None:
+        if int(existing["pinned"]) == 1:
+            return {"id": str(existing["id"]), "project_id": project_id, "status": "pinned_preserved"}
+        if str(existing["status"]) == "superseded" and supersedes_id and str(supersedes_id) == str(existing["id"]):
+            return {"id": str(existing["id"]), "project_id": project_id, "status": "superseded", "upserted": False}
+        mem_id = str(existing["id"])
+        safe_sup = None if (supersedes_id and str(supersedes_id) == mem_id) else supersedes_id
+        core_tok, detail_tok, _fts_tok = _split_tokens(
+            project_id,
+            title,
+            summary,
+            paths,
+            symbols,
+            tags,
+            body,
+            why_context=why_context,
+            mem_id=mem_id,
+        )
+        con.execute(
+            """
+            UPDATE memories SET
+                layer = ?, status = 'active', drift_status = 'ok', drifted_since = 0,
+                importance = ?, confidence = ?,
+                why_context = ?, body = ?, paths_json = ?, symbols_json = ?, tags_json = ?,
+                base_sha = ?, verified_sha = ?, supersedes_id = COALESCE(?, supersedes_id),
+                core_tokens = ?, detail_tokens = ?, fts_tokens = '', updated_at = ?, verified_at = ?
+            WHERE id = ? AND pinned = 0
+            """,
+            (
+                layer,
+                importance,
+                confidence,
+                why_context,
+                body,
+                json.dumps(paths, ensure_ascii=False),
+                json.dumps(symbols, ensure_ascii=False),
+                json.dumps(tags, ensure_ascii=False),
+                base_sha,
+                verified_sha,
+                safe_sup,
+                core_tok,
+                detail_tok,
+                now,
+                now,
+                mem_id,
+            ),
+        )
+        if sem_vec and sem_model:
+            upsert_memory_vector(con, mem_id, sem_model, c_hash, sem_vec)
+        return {
+            "id": mem_id,
+            "project_id": project_id,
+            "status": "active",
+            "scope_branch": scope_branch,
+            "upserted": True,
+        }
+
+    mem_id = make_memory_id()
+    core_tok, detail_tok, _fts_tok = _split_tokens(
+        project_id,
+        title,
+        summary,
+        paths,
+        symbols,
+        tags,
+        body,
+        why_context=why_context,
+        mem_id=mem_id,
+    )
+    con.execute(
+        """
+        INSERT INTO memories(
+            id, project_id, scope_branch, layer, kind, status, pinned, drift_status, drifted_since,
+            importance, confidence, title, summary, why_context, body,
+            paths_json, symbols_json, tags_json, base_sha, verified_sha,
+            supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
+            created_at, updated_at, verified_at
+        ) VALUES (?, ?, ?, ?, ?, 'active', 0, 'ok', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+        """,
+        (
+            mem_id,
+            project_id,
+            scope_branch,
+            layer,
+            kind,
+            importance,
+            confidence,
+            title,
+            summary,
+            why_context,
+            body,
+            json.dumps(paths, ensure_ascii=False),
+            json.dumps(symbols, ensure_ascii=False),
+            json.dumps(tags, ensure_ascii=False),
+            base_sha,
+            verified_sha,
+            supersedes_id,
+            c_hash,
+            core_tok,
+            detail_tok,
+            now,
+            now,
+            now,
+        ),
+    )
+    if sem_vec and sem_model:
+        upsert_memory_vector(con, mem_id, sem_model, c_hash, sem_vec)
+    return {
+        "id": mem_id,
+        "project_id": project_id,
+        "status": "active",
+        "scope_branch": scope_branch,
+        "upserted": False,
+    }
+
+
 def record_memory(
     data_dir: str,
     workspace_path: str | None,
@@ -315,12 +525,12 @@ def record_memory(
     if not ok:
         raise ValueError(reason)
 
-    from .semantic import fetch_embedding, upsert_memory_vector
+    from .semantic import fetch_embedding
 
     base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, clean_paths, ctx.is_git)
     sem_cfg = load_config(data_dir).get("recall", {}).get("semantic")
     sem_model = str(sem_cfg.get("model") or "") if (isinstance(sem_cfg, dict) and sem_cfg.get("enabled")) else ""
-    sem_vec = fetch_embedding(f"{clean_title}\n{clean_summary}", sem_cfg) if sem_model else None
+    sem_vec = fetch_embedding(f"{clean_title}\n{clean_summary}", sem_cfg, data_dir=data_dir) if sem_model else None
     now = int(time.time())
     imp = max(1, min(5, int(importance)))
     conf = max(0.0, min(1.0, float(confidence)))
@@ -328,209 +538,49 @@ def record_memory(
     con = open_proj_rw(dbp)
     try:
         con.execute("BEGIN IMMEDIATE;")
-        c_hash = _content_hash(kind, clean_title, clean_summary)
-        existing = con.execute(
-            "SELECT id, pinned, status, supersedes_id FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
-            (ctx.project_id, branch_val, c_hash),
-        ).fetchone()
-
-        if supersedes_id:
-            tgt = con.execute(
-                "SELECT id, pinned FROM memories WHERE id = ? AND project_id = ?",
-                (supersedes_id, ctx.project_id),
-            ).fetchone()
-            if tgt is None:
-                con.execute("ROLLBACK;")
-                raise ValueError(f"supersedes_id not found in project: {supersedes_id}")
-            if int(tgt["pinned"]) == 1 or status == "conflict":
-                cid, _ = _upsert_conflict_alert(
-                    con,
-                    ctx.project_id,
-                    str(tgt["id"]),
-                    clean_title,
-                    clean_summary,
-                    clean_why,
-                    clean_paths,
-                    clean_symbols,
-                    clean_tags,
-                    now,
-                    drift_fingerprint="",
-                    scope_branch="*",
-                )
-                con.execute("COMMIT;")
-                return {"id": cid, "project_id": ctx.project_id, "status": "conflict", "target_id": str(tgt["id"])}
-            # Guard self-supersede: do NOT mark row superseded or reactivate a superseded row with same hash
-            if existing is not None and str(existing["id"]) == str(supersedes_id):
-                if str(existing["status"]) == "superseded":
-                    con.execute("COMMIT;")
-                    return {
-                        "id": str(existing["id"]),
-                        "project_id": ctx.project_id,
-                        "status": "superseded",
-                        "scope_branch": branch_val,
-                        "upserted": False,
-                    }
-            else:
-                con.execute(
-                    "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND pinned = 0",
-                    (now, supersedes_id),
-                )
-        elif status == "conflict":
-            cid, _ = _upsert_conflict_alert(
-                con,
-                ctx.project_id,
-                None,
-                clean_title,
-                clean_summary,
-                clean_why,
-                clean_paths,
-                clean_symbols,
-                clean_tags,
-                now,
-                drift_fingerprint="",
-                scope_branch=branch_val,
-            )
-            con.execute("COMMIT;")
-            return {"id": cid, "project_id": ctx.project_id, "status": "conflict", "target_id": None}
-
-        if existing is not None:
-            if int(existing["pinned"]) == 1:
-                con.execute("COMMIT;")
-                return {"id": str(existing["id"]), "project_id": ctx.project_id, "status": "pinned_preserved"}
-            if str(existing["status"]) == "superseded" and supersedes_id and str(supersedes_id) == str(existing["id"]):
-                con.execute("COMMIT;")
-                return {"id": str(existing["id"]), "project_id": ctx.project_id, "status": "superseded", "upserted": False}
-            mem_id = str(existing["id"])
-            safe_sup = None if (supersedes_id and str(supersedes_id) == mem_id) else supersedes_id
-            core_tok, detail_tok, fts_tok = _split_tokens(
-                ctx.project_id,
-                clean_title,
-                clean_summary,
-                clean_paths,
-                clean_symbols,
-                clean_tags,
-                clean_body,
-                why_context=clean_why,
-                mem_id=mem_id,
-            )
-            con.execute(
-                """
-                UPDATE memories SET
-                    layer = ?, status = 'active', drift_status = 'ok', drifted_since = 0,
-                    importance = ?, confidence = ?,
-                    why_context = ?, body = ?, paths_json = ?, symbols_json = ?, tags_json = ?,
-                    base_sha = ?, verified_sha = ?, supersedes_id = COALESCE(?, supersedes_id),
-                    core_tokens = ?, detail_tokens = ?, fts_tokens = ?, updated_at = ?, verified_at = ?
-                WHERE id = ? AND pinned = 0
-                """,
-                (
-                    layer,
-                    imp,
-                    conf,
-                    clean_why,
-                    clean_body,
-                    json.dumps(clean_paths, ensure_ascii=False),
-                    json.dumps(clean_symbols, ensure_ascii=False),
-                    json.dumps(clean_tags, ensure_ascii=False),
-                    base_sha,
-                    verified_sha,
-                    safe_sup,
-                    core_tok,
-                    detail_tok,
-                    fts_tok,
-                    now,
-                    now,
-                    mem_id,
-                ),
-            )
-            if sem_vec and sem_model:
-                upsert_memory_vector(con, mem_id, sem_model, c_hash, sem_vec)
-            con.execute("COMMIT;")
+        res = upsert_memory_tx(
+            con,
+            ctx.project_id,
+            kind=kind,
+            layer=layer,
+            status=status,
+            title=clean_title,
+            summary=clean_summary,
+            why_context=clean_why,
+            body=clean_body,
+            paths=clean_paths,
+            symbols=clean_symbols,
+            tags=clean_tags,
+            scope_branch=branch_val,
+            importance=imp,
+            confidence=conf,
+            base_sha=base_sha,
+            verified_sha=verified_sha,
+            supersedes_id=supersedes_id,
+            now=now,
+            sem_model=sem_model,
+            sem_vec=sem_vec,
+            on_pinned_supersede="conflict",
+        )
+        con.execute("COMMIT;")
+        outcome = "upserted" if res.get("upserted") else str(res.get("status") or "active")
+        if res.get("status") == "active":
             log_event(
                 data_dir,
                 "ops",
                 "record_memory",
                 project_id=ctx.project_id,
                 slug=ctx.slug,
-                outcome="upserted",
-                details={"id": mem_id, "kind": kind, "layer": layer, "scope_branch": branch_val, "upserted": True},
+                outcome=outcome,
+                details={
+                    "id": res["id"],
+                    "kind": kind,
+                    "layer": layer,
+                    "scope_branch": branch_val,
+                    "upserted": bool(res.get("upserted", False)),
+                },
             )
-            return {
-                "id": mem_id,
-                "project_id": ctx.project_id,
-                "status": "active",
-                "scope_branch": branch_val,
-                "upserted": True,
-            }
-
-        mem_id = make_memory_id()
-        core_tok, detail_tok, fts_tok = _split_tokens(
-            ctx.project_id,
-            clean_title,
-            clean_summary,
-            clean_paths,
-            clean_symbols,
-            clean_tags,
-            clean_body,
-            why_context=clean_why,
-            mem_id=mem_id,
-        )
-        con.execute(
-            """
-            INSERT INTO memories(
-                id, project_id, scope_branch, layer, kind, status, pinned, drift_status,
-                importance, confidence, title, summary, why_context, body,
-                paths_json, symbols_json, tags_json, base_sha, verified_sha,
-                supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
-                created_at, updated_at, verified_at
-            ) VALUES (?, ?, ?, ?, ?, 'active', 0, 'ok', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                mem_id,
-                ctx.project_id,
-                branch_val,
-                layer,
-                kind,
-                imp,
-                conf,
-                clean_title,
-                clean_summary,
-                clean_why,
-                clean_body,
-                json.dumps(clean_paths, ensure_ascii=False),
-                json.dumps(clean_symbols, ensure_ascii=False),
-                json.dumps(clean_tags, ensure_ascii=False),
-                base_sha,
-                verified_sha,
-                supersedes_id,
-                c_hash,
-                core_tok,
-                detail_tok,
-                fts_tok,
-                now,
-                now,
-                now,
-            ),
-        )
-        if sem_vec and sem_model:
-            upsert_memory_vector(con, mem_id, sem_model, c_hash, sem_vec)
-        con.execute("COMMIT;")
-        log_event(
-            data_dir,
-            "ops",
-            "record_memory",
-            project_id=ctx.project_id,
-            slug=ctx.slug,
-            outcome="active",
-            details={"id": mem_id, "kind": kind, "layer": layer, "scope_branch": branch_val, "upserted": False},
-        )
-        return {
-            "id": mem_id,
-            "project_id": ctx.project_id,
-            "status": "active",
-            "scope_branch": branch_val,
-            "upserted": False,
-        }
+        return res
     except BaseException:
         try:
             con.execute("ROLLBACK;")
@@ -811,12 +861,14 @@ def get_memories_and_wal(
             finally:
                 reg_ro.close()
     HIT_BUFFER.record_hits(dbp, hit_ids, recall_ids=recall_ids)
-    return {"project_id": ctx.project_id, "memories": out}
+    found_ids = {str(item.get("id") or "") for item in out}
+    missing_ids = [rid for rid in clean_ids if rid not in found_ids]
+    return {"project_id": ctx.project_id, "memories": out, "missing_ids": missing_ids}
 
 
 def set_pin_state(
     data_dir: str,
-    workspace_path: str,
+    workspace_path: str | None,
     mem_id: str,
     pinned: bool,
     *,
@@ -829,7 +881,7 @@ def set_pin_state(
     ctx, dbp = resolved
     if not os.path.exists(dbp):
         raise ValueError("Project DB missing")
-    ok = cli_set_pinned(dbp, mem_id, 1 if pinned else 0)
+    ok = cli_set_pinned(dbp, mem_id, 1 if pinned else 0, project_id=ctx.project_id)
     if not ok:
         raise ValueError(f"Memory not found: {mem_id}")
     log_event(
@@ -842,6 +894,107 @@ def set_pin_state(
         details={"id": mem_id, "pinned": bool(pinned)},
     )
     return {"status": "ok", "project_id": ctx.project_id, "id": mem_id, "pinned": bool(pinned)}
+
+
+def reindex_fts(
+    data_dir: str,
+    workspace_path: str | None = None,
+    *,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    """Recompute FTS5 tokens and rebuild both memories_fts and wal_staging_fts for a project."""
+    from .db import reindex_project_fts
+
+    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=False)
+    if resolved is None:
+        raise ValueError("Unable to resolve project")
+    ctx, dbp = resolved
+    count = reindex_project_fts(dbp, ctx.project_id)
+    log_event(
+        data_dir,
+        "ops",
+        "reindex_fts",
+        project_id=ctx.project_id,
+        slug=ctx.slug,
+        outcome="ok",
+        details={"reindexed": count},
+    )
+    return {"status": "ok", "project_id": ctx.project_id, "reindexed": count}
+
+
+def reindex_project_vectors(
+    data_dir: str,
+    workspace_path: str | None = None,
+    *,
+    project_id: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Backfill semantic embeddings for active memories when recall.semantic is enabled."""
+    from .semantic import fetch_embedding, upsert_memory_vector
+
+    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=False)
+    if resolved is None:
+        raise ValueError("Unable to resolve project")
+    ctx, dbp = resolved
+    sem_cfg = load_config(data_dir).get("recall", {}).get("semantic") or {}
+    if not bool(sem_cfg.get("enabled", False)):
+        return {"status": "skipped", "reason": "semantic_disabled", "project_id": ctx.project_id, "indexed": 0}
+    model_id = str(sem_cfg.get("model") or "").strip()
+    if not model_id:
+        return {"status": "skipped", "reason": "missing_semantic_model", "project_id": ctx.project_id, "indexed": 0}
+
+    con_ro = open_proj_ro(dbp)
+    if con_ro is None:
+        return {"status": "skipped", "reason": "db_unavailable", "project_id": ctx.project_id, "indexed": 0}
+    try:
+        rows = con_ro.execute(
+            """
+            SELECT m.id, m.title, m.summary, m.content_hash
+            FROM memories m
+            LEFT JOIN memory_vectors v ON v.memory_id = m.id AND v.model_id = ? AND v.content_hash = m.content_hash
+            WHERE m.project_id = ? AND m.status = 'active' AND v.memory_id IS NULL
+            ORDER BY m.updated_at DESC
+            LIMIT ?
+            """,
+            (model_id, ctx.project_id, max(1, min(1000, int(limit or 200)))),
+        ).fetchall()
+    finally:
+        con_ro.close()
+
+    computed: list[tuple[str, str, list[float]]] = []
+    failed = 0
+    for r in rows:
+        vec = fetch_embedding(f"{r['title']}\n{r['summary']}", sem_cfg, data_dir=data_dir)
+        if vec:
+            computed.append((str(r["id"]), str(r["content_hash"]), vec))
+        else:
+            failed += 1
+
+    if computed:
+        con = open_proj_rw(dbp)
+        try:
+            con.execute("BEGIN IMMEDIATE;")
+            for mid, chash, vec in computed:
+                upsert_memory_vector(con, mid, model_id, chash, vec)
+            con.execute("COMMIT;")
+        except BaseException:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            con.close()
+    log_event(
+        data_dir,
+        "ops",
+        "reindex_vectors",
+        project_id=ctx.project_id,
+        slug=ctx.slug,
+        outcome="ok",
+        details={"indexed": len(computed), "failed": failed, "model": model_id},
+    )
+    return {"status": "ok", "project_id": ctx.project_id, "model": model_id, "indexed": len(computed), "failed": failed}
 
 
 def archive_memory(
@@ -1019,7 +1172,7 @@ def normalize_default_branch_scopes(data_dir: str) -> dict[str, int]:
     return {"projects_checked": projects_checked, "migrated": migrated, "superseded_dups": superseded_dups}
 
 
-def get_status(data_dir: str, workspace_path: str | None = None) -> dict[str, Any]:
+def get_status(data_dir: str, workspace_path: str | None = None, project_id: str | None = None) -> dict[str, Any]:
     """Return read-only health & queue statistics including v3 pending & schema fields."""
     reg = open_registry_ro(data_dir)
     if reg is None:
@@ -1028,7 +1181,9 @@ def get_status(data_dir: str, workspace_path: str | None = None) -> dict[str, An
     try:
         uv_r = reg.execute("PRAGMA user_version;").fetchone()
         reg_uv = int(uv_r[0]) if uv_r else 0
-        if workspace_path:
+        if project_id:
+            prows = reg.execute("SELECT * FROM projects WHERE project_id = ?", (str(project_id),)).fetchall()
+        elif workspace_path:
             ctx = resolve_workspace(workspace_path, workspace_path)
             if ctx is None:
                 return {"initialized": True, "error": "excluded_or_invalid_workspace"}

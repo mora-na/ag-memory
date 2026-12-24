@@ -58,7 +58,8 @@ _GENERIC_CJK_BIGRAMS = {
     "运行",
     "执行",
 }
-_CJK_STOP_CHARS = set("的了是在和与或把被对给从向到着过吗呢吧啊个这那怎么")
+_CJK_STOP_CHARS = set("是在和与或把被给从到这那个")
+_CJK_PARTICLE_SPLIT_RE = re.compile(r"[的了吗呢吧啊么]+")
 
 # Domain/tech identifiers moved out of hard stop-word drop into low-weight searchable tier (0.60)
 _GENERIC_IDENT = frozenset(
@@ -197,34 +198,35 @@ def tokenize_dual(
                 if len(sl) >= 2 and sl not in stop_ident and sl != low:
                     add_weight(weights, sl, GENERIC_IDENT_WEIGHT if sl in _GENERIC_IDENT else 1.4)
 
-    deferred_multi_runs: list[str] = []
     for m in _CJK_RUN_RE.finditer(text):
         run = m.group(0)
-        if len(run) == 1:
-            w1 = 0.8 if for_index else (0.25 if run in _CJK_STOP_CHARS or run in extra_set else 1.2)
-            add_weight(weights, f"u_{run}", w1)
-            continue
-        for i in range(len(run) - 1):
-            bg = run[i : i + 2]
-            if bg in generic_cjk:
-                w = GENERIC_CJK_WEIGHT
-            elif bg[0] in _CJK_STOP_CHARS or bg[1] in _CJK_STOP_CHARS:
-                w = 0.30
-            else:
-                w = SPECIFIC_CJK_WEIGHT
-            add_weight(weights, bg, w)
-        if for_index:
-            for ch in set(run):
-                add_weight(weights, f"u_{ch}", 0.8)
-        else:
-            deferred_multi_runs.append(run)
+        for seg in _CJK_PARTICLE_SPLIT_RE.split(run):
+            if not seg:
+                continue
+            if len(seg) == 1:
+                w1 = 0.8 if for_index else (0.25 if seg in _CJK_STOP_CHARS or seg in extra_set else 1.1)
+                add_weight(weights, f"u_{seg}", w1)
+                continue
+            for i in range(len(seg) - 1):
+                bg = seg[i : i + 2]
+                if bg in generic_cjk:
+                    w = GENERIC_CJK_WEIGHT
+                elif bg[0] in _CJK_STOP_CHARS or bg[1] in _CJK_STOP_CHARS:
+                    w = 0.30
+                else:
+                    w = SPECIFIC_CJK_WEIGHT
+                add_weight(weights, bg, w)
+            if for_index:
+                for ch in set(seg):
+                    add_weight(weights, f"u_{ch}", 0.8)
 
-    if not for_index and deferred_multi_runs and not any(not tok.startswith("u_") for tok in weights):
-        for run in deferred_multi_runs:
-            short_run = len(run) <= 4
-            for ch in set(run):
-                w_u = 1.0 if (short_run and ch not in _CJK_STOP_CHARS and ch not in extra_set) else 0.25
-                add_weight(weights, f"u_{ch}", w_u)
+    if not for_index and not weights:
+        for m in _CJK_RUN_RE.finditer(text):
+            run = m.group(0)
+            if len(run) <= 4:
+                for ch in set(run):
+                    if ch not in extra_set:
+                        add_weight(weights, f"u_{ch}", 0.5)
 
     return weights
 

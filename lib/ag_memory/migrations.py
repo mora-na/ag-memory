@@ -1,4 +1,4 @@
-"""Transactional PRAGMA user_version schema migration engine (v0/v2 -> v3 -> v4) with backups & integrity checks."""
+"""Transactional PRAGMA user_version schema migration engine (v0/v2 -> v3 -> v4 -> v5) with backups & in-txn integrity checks."""
 
 from __future__ import annotations
 
@@ -28,8 +28,11 @@ from .schema import (
     SCHEMA_MIGRATIONS_DDL,
     apply_v3_fts_and_staging_objects,
     apply_v4_project_objects,
+    apply_v5_project_objects,
     drop_all_mem_and_wal_triggers,
+    drop_mem_au_trigger,
     drop_pin_triggers,
+    restore_mem_au_trigger,
     restore_pin_triggers,
     try_create_fts5vocab,
 )
@@ -150,6 +153,14 @@ def _apply_registry_v3_to_v4(con: sqlite3.Connection, now: int) -> None:
     )
 
 
+def _apply_registry_v4_to_v5(con: sqlite3.Connection, now: int) -> None:
+    con.execute(SCHEMA_MIGRATIONS_DDL)
+    con.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (5, 'v4_to_v5_registry', ?)",
+        (now,),
+    )
+
+
 def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | None = None) -> dict[str, Any]:
     if not os.path.exists(db_path):
         return {"db": db_path, "from_version": 0, "to_version": SCHEMA_VERSION, "status": "missing"}
@@ -190,7 +201,7 @@ def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | No
                 for stmt in REGISTRY_DDL_STATEMENTS:
                     con.execute(stmt)
                 con.execute(
-                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v4', ?)",
+                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v5', ?)",
                     (SCHEMA_VERSION, now),
                 )
             else:
@@ -198,7 +209,12 @@ def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | No
                     _apply_registry_v2_to_v3(con, now)
                 if uv_cur < 4:
                     _apply_registry_v3_to_v4(con, now)
+                if uv_cur < 5:
+                    _apply_registry_v4_to_v5(con, now)
 
+            chk = con.execute("PRAGMA integrity_check;").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise RuntimeError(f"registry.db integrity_check failed: {chk[0] if chk else 'none'}")
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
             con.execute("COMMIT;")
         except BaseException:
@@ -207,10 +223,6 @@ def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | No
             except sqlite3.Error:
                 pass
             raise
-
-        chk = con.execute("PRAGMA integrity_check;").fetchone()
-        if not chk or str(chk[0]).lower() != "ok":
-            raise RuntimeError(f"registry.db integrity_check failed: {chk[0] if chk else 'none'}")
         return {
             "db": db_path,
             "from_version": uv_before,
@@ -343,6 +355,66 @@ def _apply_project_v3_to_v4(con: sqlite3.Connection, now: int) -> None:
     )
 
 
+def _apply_project_v4_to_v5(con: sqlite3.Connection, now: int) -> tuple[int, int]:
+    from .recall import build_split_fts_tokens
+
+    reindexed = 0
+    episodes_built = 0
+    con.execute(SCHEMA_MIGRATIONS_DDL)
+    drop_pin_triggers(con)
+    drop_mem_au_trigger(con)
+    try:
+        apply_v5_project_objects(con)
+        rows = con.execute(
+            "SELECT id, project_id, title, summary, why_context, body, paths_json, symbols_json, tags_json FROM memories"
+        ).fetchall()
+        for r in rows:
+            ps = _safe_json_list(r["paths_json"])
+            syms = _safe_json_list(r["symbols_json"])
+            tgs = _safe_json_list(r["tags_json"])
+            core_tok, detail_tok, _fts_tok = build_split_fts_tokens(
+                str(r["project_id"]),
+                str(r["title"]),
+                str(r["summary"]),
+                ps,
+                syms,
+                tgs,
+                body=str(r["body"]),
+                why_context=str(r["why_context"]),
+                mem_id=str(r["id"]),
+            )
+            con.execute(
+                "UPDATE memories SET core_tokens = ?, detail_tokens = ?, fts_tokens = '' WHERE id = ?",
+                (core_tok, detail_tok, str(r["id"])),
+            )
+            reindexed += 1
+
+        ep_keys = con.execute(
+            "SELECT DISTINCT project_id, conversation_id FROM wal_events WHERE processed_state IN ('pending', 'leased')"
+        ).fetchall()
+        for ek in ep_keys:
+            res = recompute_wal_episode(
+                con,
+                str(ek["project_id"]),
+                str(ek["conversation_id"]),
+                bump_edit_seq=False,
+                mark_stop_synced=False,
+            )
+            if res is not None:
+                episodes_built += 1
+    finally:
+        restore_mem_au_trigger(con)
+        restore_pin_triggers(con)
+
+    con.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild');")
+    con.execute("INSERT INTO wal_staging_fts(wal_staging_fts) VALUES('rebuild');")
+    con.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (5, 'v4_to_v5_project', ?)",
+        (now,),
+    )
+    return reindexed, episodes_built
+
+
 def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | None = None) -> dict[str, Any]:
     if not os.path.exists(db_path):
         return {"db": db_path, "from_version": 0, "to_version": SCHEMA_VERSION, "status": "missing"}
@@ -386,7 +458,7 @@ def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | Non
                     con.execute(stmt)
                 try_create_fts5vocab(con)
                 con.execute(
-                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v4', ?)",
+                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v5', ?)",
                     (SCHEMA_VERSION, now),
                 )
             else:
@@ -394,7 +466,16 @@ def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | Non
                     reindexed, episodes_built = _apply_project_v2_to_v3(con, now)
                 if uv_cur < 4:
                     _apply_project_v3_to_v4(con, now)
+                if uv_cur < 5:
+                    ri5, ep5 = _apply_project_v4_to_v5(con, now)
+                    reindexed = ri5 or reindexed
+                    episodes_built = ep5 or episodes_built
 
+            chk = con.execute("PRAGMA integrity_check;").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                raise RuntimeError(f"{os.path.basename(db_path)} integrity_check failed: {chk[0] if chk else 'none'}")
+            con.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1);")
+            con.execute("INSERT INTO wal_staging_fts(wal_staging_fts, rank) VALUES('integrity-check', 1);")
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
             con.execute("COMMIT;")
         except BaseException:
@@ -404,11 +485,6 @@ def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | Non
                 pass
             raise
 
-        chk = con.execute("PRAGMA integrity_check;").fetchone()
-        if not chk or str(chk[0]).lower() != "ok":
-            raise RuntimeError(f"{os.path.basename(db_path)} integrity_check failed: {chk[0] if chk else 'none'}")
-        con.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1);")
-        con.execute("INSERT INTO wal_staging_fts(wal_staging_fts, rank) VALUES('integrity-check', 1);")
         con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         return {
             "db": db_path,
