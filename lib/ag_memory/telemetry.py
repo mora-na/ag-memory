@@ -6,6 +6,8 @@ import calendar
 import json
 import math
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -13,10 +15,13 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Any
 
+from .config import ensure_dir_secure, load_config, open_file_secure
 from .scrub import clip_text, scrub_text
 
 _LOG_FILE_PREFIX = "events-"
 _LOG_FILE_SUFFIX = ".jsonl"
+_LOG_NAME_RE = re.compile(r"^events-(\d{4}-\d{2})(?:-(\d{3}))?\.jsonl$")
+_DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 _VALID_LEVELS = {"info", "warn", "error"}
 
 
@@ -120,23 +125,33 @@ def log_event(
         if error:
             rec["error"] = scrub_text(str(error), 200)
 
-        ldir = _logs_dir(data_dir)
-        old_umask = os.umask(0o077)
+        ldir = ensure_dir_secure(_logs_dir(data_dir), 0o700)
+        mkey = _month_key(now)
+        max_bytes = _DEFAULT_MAX_FILE_BYTES
         try:
-            os.makedirs(ldir, mode=0o700, exist_ok=True)
-            os.chmod(ldir, 0o700)
-            lpath = os.path.join(ldir, f"{_LOG_FILE_PREFIX}{_month_key(now)}{_LOG_FILE_SUFFIX}")
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(lpath, flags, 0o600)
+            max_bytes = int(load_config(data_dir).get("telemetry", {}).get("max_file_bytes", _DEFAULT_MAX_FILE_BYTES))
+        except Exception:  # noqa: BLE001 — fail-open
+            max_bytes = _DEFAULT_MAX_FILE_BYTES
+        base_path = os.path.join(ldir, f"{_LOG_FILE_PREFIX}{mkey}{_LOG_FILE_SUFFIX}")
+        lpath = base_path
+        if os.path.isfile(base_path):
             try:
-                if hasattr(os, "fchmod"):
-                    os.fchmod(fd, 0o600)
-                line = (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                os.write(fd, line)
-            finally:
-                os.close(fd)
+                if os.path.getsize(base_path) >= max_bytes:
+                    seq = 1
+                    while seq <= 999:
+                        cand = os.path.join(ldir, f"{_LOG_FILE_PREFIX}{mkey}-{seq:03d}{_LOG_FILE_SUFFIX}")
+                        if not os.path.isfile(cand) or os.path.getsize(cand) < max_bytes:
+                            lpath = cand
+                            break
+                        seq += 1
+            except OSError:
+                pass
+        fd = open_file_secure(lpath, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            line = (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            os.write(fd, line)
         finally:
-            os.umask(old_umask)
+            os.close(fd)
     except Exception:  # noqa: BLE001 — telemetry must never break callers
         return
 
@@ -146,21 +161,25 @@ def _list_log_files(data_dir: str, cutoff_ts: int) -> list[tuple[str, str]]:
     if not os.path.isdir(ldir):
         return []
     cutoff_month = _month_key(cutoff_ts)
-    out: list[tuple[str, str]] = []
+    parsed: list[tuple[str, int, str]] = []
     try:
-        names = sorted(os.listdir(ldir), reverse=True)
+        names = os.listdir(ldir)
     except OSError:
         return []
     for name in names:
-        if not (name.startswith(_LOG_FILE_PREFIX) and name.endswith(_LOG_FILE_SUFFIX)):
+        m = _LOG_NAME_RE.match(name)
+        if not m:
             continue
-        mkey = name[len(_LOG_FILE_PREFIX) : -len(_LOG_FILE_SUFFIX)]
+        mkey = m.group(1)
         if mkey < cutoff_month:
             continue
+        seq = int(m.group(2)) if m.group(2) else 0
         full = os.path.join(ldir, name)
         if os.path.isfile(full) and not os.path.islink(full):
-            out.append((mkey, full))
-    return out
+            parsed.append((mkey, seq, full))
+    # Sort newest first: higher month first, then higher rotation seq (-001 before base 0)
+    parsed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(mkey, full) for mkey, _seq, full in parsed]
 
 
 def _iter_lines_reverse(file_path: str, chunk_size: int = 65536):
@@ -459,12 +478,28 @@ def collect_stats(
                         pinfo["oldest_pending_age_hours"] = round(max(0.0, (now - oldest_pending) / 3600.0), 1)
 
                     has_surf = _has_surfaced_columns(con)
+                    hit_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(memory_hits);").fetchall()}
+                    has_split = "recall_hit_count" in hit_cols and "search_hit_count" in hit_cols
+                    tot_recall_hits = 0
+                    tot_search_hits = 0
                     if has_surf:
-                        tot_row = con.execute(
-                            "SELECT COALESCE(SUM(surfaced_count), 0), COALESCE(SUM(hit_count), 0) FROM memory_hits"
-                        ).fetchone()
-                        tot_surf = int(tot_row[0]) if tot_row else 0
-                        tot_hits = int(tot_row[1]) if tot_row else 0
+                        if has_split:
+                            tot_row = con.execute(
+                                "SELECT COALESCE(SUM(surfaced_count), 0), COALESCE(SUM(hit_count), 0), "
+                                "COALESCE(SUM(recall_hit_count), 0), COALESCE(SUM(search_hit_count), 0) FROM memory_hits"
+                            ).fetchone()
+                            tot_surf = int(tot_row[0]) if tot_row else 0
+                            tot_hits = int(tot_row[1]) if tot_row else 0
+                            tot_recall_hits = int(tot_row[2]) if tot_row else 0
+                            tot_search_hits = int(tot_row[3]) if tot_row else 0
+                        else:
+                            tot_row = con.execute(
+                                "SELECT COALESCE(SUM(surfaced_count), 0), COALESCE(SUM(hit_count), 0) FROM memory_hits"
+                            ).fetchone()
+                            tot_surf = int(tot_row[0]) if tot_row else 0
+                            tot_hits = int(tot_row[1]) if tot_row else 0
+                            tot_recall_hits = min(tot_hits, tot_surf)
+                            tot_search_hits = max(0, tot_hits - tot_surf)
                         top_surf = [
                             {"id": str(r[0]), "surfaced": int(r[1]), "hits": int(r[2]), "title": clip_text(str(r[3]), 60)}
                             for r in con.execute(
@@ -491,6 +526,7 @@ def collect_stats(
                         tot_row = con.execute("SELECT COALESCE(SUM(hit_count), 0) FROM memory_hits").fetchone()
                         tot_surf = 0
                         tot_hits = int(tot_row[0]) if tot_row else 0
+                        tot_search_hits = tot_hits
                         top_surf = []
                         top_hits = [
                             {"id": str(r[0]), "hits": int(r[1]), "surfaced": 0, "title": clip_text(str(r[2]), 60)}
@@ -503,10 +539,13 @@ def collect_stats(
                                 """
                             ).fetchall()
                         ]
+                    adoption_rate = min(1.0, round(tot_recall_hits / tot_surf, 4)) if tot_surf > 0 else 0.0
                     pinfo["memory_hits"] = {
                         "total_surfaced": tot_surf,
                         "total_get_hits": tot_hits,
-                        "adoption_rate": round(tot_hits / tot_surf, 4) if tot_surf > 0 else 0.0,
+                        "recall_hit_count": tot_recall_hits,
+                        "search_hit_count": tot_search_hits,
+                        "adoption_rate": adoption_rate,
                         "top_surfaced": top_surf,
                         "top_hits": top_hits,
                     }
@@ -627,7 +666,7 @@ def prune_old_logs(data_dir: str, retain_days: int = 90) -> dict[str, Any]:
     if not os.path.isdir(ldir):
         return {"pruned": 0, "warnings": []}
     cutoff_ts = int(time.time()) - max(7, int(retain_days)) * 86400
-    safe_trash = os.path.expanduser("~/.local/bin/safe-trash")
+    safe_trash = shutil.which("safe-trash") or os.path.expanduser("~/.local/bin/safe-trash")
     pruned = 0
     warnings: list[str] = []
     try:
@@ -636,9 +675,10 @@ def prune_old_logs(data_dir: str, retain_days: int = 90) -> dict[str, Any]:
         return {"pruned": 0, "warnings": [f"listdir_failed: {exc}"]}
 
     for name in names:
-        if not (name.startswith(_LOG_FILE_PREFIX) and name.endswith(_LOG_FILE_SUFFIX)):
+        m = _LOG_NAME_RE.match(name)
+        if not m:
             continue
-        mkey = name[len(_LOG_FILE_PREFIX) : -len(_LOG_FILE_SUFFIX)]
+        mkey = m.group(1)
         end_ts = _month_end_ts(mkey)
         if end_ts is None or end_ts >= cutoff_ts:
             continue

@@ -1,13 +1,15 @@
 {
   "name": "ag-memory",
   "displayName": "Project & Temporal Memory (SQLite + MCP)",
-  "version": "3.0.0",
+  "version": "4.0.0",
+  "logo": "assets/logo.svg",
+  "author": "mora-na",
   "homepage": "https://github.com/mora-na/ag-memory",
   "repository": "https://github.com/mora-na/ag-memory",
-  "description": "Zero-intrusion project and temporal memory backed by external per-project SQLite WAL/FTS5, lifecycle hooks, and stdio MCP.",
+  "description": "Zero-intrusion project and temporal memory backed by external per-project SQLite WAL/FTS5 v4, lifecycle hooks, optional semantic reranking, and stdio MCP.",
   "suggestedPrompts": [
     "Search project memory for architectural decisions and pitfalls in this module",
-    "Show project memory changes from the last 7 days",
+    "Inspect project memory health, drift queue, and usage statistics",
     "Run memory maintenance, drift verification, and conflict review"
   ]
 }

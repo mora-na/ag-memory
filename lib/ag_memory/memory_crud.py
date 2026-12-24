@@ -11,7 +11,7 @@ import time
 import uuid
 from typing import Any
 
-from . import SCHEMA_VERSION
+from .config import load_config
 from .db import (
     HIT_BUFFER,
     cli_set_pinned,
@@ -315,7 +315,12 @@ def record_memory(
     if not ok:
         raise ValueError(reason)
 
+    from .semantic import fetch_embedding, upsert_memory_vector
+
     base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, clean_paths, ctx.is_git)
+    sem_cfg = load_config(data_dir).get("recall", {}).get("semantic")
+    sem_model = str(sem_cfg.get("model") or "") if (isinstance(sem_cfg, dict) and sem_cfg.get("enabled")) else ""
+    sem_vec = fetch_embedding(f"{clean_title}\n{clean_summary}", sem_cfg) if sem_model else None
     now = int(time.time())
     imp = max(1, min(5, int(importance)))
     conf = max(0.0, min(1.0, float(confidence)))
@@ -323,6 +328,12 @@ def record_memory(
     con = open_proj_rw(dbp)
     try:
         con.execute("BEGIN IMMEDIATE;")
+        c_hash = _content_hash(kind, clean_title, clean_summary)
+        existing = con.execute(
+            "SELECT id, pinned, status, supersedes_id FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
+            (ctx.project_id, branch_val, c_hash),
+        ).fetchone()
+
         if supersedes_id:
             tgt = con.execute(
                 "SELECT id, pinned FROM memories WHERE id = ? AND project_id = ?",
@@ -348,10 +359,22 @@ def record_memory(
                 )
                 con.execute("COMMIT;")
                 return {"id": cid, "project_id": ctx.project_id, "status": "conflict", "target_id": str(tgt["id"])}
-            con.execute(
-                "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND pinned = 0",
-                (now, supersedes_id),
-            )
+            # Guard self-supersede: do NOT mark row superseded or reactivate a superseded row with same hash
+            if existing is not None and str(existing["id"]) == str(supersedes_id):
+                if str(existing["status"]) == "superseded":
+                    con.execute("COMMIT;")
+                    return {
+                        "id": str(existing["id"]),
+                        "project_id": ctx.project_id,
+                        "status": "superseded",
+                        "scope_branch": branch_val,
+                        "upserted": False,
+                    }
+            else:
+                con.execute(
+                    "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND pinned = 0",
+                    (now, supersedes_id),
+                )
         elif status == "conflict":
             cid, _ = _upsert_conflict_alert(
                 con,
@@ -370,17 +393,15 @@ def record_memory(
             con.execute("COMMIT;")
             return {"id": cid, "project_id": ctx.project_id, "status": "conflict", "target_id": None}
 
-        c_hash = _content_hash(kind, clean_title, clean_summary)
-        existing = con.execute(
-            "SELECT id, pinned FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
-            (ctx.project_id, branch_val, c_hash),
-        ).fetchone()
-
         if existing is not None:
             if int(existing["pinned"]) == 1:
                 con.execute("COMMIT;")
                 return {"id": str(existing["id"]), "project_id": ctx.project_id, "status": "pinned_preserved"}
+            if str(existing["status"]) == "superseded" and supersedes_id and str(supersedes_id) == str(existing["id"]):
+                con.execute("COMMIT;")
+                return {"id": str(existing["id"]), "project_id": ctx.project_id, "status": "superseded", "upserted": False}
             mem_id = str(existing["id"])
+            safe_sup = None if (supersedes_id and str(supersedes_id) == mem_id) else supersedes_id
             core_tok, detail_tok, fts_tok = _split_tokens(
                 ctx.project_id,
                 clean_title,
@@ -395,7 +416,7 @@ def record_memory(
             con.execute(
                 """
                 UPDATE memories SET
-                    layer = ?, status = 'active', drift_status = 'ok',
+                    layer = ?, status = 'active', drift_status = 'ok', drifted_since = 0,
                     importance = ?, confidence = ?,
                     why_context = ?, body = ?, paths_json = ?, symbols_json = ?, tags_json = ?,
                     base_sha = ?, verified_sha = ?, supersedes_id = COALESCE(?, supersedes_id),
@@ -413,7 +434,7 @@ def record_memory(
                     json.dumps(clean_tags, ensure_ascii=False),
                     base_sha,
                     verified_sha,
-                    supersedes_id,
+                    safe_sup,
                     core_tok,
                     detail_tok,
                     fts_tok,
@@ -422,6 +443,8 @@ def record_memory(
                     mem_id,
                 ),
             )
+            if sem_vec and sem_model:
+                upsert_memory_vector(con, mem_id, sem_model, c_hash, sem_vec)
             con.execute("COMMIT;")
             log_event(
                 data_dir,
@@ -489,6 +512,8 @@ def record_memory(
                 now,
             ),
         )
+        if sem_vec and sem_model:
+            upsert_memory_vector(con, mem_id, sem_model, c_hash, sem_vec)
         con.execute("COMMIT;")
         log_event(
             data_dir,
@@ -581,6 +606,7 @@ def get_memories_and_wal(
 
     out: list[dict[str, Any]] = []
     hit_ids: list[str] = []
+    deadline = time.monotonic() + 2.0
     try:
         if mem_ids:
             placeholders = ",".join("?" for _ in mem_ids)
@@ -596,7 +622,9 @@ def get_memories_and_wal(
             for r in rows:
                 ps = json.loads(r["paths_json"] or "[]")
                 syms = json.loads(r["symbols_json"] or "[]")
-                live_drift = check_memory_drift(ctx.root_path, ctx.is_git, ps, syms, r["verified_sha"])
+                live_drift = check_memory_drift(
+                    ctx.root_path, ctx.is_git, ps, syms, r["verified_sha"], deadline=deadline
+                )
                 eff_drift = live_drift or str(r["drift_status"])
                 out.append(
                     {
@@ -650,21 +678,30 @@ def get_memories_and_wal(
 
             siblings = list(
                 con.execute(
-                    "SELECT * FROM wal_events WHERE project_id = ? AND conversation_id = ? ORDER BY id ASC LIMIT 64",
-                    (ctx.project_id, conv_id),
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM wal_events
+                        WHERE project_id = ? AND conversation_id = ?
+                        ORDER BY ABS(id - ?) ASC, id ASC
+                        LIMIT 16
+                    ) ORDER BY id ASC
+                    """,
+                    (ctx.project_id, conv_id, wal_num),
                 ).fetchall()
             )
             selected = _select_wal_window(siblings, wal_num, max_rows=8)
             if not selected and wr is not None:
                 selected = [wr]
+            elif wr is not None and all(int(sr["id"]) != wal_num for sr in selected):
+                selected = sorted([wr, *selected[:7]], key=lambda r: int(r["id"]))
 
             sibling_dicts: list[dict[str, Any]] = []
-            body_lines: list[str] = []
-            body_len = 0
+            formatted_lines: list[tuple[int, str]] = []
             why_parts: list[str] = []
             for sr in selected:
                 ev_dict, line = _format_wal_sibling_event(sr)
                 sibling_dicts.append(ev_dict)
+                formatted_lines.append((int(sr["id"]), line))
                 if sr["event_type"] in ("user_why", "plan_why"):
                     try:
                         p_obj = json.loads(str(sr["payload_json"] or "{}"))
@@ -673,16 +710,29 @@ def get_memories_and_wal(
                     w_txt = scrub_text(str(p_obj.get("why") or ""), 400)
                     if w_txt and w_txt not in why_parts:
                         why_parts.append(w_txt)
-                sep_len = 1 if body_lines else 0
-                if body_len + sep_len + len(line) <= 3000:
-                    body_lines.append(line)
-                    body_len += sep_len + len(line)
-                elif body_len < 3000 and not body_lines:
-                    body_lines.append(clip_text(line, 3000))
-                    body_len = len(body_lines[0])
-                    break
+
+            # Guarantee the anchor wal_num line is always retained inside the 3000-char budget
+            kept_by_id: dict[int, str] = {}
+            body_len = 0
+            truncated = False
+            anchor_pair = next((p for p in formatted_lines if p[0] == wal_num), None)
+            if anchor_pair is not None:
+                a_id, a_line = anchor_pair
+                a_clipped = clip_text(a_line, 3000)
+                if len(a_clipped) < len(a_line):
+                    truncated = True
+                kept_by_id[a_id] = a_clipped
+                body_len = len(a_clipped)
+            for s_id, s_line in formatted_lines:
+                if s_id in kept_by_id:
+                    continue
+                sep_len = 1 if kept_by_id else 0
+                if body_len + sep_len + len(s_line) <= 3000:
+                    kept_by_id[s_id] = s_line
+                    body_len += sep_len + len(s_line)
                 else:
-                    break
+                    truncated = True
+            body_lines = [kept_by_id[s_id] for s_id, _ in formatted_lines if s_id in kept_by_id]
 
             ep_summary = scrub_text(str(ep["summary_text"]), 360) if ep is not None else ""
             if not ep_summary and wr is not None:
@@ -703,6 +753,9 @@ def get_memories_and_wal(
             ep_paths = [scrub_text(str(p), 200) for p in ep_paths[:12] if str(p).strip()]
             ev_kind = str(wr["event_type"]) if wr is not None else "episode"
             scope_br = str(ep["scope_branch"] if ep is not None else wr["scope_branch"])
+            joined_body = "\n".join(body_lines)
+            if len(joined_body) > 3000:
+                truncated = True
             out.append(
                 {
                     "id": f"WAL-{wal_num}",
@@ -717,7 +770,8 @@ def get_memories_and_wal(
                     "summary": ep_summary,
                     "episode_summary": ep_summary,
                     "why_context": clip_text(" | ".join(why_parts), 1200),
-                    "body": clip_text("\n".join(body_lines), 3000),
+                    "body": clip_text(joined_body, 3000),
+                    "truncated": truncated,
                     "paths": ep_paths,
                     "symbols": [],
                     "tags": ["wal-staging", ev_kind],
@@ -732,7 +786,31 @@ def get_memories_and_wal(
             )
     finally:
         con.close()
-    HIT_BUFFER.record_hits(dbp, hit_ids)
+
+    # Classify M-* hits as recall (surfaced in recent session_seen) vs search
+    recall_ids: set[str] = set()
+    if hit_ids:
+        reg_ro = open_registry_ro(data_dir)
+        if reg_ro is not None:
+            try:
+                cutoff_seen = int(time.time()) - 86400
+                for srow in reg_ro.execute(
+                    "SELECT surfaced_ids_json FROM session_seen WHERE project_id = ? AND updated_at >= ? ORDER BY updated_at DESC LIMIT 20",
+                    (ctx.project_id, cutoff_seen),
+                ).fetchall():
+                    try:
+                        sids = json.loads(str(srow["surfaced_ids_json"] or "[]"))
+                        if isinstance(sids, list):
+                            for sid in sids:
+                                if sid in hit_ids:
+                                    recall_ids.add(str(sid))
+                    except (ValueError, TypeError):
+                        pass
+            except sqlite3.Error:
+                pass
+            finally:
+                reg_ro.close()
+    HIT_BUFFER.record_hits(dbp, hit_ids, recall_ids=recall_ids)
     return {"project_id": ctx.project_id, "memories": out}
 
 
@@ -826,84 +904,10 @@ def export_memories(
     *,
     project_id: str | None = None,
 ) -> dict[str, Any] | str:
-    """Export project memories as structured JSON dict or Markdown string."""
-    norm_fmt = str(fmt or "json").strip().lower()
-    if norm_fmt not in ("json", "md", "markdown"):
-        raise ValueError(f"Unsupported export format: {fmt}")
-    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=False)
-    if resolved is None:
-        raise ValueError("Unable to resolve project")
-    ctx, dbp = resolved
-    items: list[dict[str, Any]] = []
-    con = open_proj_ro(dbp)
-    if con is not None:
-        try:
-            rows = con.execute(
-                "SELECT * FROM memories WHERE project_id = ? ORDER BY pinned DESC, updated_at DESC, created_at DESC",
-                (ctx.project_id,),
-            ).fetchall()
-            for r in rows:
-                items.append(
-                    {
-                        "id": str(r["id"]),
-                        "scope_branch": str(r["scope_branch"]),
-                        "layer": str(r["layer"]),
-                        "kind": str(r["kind"]),
-                        "status": str(r["status"]),
-                        "pinned": int(r["pinned"]),
-                        "drift_status": str(r["drift_status"]),
-                        "importance": int(r["importance"]),
-                        "confidence": float(r["confidence"]),
-                        "title": str(r["title"]),
-                        "summary": str(r["summary"]),
-                        "why_context": str(r["why_context"]),
-                        "body": str(r["body"]),
-                        "paths": json.loads(r["paths_json"] or "[]"),
-                        "symbols": json.loads(r["symbols_json"] or "[]"),
-                        "tags": json.loads(r["tags_json"] or "[]"),
-                        "base_sha": r["base_sha"],
-                        "verified_sha": r["verified_sha"],
-                        "supersedes_id": r["supersedes_id"],
-                        "content_hash": str(r["content_hash"]),
-                        "created_at": int(r["created_at"]),
-                        "updated_at": int(r["updated_at"]),
-                        "verified_at": int(r["verified_at"]),
-                    }
-                )
-        finally:
-            con.close()
+    """Export project memories losslessly via export_io."""
+    from .export_io import export_memories_impl
 
-    if norm_fmt == "json":
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "project_id": ctx.project_id,
-            "slug": ctx.slug,
-            "default_branch": ctx.default_branch,
-            "exported_at": int(time.time()),
-            "memories": items,
-        }
-
-    lines: list[str] = [f"# Project Memories: {ctx.slug} ({ctx.project_id})", ""]
-    for m in items:
-        pin_mark = " [PINNED]" if m["pinned"] else ""
-        lines.append(f"## [{m['id']}] {m['title']}{pin_mark}")
-        lines.append(
-            f"- kind: `{m['kind']}` | layer: `{m['layer']}` | status: `{m['status']}` | "
-            f"branch: `{m['scope_branch']}` | importance: {m['importance']} | drift: `{m['drift_status']}`"
-        )
-        if m["paths"]:
-            lines.append(f"- paths: {', '.join(m['paths'])}")
-        if m["symbols"]:
-            lines.append(f"- symbols: {', '.join(m['symbols'])}")
-        if m["tags"]:
-            lines.append(f"- tags: {', '.join(m['tags'])}")
-        lines.append(f"\n{m['summary']}")
-        if m["why_context"]:
-            lines.append(f"\n**Why:** {m['why_context']}")
-        if m["body"]:
-            lines.append(f"\n{m['body']}")
-        lines.append("")
-    return "\n".join(lines)
+    return export_memories_impl(data_dir, workspace_path, fmt=fmt, project_id=project_id)
 
 
 def import_memories(
@@ -912,217 +916,18 @@ def import_memories(
     payload: dict[str, Any],
     *,
     project_id: str | None = None,
+    restore_pinned: bool = False,
 ) -> dict[str, Any]:
-    """Idempotently upsert exported memories via content_hash without overwriting pinned=1 rows."""
-    if not isinstance(payload, dict) or not isinstance(payload.get("memories"), list):
-        raise TypeError("payload must be a dict containing a 'memories' list")
-    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=True)
-    if resolved is None:
-        raise ValueError("Unable to resolve valid project workspace")
-    ctx, dbp = resolved
+    """Import project memories losslessly via export_io."""
+    from .export_io import import_memories_impl
 
-    prepared: list[dict[str, Any]] = []
-    for raw in payload["memories"]:
-        if not isinstance(raw, dict):
-            raise TypeError("Each memory entry must be a dict")
-        kind = str(raw.get("kind") or "episode")
-        layer = str(raw.get("layer") or "L2_SEMANTIC")
-        st = str(raw.get("status") or "active")
-        if kind not in _VALID_KINDS:
-            raise ValueError(f"Invalid kind: {kind}")
-        if layer not in _VALID_LAYERS:
-            raise ValueError(f"Invalid layer: {layer}")
-        if st not in _VALID_STATUSES:
-            raise ValueError(f"Invalid status: {st}")
-        title = scrub_text(str(raw.get("title") or ""), 140)
-        summary = scrub_text(str(raw.get("summary") or ""), 360)
-        if not title or not summary:
-            raise ValueError("Imported memory requires non-empty title and summary")
-        why = scrub_text(str(raw.get("why_context") or ""), 1200)
-        body = scrub_text(str(raw.get("body") or ""), 4000)
-        paths = _clean_paths(raw.get("paths"), ctx.root_path)
-        symbols = _json_list(raw.get("symbols"))
-        tags = _json_list(raw.get("tags"))
-        branch_val = normalize_scope_branch(raw.get("scope_branch"), ctx.default_branch)
-        ok, reason = gitleaks_clean("\n".join([title, summary, why, body, branch_val, *paths, *symbols, *tags]))
-        if not ok:
-            raise ValueError(reason)
-        drift = str(raw.get("drift_status") or "ok")
-        if drift not in _VALID_DRIFT:
-            drift = "ok"
-        prepared.append(
-            {
-                "cand_id": str(raw.get("id") or "").strip(),
-                "kind": kind,
-                "layer": layer,
-                "status": st,
-                "drift_status": drift,
-                "importance": max(1, min(5, int(raw.get("importance") or 3))),
-                "confidence": max(0.0, min(1.0, float(raw.get("confidence") or 0.85))),
-                "title": title,
-                "summary": summary,
-                "why_context": why,
-                "body": body,
-                "paths": paths,
-                "symbols": symbols,
-                "tags": tags,
-                "scope_branch": branch_val,
-                "base_sha": raw.get("base_sha"),
-                "verified_sha": raw.get("verified_sha"),
-                "content_hash": _content_hash(kind, title, summary),
-                "created_at": int(raw.get("created_at") or 0),
-                "updated_at": int(raw.get("updated_at") or 0),
-                "verified_at": int(raw.get("verified_at") or 0),
-            }
-        )
-
-    now = int(time.time())
-    inserted = 0
-    updated = 0
-    skipped_pinned = 0
-    con = open_proj_rw(dbp)
-    try:
-        con.execute("BEGIN IMMEDIATE;")
-        for u in prepared:
-            existing = con.execute(
-                "SELECT id, pinned FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
-                (ctx.project_id, u["scope_branch"], u["content_hash"]),
-            ).fetchone()
-            if existing is not None:
-                if int(existing["pinned"]) == 1:
-                    skipped_pinned += 1
-                    continue
-                mem_id = str(existing["id"])
-                core_tok, detail_tok, fts_tok = _split_tokens(
-                    ctx.project_id,
-                    u["title"],
-                    u["summary"],
-                    u["paths"],
-                    u["symbols"],
-                    u["tags"],
-                    u["body"],
-                    why_context=u["why_context"],
-                    mem_id=mem_id,
-                )
-                con.execute(
-                    """
-                    UPDATE memories SET
-                        layer = ?, status = ?, drift_status = ?,
-                        importance = ?, confidence = ?,
-                        why_context = ?, body = ?, paths_json = ?, symbols_json = ?, tags_json = ?,
-                        base_sha = COALESCE(?, base_sha), verified_sha = COALESCE(?, verified_sha),
-                        core_tokens = ?, detail_tokens = ?, fts_tokens = ?,
-                        updated_at = ?, verified_at = ?
-                    WHERE id = ? AND pinned = 0
-                    """,
-                    (
-                        u["layer"],
-                        u["status"],
-                        u["drift_status"],
-                        u["importance"],
-                        u["confidence"],
-                        u["why_context"],
-                        u["body"],
-                        json.dumps(u["paths"], ensure_ascii=False),
-                        json.dumps(u["symbols"], ensure_ascii=False),
-                        json.dumps(u["tags"], ensure_ascii=False),
-                        u["base_sha"],
-                        u["verified_sha"],
-                        core_tok,
-                        detail_tok,
-                        fts_tok,
-                        u["updated_at"] or now,
-                        u["verified_at"] or now,
-                        mem_id,
-                    ),
-                )
-                updated += 1
-                continue
-
-            cand_id = u["cand_id"]
-            if cand_id.startswith("M-") and len(cand_id) <= 32:
-                clash_id = con.execute("SELECT 1 FROM memories WHERE id = ?", (cand_id,)).fetchone()
-                mem_id = cand_id if clash_id is None else make_memory_id()
-            else:
-                mem_id = make_memory_id()
-
-            core_tok, detail_tok, fts_tok = _split_tokens(
-                ctx.project_id,
-                u["title"],
-                u["summary"],
-                u["paths"],
-                u["symbols"],
-                u["tags"],
-                u["body"],
-                why_context=u["why_context"],
-                mem_id=mem_id,
-            )
-            con.execute(
-                """
-                INSERT INTO memories(
-                    id, project_id, scope_branch, layer, kind, status, pinned, drift_status,
-                    importance, confidence, title, summary, why_context, body,
-                    paths_json, symbols_json, tags_json, base_sha, verified_sha,
-                    supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
-                    created_at, updated_at, verified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mem_id,
-                    ctx.project_id,
-                    u["scope_branch"],
-                    u["layer"],
-                    u["kind"],
-                    u["status"],
-                    u["drift_status"],
-                    u["importance"],
-                    u["confidence"],
-                    u["title"],
-                    u["summary"],
-                    u["why_context"],
-                    u["body"],
-                    json.dumps(u["paths"], ensure_ascii=False),
-                    json.dumps(u["symbols"], ensure_ascii=False),
-                    json.dumps(u["tags"], ensure_ascii=False),
-                    u["base_sha"],
-                    u["verified_sha"],
-                    u["content_hash"],
-                    core_tok,
-                    detail_tok,
-                    fts_tok,
-                    u["created_at"] or now,
-                    u["updated_at"] or now,
-                    u["verified_at"] or now,
-                ),
-            )
-            inserted += 1
-        con.execute("COMMIT;")
-    except BaseException:
-        try:
-            con.execute("ROLLBACK;")
-        except sqlite3.Error:
-            pass
-        raise
-    finally:
-        con.close()
-
-    log_event(
+    return import_memories_impl(
         data_dir,
-        "ops",
-        "import_memories",
-        project_id=ctx.project_id,
-        slug=ctx.slug,
-        outcome="ok",
-        details={"inserted": inserted, "updated": updated, "skipped_pinned": skipped_pinned},
+        workspace_path,
+        payload,
+        project_id=project_id,
+        restore_pinned=restore_pinned,
     )
-    return {
-        "status": "ok",
-        "project_id": ctx.project_id,
-        "inserted": inserted,
-        "updated": updated,
-        "skipped_pinned": skipped_pinned,
-        "total": len(prepared),
-    }
 
 
 def normalize_default_branch_scopes(data_dir: str) -> dict[str, int]:
@@ -1278,4 +1083,33 @@ def get_status(data_dir: str, workspace_path: str | None = None) -> dict[str, An
                 finally:
                     con.close()
         items.append(stats)
-    return {"initialized": True, "data_dir": data_dir, "schema_version": reg_uv, "projects": items}
+    # Report quarantined .expired/ backups summary
+    exp_dir = os.path.join(data_dir, "backups", ".expired")
+    exp_count = 0
+    exp_bytes = 0
+    if os.path.isdir(exp_dir):
+        for name in os.listdir(exp_dir):
+            p = os.path.join(exp_dir, name)
+            exp_count += 1
+            if os.path.isfile(p):
+                try:
+                    exp_bytes += os.path.getsize(p)
+                except OSError:
+                    pass
+            elif os.path.isdir(p):
+                for _r, _d, fns in os.walk(p):
+                    for fn in fns:
+                        try:
+                            exp_bytes += os.path.getsize(os.path.join(_r, fn))
+                        except OSError:
+                            pass
+    out_status: dict[str, Any] = {
+        "initialized": True,
+        "data_dir": data_dir,
+        "schema_version": reg_uv,
+        "projects": items,
+        "expired_backups": {"count": exp_count, "total_bytes": exp_bytes},
+    }
+    if exp_count > 0:
+        out_status["warnings"] = [f"{exp_count} quarantined backup(s) in backups/.expired ({exp_bytes} bytes)"]
+    return out_status

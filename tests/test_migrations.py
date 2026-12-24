@@ -270,7 +270,7 @@ class TestMigrations(unittest.TestCase):
             self.assertEqual(res["target_version"], SCHEMA_VERSION)
             bdir = res.get("backup_dir")
             if bdir:
-                self.assertTrue(os.path.basename(bdir).startswith("pre-migrate-v3-"))
+                self.assertTrue(os.path.basename(bdir).startswith("pre-migrate-v4-"))
                 self.assertTrue(os.path.isdir(bdir))
                 listed = gc_gate._list_db_backup_dirs(os.path.join(tmp, "backups"))
                 self.assertNotIn(bdir, listed)
@@ -318,12 +318,12 @@ class TestMigrations(unittest.TestCase):
             res = migrate_all(tmp)
             bdir = res["backup_dir"]
             self.assertIsNotNone(bdir)
-            self.assertTrue(os.path.basename(str(bdir)).startswith("pre-migrate-v3-"))
+            self.assertTrue(os.path.basename(str(bdir)).startswith("pre-migrate-v4-"))
             self.assertNotIn(str(bdir), gc_gate._list_db_backup_dirs(os.path.join(tmp, "backups")))
 
             rcon = sqlite3.connect(reg_path)
             try:
-                self.assertEqual(rcon.execute("PRAGMA user_version").fetchone()[0], 3)
+                self.assertEqual(rcon.execute("PRAGMA user_version").fetchone()[0], 4)
                 prow = rcon.execute(
                     "SELECT pending_wal_count, oldest_pending_at FROM projects WHERE project_id = ?",
                     (pid,),
@@ -336,7 +336,7 @@ class TestMigrations(unittest.TestCase):
             pcon = sqlite3.connect(proj_path)
             pcon.row_factory = sqlite3.Row
             try:
-                self.assertEqual(pcon.execute("PRAGMA user_version").fetchone()[0], 3)
+                self.assertEqual(pcon.execute("PRAGMA user_version").fetchone()[0], 4)
                 self.assertEqual(pcon.execute("PRAGMA integrity_check").fetchone()[0].lower(), "ok")
                 pcon.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1)")
                 pcon.execute("INSERT INTO wal_staging_fts(wal_staging_fts, rank) VALUES('integrity-check', 1)")

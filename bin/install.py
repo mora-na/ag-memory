@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable installer for ag-memory v3: initializes layout, config.json, templates, gate mirror, and optional migration."""
+"""Portable installer for ag-memory v4: leaves plugin dir immutable, configures data dir, gate mirror, sidecar & migration."""
 
 from __future__ import annotations
 
@@ -13,28 +13,26 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-
-def _ensure_fallback_path() -> None:
-    cur = os.environ.get("PATH", "")
-    parts = [p for p in cur.split(os.pathsep) if p]
-    for fb in ("/usr/local/bin", "/usr/bin", "/bin"):
-        if fb not in parts:
-            parts.append(fb)
-    os.environ["PATH"] = os.pathsep.join(parts)
-
-
-_ensure_fallback_path()
-
 _DEFAULT_PLUGIN_DIR = Path(__file__).resolve().parent.parent
 _LIB_DIR = str(_DEFAULT_PLUGIN_DIR / "lib")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 from ag_memory import SCHEMA_VERSION, __version__
-from ag_memory.config import config_path, load_config, resolve_data_dir, save_config
+from ag_memory.config import (
+    config_path,
+    ensure_dir_secure,
+    ensure_fallback_path,
+    load_config,
+    resolve_data_dir,
+    save_config,
+    write_file_atomic_secure,
+)
 from ag_memory.db import ensure_data_layout
 from ag_memory.migrations import migrate_all
 from ag_memory.telemetry import log_event
+
+ensure_fallback_path()
 
 
 def _sha256_file(path: Path) -> str:
@@ -49,7 +47,7 @@ def _render_template(src: Path, mapping: dict[str, str]) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Portable ag-memory v3 installer")
+    parser = argparse.ArgumentParser(description="Portable ag-memory v4 installer (immutable plugin dir)")
     parser.add_argument("--plugin-dir", default=str(_DEFAULT_PLUGIN_DIR))
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--install-sidecar", action="store_true")
@@ -69,12 +67,28 @@ def main() -> int:
         raise FileNotFoundError(f"Plugin lib directory not found: {lib_dir}")
 
     data_dir = resolve_data_dir(args.data_dir)
+    cfg_file = Path(config_path(data_dir))
+    cfg_unreadable = False
+    if cfg_file.exists():
+        try:
+            with open(cfg_file, "r", encoding="utf-8") as fh:
+                json.load(fh)
+        except (OSError, ValueError, TypeError):
+            cfg_unreadable = True
+
     existing_cfg = load_config(data_dir)
     python_bin = args.python_bin or sys.executable or shutil.which("python3") or "python3"
     agentapi_bin = args.agentapi_bin or shutil.which("agentapi") or "agentapi"
     gc_cron = args.cron or str(existing_cfg["gc"]["cron"])
     max_batches = str(existing_cfg["gc"]["max_batches_per_run"])
     batch_limit = str(existing_cfg["gc"]["batch_limit"])
+
+    warnings: list[str] = []
+    path_py = shutil.which("python3")
+    if args.python_bin and path_py and os.path.realpath(args.python_bin) != os.path.realpath(path_py):
+        warnings.append(
+            f"--python ({args.python_bin}) differs from PATH python3 ({path_py}); hooks/MCP remain portable on PATH python3, custom --python applies to Sidecar."
+        )
 
     mapping = {
         "PYTHON_BIN": python_bin,
@@ -91,11 +105,8 @@ def main() -> int:
         raw_sc = args.sidecar_path or "~/.gemini/config/sidecars/ag-memory-gc/sidecar.json"
         sidecar_target = Path(os.path.realpath(os.path.expanduser(raw_sc)))
 
-    render_targets = [
-        (tmpl_dir / "mcp_config.json.tmpl", plugin_dir / "mcp_config.json", 0o644),
-        (tmpl_dir / "hooks.json.tmpl", plugin_dir / "hooks.json", 0o644),
-        (tmpl_dir / "pre_invocation_fast.sh.tmpl", bin_dir / "pre_invocation_fast.sh", 0o755),
-    ]
+    # Never mutate tracked plugin files (hooks.json / mcp_config.json / pre_invocation_fast.sh)
+    render_targets: list[tuple[Path, Path, int]] = []
     if sidecar_target is not None:
         render_targets.append((tmpl_dir / "sidecar.json.tmpl", sidecar_target, 0o600))
 
@@ -110,14 +121,18 @@ def main() -> int:
             "schema_version": SCHEMA_VERSION,
             "plugin_dir": str(plugin_dir),
             "data_dir": data_dir,
-            "config_path": config_path(data_dir),
+            "config_path": str(cfg_file),
             "plugin_lib_dir": str(lib_dir),
             "rendered_targets": [str(dst) for _, dst, _ in render_targets],
             "gate_mirror": str(gate_dst),
             "migration_plan": mig_plan,
+            "warnings": warnings,
         }
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
+
+    if cfg_unreadable:
+        raise RuntimeError(f"Refusing to overwrite unreadable config file: {cfg_file}")
 
     data_dir = ensure_data_layout(data_dir)
     existing_cfg["plugin_lib_dir"] = str(lib_dir)
@@ -130,27 +145,16 @@ def main() -> int:
         if not src.is_file():
             raise FileNotFoundError(f"Template missing: {src}")
         content = _render_template(src, mapping)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
-        tmp.write_text(content, encoding="utf-8")
-        os.chmod(tmp, mode)
-        os.replace(tmp, dst)
+        ensure_dir_secure(str(dst.parent), 0o700)
+        write_file_atomic_secure(str(dst), content, mode)
         rendered_paths.append(str(dst))
 
-    for name in (
-        "pre_invocation_fast.sh",
-        "ag_memory_hook.py",
-        "ag_memory_mcp.py",
-        "ag_memory_gc_gate.py",
-        "ag_memory_cli.py",
-        "install.py",
-    ):
-        p = bin_dir / name
-        if p.exists():
-            os.chmod(p, 0o755)
-
-    shutil.copy2(gate_src, gate_dst)
-    os.chmod(gate_dst, 0o755)
+    # Atomic copy of gate mirror script into external data dir
+    gate_dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_gate = gate_dst.with_name(f"{gate_dst.name}.tmp.{os.getpid()}")
+    shutil.copy2(gate_src, tmp_gate)
+    os.chmod(tmp_gate, 0o755)
+    os.replace(tmp_gate, gate_dst)
     gate_sha = _sha256_file(gate_dst)
     if _sha256_file(gate_src) != gate_sha:
         raise RuntimeError("gate mirror checksum mismatch")
@@ -169,6 +173,7 @@ def main() -> int:
         "gate_sha256": gate_sha,
         "migrated": mig_res,
         "python": python_bin,
+        "warnings": warnings,
     }
     log_event(
         data_dir,

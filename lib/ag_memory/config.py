@@ -1,4 +1,4 @@
-"""Externalized JSON configuration loader, bounds validator, and XDG path resolver."""
+"""Externalized JSON configuration loader, bounds validator, PATH helper, and XDG/PLUGIN_DATA resolver."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import os
 from typing import Any
 
 _IMMUTABLE_SECURITY_KEYS = frozenset({"security.scrubbing_enabled", "security.pinned_immutable"})
+_MCP_FORBIDDEN_CONFIG_KEYS = frozenset({"recall.semantic.allow_remote"})
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "plugin_lib_dir": "",
@@ -35,7 +36,24 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reserve_staging_slot": True,
         "dampen_min_surfaced": 8,
         "dampen_factor": 0.90,
+        "dampen_decay_base": 0.90,
         "extra_stop_words": [],
+        "semantic": {
+            "enabled": False,
+            "provider": "none",
+            "endpoint": "http://127.0.0.1:11434/api/embeddings",
+            "model": "",
+            "timeout_ms": 400,
+            "blend_weight": 0.35,
+            "allow_remote": False,
+        },
+    },
+    "drift": {
+        "auto_archive_days": 30,
+        "session_sweep_interval_sec": 3600,
+    },
+    "telemetry": {
+        "max_file_bytes": 5242880,
     },
     "retention": {
         "l1_archive_days": 30,
@@ -64,6 +82,10 @@ _INT_BOUNDS: dict[str, tuple[int, int]] = {
     "recall.max_recall_chars": (320, 2400),
     "recall.max_pin_chars": (240, 2000),
     "recall.dampen_min_surfaced": (2, 100),
+    "recall.semantic.timeout_ms": (50, 5000),
+    "drift.auto_archive_days": (7, 365),
+    "drift.session_sweep_interval_sec": (0, 86400),
+    "telemetry.max_file_bytes": (131072, 104857600),
     "retention.l1_archive_days": (7, 365),
     "retention.wal_prune_days": (7, 730),
     "retention.log_prune_days": (7, 730),
@@ -74,24 +96,122 @@ _FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
     "recall.min_cov_star": (0.05, 0.95),
     "recall.min_score": (0.05, 0.95),
     "recall.dampen_factor": (0.50, 1.00),
+    "recall.dampen_decay_base": (0.55, 1.00),
+    "recall.semantic.blend_weight": (0.0, 0.90),
 }
 
-_BOOL_KEYS = frozenset({"recall.reserve_staging_slot"})
-_STR_KEYS = frozenset({"plugin_lib_dir", "gc.cron"})
+_BOOL_KEYS = frozenset(
+    {
+        "recall.reserve_staging_slot",
+        "recall.semantic.enabled",
+        "recall.semantic.allow_remote",
+    }
+)
+_STR_KEYS = frozenset(
+    {
+        "plugin_lib_dir",
+        "gc.cron",
+        "recall.semantic.provider",
+        "recall.semantic.endpoint",
+        "recall.semantic.model",
+    }
+)
 _STR_LIST_KEYS = frozenset({"recall.extra_stop_words"})
 _INT_LIST_KEYS = frozenset({"gc.backoff_minutes"})
+_VALID_SEMANTIC_PROVIDERS = frozenset({"none", "ollama", "openai_compat"})
+
+
+def ensure_fallback_path() -> None:
+    """Ensure Homebrew, standard Unix bins, and ~/.local/bin are present in PATH."""
+    cur = os.environ.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    preferred = (
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        os.path.expanduser("~/.local/bin"),
+    )
+    for fb in preferred:
+        if fb and fb not in parts:
+            if fb == "/opt/homebrew/bin":
+                parts.insert(0, fb)
+            else:
+                parts.append(fb)
+    os.environ["PATH"] = os.pathsep.join(parts)
+
+
+def ensure_dir_secure(path: str, mode: int = 0o700) -> str:
+    """Create directory with explicit mode without mutating process-global os.umask."""
+    os.makedirs(path, mode=mode, exist_ok=True)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    return path
+
+
+def open_file_secure(path: str, flags: int = os.O_CREAT | os.O_RDWR, mode: int = 0o600) -> int:
+    """Open a file descriptor with explicit mode and O_NOFOLLOW when supported."""
+    eff_flags = flags | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, eff_flags, mode)
+    try:
+        os.fchmod(fd, mode)
+    except (AttributeError, OSError):
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+    return fd
+
+
+def write_file_atomic_secure(dst: str, content: str, mode: int = 0o600) -> str:
+    """Atomically write text file with explicit mode without modifying process-global os.umask."""
+    parent = os.path.dirname(dst)
+    if parent:
+        ensure_dir_secure(parent, 0o700)
+    tmp = f"{dst}.tmp.{os.getpid()}"
+    fd = open_file_secure(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.replace(tmp, dst)
+    return dst
 
 
 def resolve_data_dir(override: str | None = None) -> str:
-    """Resolve persistent external data dir (override -> AG_MEMORY_DIR -> XDG_DATA_HOME -> ~/.local/share/ag-memory)."""
-    cand = override or os.environ.get("AG_MEMORY_DIR") or ""
-    if not cand or "${" in cand:
-        xdg = os.environ.get("XDG_DATA_HOME") or ""
-        if xdg and "${" not in xdg and os.path.isabs(xdg):
-            cand = os.path.join(xdg, "ag-memory")
-        else:
-            cand = os.path.expanduser("~/.local/share/ag-memory")
-    return os.path.realpath(os.path.expanduser(cand))
+    """Resolve persistent external data dir without splitting legacy installs.
+
+    Precedence:
+      1. explicit override (--data-dir)
+      2. AG_MEMORY_DIR env var
+      3. existing XDG_DATA_HOME/ag-memory (if registry.db exists)
+      4. existing ~/.local/share/ag-memory (if registry.db exists)
+      5. PLUGIN_DATA env var (fresh plugin installs)
+      6. XDG_DATA_HOME/ag-memory
+      7. ~/.local/share/ag-memory
+    """
+    if override and "${" not in override:
+        return os.path.realpath(os.path.expanduser(override))
+
+    env_dir = os.environ.get("AG_MEMORY_DIR") or ""
+    if env_dir and "${" not in env_dir:
+        return os.path.realpath(os.path.expanduser(env_dir))
+
+    xdg = os.environ.get("XDG_DATA_HOME") or ""
+    xdg_cand = ""
+    if xdg and "${" not in xdg and os.path.isabs(xdg):
+        xdg_cand = os.path.join(xdg, "ag-memory")
+    legacy_cand = os.path.expanduser("~/.local/share/ag-memory")
+
+    for existing in (xdg_cand, legacy_cand):
+        if existing and os.path.isfile(os.path.join(existing, "registry.db")):
+            return os.path.realpath(existing)
+
+    plugin_data = os.environ.get("PLUGIN_DATA") or ""
+    if plugin_data and "${" not in plugin_data and os.path.isabs(plugin_data):
+        return os.path.realpath(os.path.expanduser(plugin_data))
+
+    return os.path.realpath(xdg_cand or legacy_cand)
 
 
 def config_path(data_dir: str) -> str:
@@ -120,42 +240,67 @@ def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
     return max(lo, min(hi, fv))
 
 
+def _normalize_section(prefix: str, src: dict[str, Any], dst: dict[str, Any]) -> None:
+    # Preserve unknown keys for forward compatibility
+    for k, v in src.items():
+        if k not in dst:
+            dst[k] = copy.deepcopy(v)
+    for key, def_val in list(dst.items()):
+        if key not in src:
+            continue
+        dotted = f"{prefix}.{key}"
+        val = src[key]
+        if isinstance(def_val, dict):
+            if isinstance(val, dict):
+                _normalize_section(dotted, val, def_val)
+            continue
+        if dotted in _INT_BOUNDS:
+            lo, hi = _INT_BOUNDS[dotted]
+            dst[key] = _clamp_int(val, lo, hi, int(def_val))
+        elif dotted in _FLOAT_BOUNDS:
+            lo_f, hi_f = _FLOAT_BOUNDS[dotted]
+            dst[key] = _clamp_float(val, lo_f, hi_f, float(def_val))
+        elif dotted in _BOOL_KEYS:
+            dst[key] = bool(val) if isinstance(val, bool) else bool(def_val)
+        elif dotted == "gc.cron" and isinstance(val, str) and len(val.strip().split()) == 5:
+            dst[key] = val.strip()
+        elif dotted == "recall.semantic.provider" and isinstance(val, str):
+            pv = val.strip().lower()
+            dst[key] = pv if pv in _VALID_SEMANTIC_PROVIDERS else str(def_val)
+        elif dotted in ("recall.semantic.endpoint", "recall.semantic.model") and isinstance(val, str):
+            dst[key] = val.strip()
+        elif dotted == "gc.backoff_minutes":
+            if isinstance(val, list) and val:
+                cleaned = [_clamp_int(x, 1, 1440, 30) for x in val[:6]]
+                if cleaned:
+                    dst[key] = cleaned
+        elif dotted == "recall.extra_stop_words" and isinstance(val, list):
+            words = [str(w).strip().lower() for w in val[:100] if str(w).strip()]
+            dst[key] = list(dict.fromkeys(words))
+
+
 def _normalize_config(raw: Any) -> dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     if not isinstance(raw, dict):
         return cfg
 
+    # Preserve unknown top-level keys
+    for k, v in raw.items():
+        if k not in cfg:
+            cfg[k] = copy.deepcopy(v)
+
     if isinstance(raw.get("plugin_lib_dir"), str):
         cfg["plugin_lib_dir"] = raw["plugin_lib_dir"].strip()
 
-    for section in ("gc", "recall", "retention"):
+    for section in ("gc", "recall", "drift", "telemetry", "retention"):
         src = raw.get(section)
-        if not isinstance(src, dict):
-            continue
-        dst = cfg[section]
-        for key, def_val in list(dst.items()):
-            if key not in src:
-                continue
-            dotted = f"{section}.{key}"
-            val = src[key]
-            if dotted in _INT_BOUNDS:
-                lo, hi = _INT_BOUNDS[dotted]
-                dst[key] = _clamp_int(val, lo, hi, int(def_val))
-            elif dotted in _FLOAT_BOUNDS:
-                lo_f, hi_f = _FLOAT_BOUNDS[dotted]
-                dst[key] = _clamp_float(val, lo_f, hi_f, float(def_val))
-            elif dotted in _BOOL_KEYS:
-                dst[key] = bool(val) if isinstance(val, bool) else bool(def_val)
-            elif dotted == "gc.cron" and isinstance(val, str) and len(val.strip().split()) == 5:
-                dst[key] = val.strip()
-            elif dotted == "gc.backoff_minutes":
-                if isinstance(val, list) and val:
-                    cleaned = [_clamp_int(x, 1, 1440, 30) for x in val[:6]]
-                    if cleaned:
-                        dst[key] = cleaned
-            elif dotted == "recall.extra_stop_words" and isinstance(val, list):
-                words = [str(w).strip().lower() for w in val[:100] if str(w).strip()]
-                dst[key] = list(dict.fromkeys(words))
+        if isinstance(src, dict):
+            _normalize_section(section, src, cfg[section])
+
+    if isinstance(raw.get("security"), dict):
+        for k, v in raw["security"].items():
+            if k not in ("scrubbing_enabled", "pinned_immutable"):
+                cfg["security"][k] = copy.deepcopy(v)
 
     if cfg["gc"]["backup_hard_cap"] <= cfg["gc"]["backup_retain_count"]:
         cfg["gc"]["backup_hard_cap"] = cfg["gc"]["backup_retain_count"] + 1
@@ -181,22 +326,12 @@ def load_config(data_dir: str | None = None) -> dict[str, Any]:
 
 
 def save_config(data_dir: str, cfg: dict[str, Any]) -> str:
-    """Atomically persist validated config.json with 0600 permissions."""
+    """Atomically persist validated config.json with 0600 permissions while preserving unknown keys."""
     root = resolve_data_dir(data_dir)
-    old_umask = os.umask(0o077)
-    try:
-        os.makedirs(root, mode=0o700, exist_ok=True)
-        norm = _normalize_config(cfg)
-        dst = config_path(root)
-        tmp = f"{dst}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(norm, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, dst)
-        return dst
-    finally:
-        os.umask(old_umask)
+    ensure_dir_secure(root, 0o700)
+    norm = _normalize_config(cfg)
+    dst = config_path(root)
+    return write_file_atomic_secure(dst, json.dumps(norm, ensure_ascii=False, indent=2) + "\n", 0o600)
 
 
 def get_config_value(cfg: dict[str, Any], dotted_key: str) -> Any:
@@ -233,7 +368,9 @@ def _parse_typed_value(dotted_key: str, raw_val: str) -> Any:
         val = raw_val.strip()
         if dotted_key == "gc.cron" and len(val.split()) != 5:
             raise ValueError("gc.cron must be a 5-field cron expression")
-        return val
+        if dotted_key == "recall.semantic.provider" and val.lower() not in _VALID_SEMANTIC_PROVIDERS:
+            raise ValueError(f"recall.semantic.provider must be one of {sorted(_VALID_SEMANTIC_PROVIDERS)}")
+        return val.lower() if dotted_key == "recall.semantic.provider" else val
     if dotted_key in _INT_LIST_KEYS:
         if raw_val.strip().startswith("["):
             arr = json.loads(raw_val)
@@ -251,19 +388,23 @@ def _parse_typed_value(dotted_key: str, raw_val: str) -> Any:
     raise KeyError(f"Unknown config key: {dotted_key}")
 
 
-def set_config_value(data_dir: str, dotted_key: str, raw_val: str) -> dict[str, Any]:
+def set_config_value(data_dir: str, dotted_key: str, raw_val: str, *, from_mcp: bool = False) -> dict[str, Any]:
     key = dotted_key.strip()
     if key in _IMMUTABLE_SECURITY_KEYS:
         raise ValueError(f"{key} is an immutable security invariant and cannot be changed")
+    if from_mcp and key in _MCP_FORBIDDEN_CONFIG_KEYS:
+        raise ValueError(f"{key} cannot be modified via MCP")
     cfg = load_config(data_dir)
     parsed = _parse_typed_value(key, raw_val)
     parts = key.split(".")
-    if len(parts) == 1:
-        cfg[parts[0]] = parsed
-    elif len(parts) == 2 and isinstance(cfg.get(parts[0]), dict):
-        cfg[parts[0]][parts[1]] = parsed
-    else:
+    cur: Any = cfg
+    for p in parts[:-1]:
+        if not isinstance(cur, dict) or p not in cur or not isinstance(cur[p], dict):
+            raise KeyError(f"Unknown config key: {key}")
+        cur = cur[p]
+    if not isinstance(cur, dict) or parts[-1] not in cur:
         raise KeyError(f"Unknown config key: {key}")
+    cur[parts[-1]] = parsed
     save_config(data_dir, cfg)
     return load_config(data_dir)
 

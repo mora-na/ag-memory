@@ -11,11 +11,11 @@ from typing import Any
 
 from .db import open_proj_ro, open_proj_rw, open_registry_rw
 from .git_ctx import (
-    _root_has_source_files,
-    _symbol_exists,
     is_branch_memory_merged,
     normalize_rel_path,
+    root_has_source_files,
     run_git_ro,
+    symbol_exists,
 )
 from .memory_crud import _upsert_conflict_alert, resolve_project_for_op
 from .telemetry import log_event
@@ -78,24 +78,33 @@ def check_memory_drift(
                 t_sym = _rem_timeout(deadline, 0.8)
                 if t_sym is None:
                     return None
-                if _symbol_exists(existing_targets, sym, timeout=t_sym):
+                found = symbol_exists(existing_targets, sym, timeout=t_sym)
+                if found is True:
                     continue
+                if found is None:
+                    return None
                 if allow_repo_fallback and fallback_used < _MAX_REPO_FALLBACK_SYMBOLS:
                     fallback_used += 1
                     t_fb = _rem_timeout(deadline, _REPO_FALLBACK_TIMEOUT_SEC)
                     if t_fb is None:
                         return None
-                    if _symbol_exists([real_root], sym, timeout=t_fb):
+                    fb_found = symbol_exists([real_root], sym, timeout=t_fb)
+                    if fb_found is True:
                         continue
+                    if fb_found is None:
+                        return None
                 return "symbol_missing"
-        elif not clean_paths and _root_has_source_files(real_root):
+        elif not clean_paths and root_has_source_files(real_root):
             for sym in symbols:
                 if deadline is not None and time.monotonic() >= deadline:
                     return None
                 t_sym = _rem_timeout(deadline, 0.8)
                 if t_sym is None:
                     return None
-                if not _symbol_exists([real_root], sym, timeout=t_sym):
+                found = symbol_exists([real_root], sym, timeout=t_sym)
+                if found is None:
+                    return None
+                if found is False:
                     return "symbol_missing"
 
     if is_git and verified_sha and clean_paths:
@@ -107,6 +116,12 @@ def check_memory_drift(
             return "file_modified"
         if diff_q.returncode != 0:
             return None
+        # Also detect uncommitted dirty modifications on cited paths
+        t_wt = _rem_timeout(deadline, 0.4)
+        if t_wt is not None:
+            wt_q = run_git_ro(root_path, ["diff", "--quiet", "HEAD", "--", *clean_paths], timeout=t_wt)
+            if wt_q.returncode == 1:
+                return "file_modified"
     return "ok"
 
 
@@ -150,6 +165,7 @@ def _mark_sweep_registry(
     project_id: str,
     *,
     last_sweep_sha: str | None = None,
+    last_sweep_at: int | None = None,
     last_seen_at: int | None = None,
     last_gc_at: int | None = None,
 ) -> None:
@@ -158,6 +174,9 @@ def _mark_sweep_registry(
     if last_sweep_sha is not None:
         sets.append("last_sweep_sha = ?")
         params.append(last_sweep_sha)
+    if last_sweep_at is not None:
+        sets.append("last_sweep_at = ?")
+        params.append(int(last_sweep_at))
     if last_seen_at is not None:
         sets.append("last_seen_at = ?")
         params.append(int(last_seen_at))
@@ -334,12 +353,27 @@ def tier0_sweep(
                     promoted += 1
 
             for mem_id, drift in drift_plan:
-                cur = con.execute(
-                    "UPDATE memories SET drift_status = ?, verified_at = ? WHERE id = ? AND status = 'active' AND pinned = 0",
-                    (drift, now, mem_id),
-                )
-                if (cur.rowcount or 0) > 0 and drift in ("path_missing", "symbol_missing"):
-                    drift_flagged += 1
+                if drift in ("path_missing", "symbol_missing"):
+                    cur = con.execute(
+                        "UPDATE memories SET drift_status = ?, "
+                        "drifted_since = CASE WHEN drifted_since > 0 THEN drifted_since ELSE ? END, "
+                        "verified_at = ? WHERE id = ? AND status = 'active' AND pinned = 0",
+                        (drift, now, now, mem_id),
+                    )
+                    if (cur.rowcount or 0) > 0:
+                        drift_flagged += 1
+                elif drift == "ok":
+                    con.execute(
+                        "UPDATE memories SET drift_status = ?, drifted_since = 0, verified_at = ? "
+                        "WHERE id = ? AND status = 'active' AND pinned = 0",
+                        (drift, now, mem_id),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE memories SET drift_status = ?, verified_at = ? "
+                        "WHERE id = ? AND status = 'active' AND pinned = 0",
+                        (drift, now, mem_id),
+                    )
 
             for mem_id, drift, title, paths, symbols, fp in pinned_alert_plan:
                 _, created = _upsert_conflict_alert(
@@ -368,13 +402,21 @@ def tier0_sweep(
         finally:
             con.close()
 
-    sweep_sha_update = ctx.head_sha if (ctx.is_git and ctx.head_sha and skipped_timeout == 0) else None
+    # Do not poison last_sweep_sha on DETACHED HEAD where default-branch/'*' memories were skipped
+    is_detached = bool(ctx.is_git and ctx.branch.startswith("DETACHED:"))
+    sweep_sha_update = (
+        ctx.head_sha
+        if (ctx.is_git and ctx.head_sha and skipped_timeout == 0 and not is_detached)
+        else None
+    )
+    sweep_at_update = now if (sweep_sha_update is not None or (not ctx.is_git and skipped_timeout == 0)) else None
     seen_update = None if mark_gc_complete else (now if sweep_sha_update is not None else None)
     gc_update = now if mark_gc_complete else None
     _mark_sweep_registry(
         data_dir,
         ctx.project_id,
         last_sweep_sha=sweep_sha_update,
+        last_sweep_at=sweep_at_update,
         last_seen_at=seen_update,
         last_gc_at=gc_update,
     )

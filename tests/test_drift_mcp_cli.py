@@ -20,7 +20,7 @@ _BIN_DIR = str(_REPO_ROOT / "bin")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
-from ag_memory import git_ctx, ops
+from ag_memory import drift, git_ctx, ops
 from ag_memory.db import open_proj_ro
 
 
@@ -68,7 +68,7 @@ class TestDriftMcpCli(unittest.TestCase):
             _init_git_repo(repo_dir)
 
             # Symbol lives in src/b.py while cited path is only src/a.py
-            strict_res = git_ctx.check_memory_drift(
+            strict_res = drift.check_memory_drift(
                 repo_dir,
                 False,
                 ["src/a.py"],
@@ -78,7 +78,7 @@ class TestDriftMcpCli(unittest.TestCase):
             )
             self.assertEqual(strict_res, "symbol_missing")
 
-            fallback_res = git_ctx.check_memory_drift(
+            fallback_res = drift.check_memory_drift(
                 repo_dir,
                 False,
                 ["src/a.py"],
@@ -159,7 +159,7 @@ class TestDriftMcpCli(unittest.TestCase):
                     proc.stdin.write(json.dumps(init_req) + "\n")
                     proc.stdin.flush()
                     init_resp = json.loads(proc.stdout.readline())
-                    self.assertEqual(init_resp["result"]["serverInfo"]["version"], "3.0.0")
+                    self.assertEqual(init_resp["result"]["serverInfo"]["version"], "4.0.0")
                     self.assertTrue(str(init_resp["result"].get("instructions") or "").strip())
 
                     get_req = {
@@ -286,7 +286,6 @@ class TestDriftMcpCli(unittest.TestCase):
             "record_memory",
             "tier0_sweep",
             "reclaim_expired_leases",
-            "_reclaim_expired_leases",
             "prepare_batch",
             "commit_batch",
             "resolve_conflict",
@@ -303,6 +302,9 @@ class TestDriftMcpCli(unittest.TestCase):
         for name in expected_symbols:
             attr = getattr(ops, name, None)
             self.assertTrue(callable(attr), f"ops.{name} missing or not callable")
+        # Private _ helpers must no longer be re-exported from ops facade (v4)
+        self.assertFalse(hasattr(ops, "_reclaim_expired_leases"))
+        self.assertFalse(any(name.startswith("_") for name in ops.__all__))
 
 
 if __name__ == "__main__":

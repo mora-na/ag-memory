@@ -1,10 +1,9 @@
-"""Thin re-export facade preserving v2/v3 compatibility across MCP, Hooks, GC gate, and CLI."""
+"""Public re-export facade for ag-memory v4 (private _ helpers removed)."""
 
 from __future__ import annotations
 
 from .drift import check_memory_drift, tier0_sweep
 from .gc_ops import (
-    _reclaim_expired_leases,
     commit_batch,
     gc_prune,
     list_open_conflicts_with_slices,
@@ -14,10 +13,6 @@ from .gc_ops import (
     resolve_conflict,
 )
 from .memory_crud import (
-    _clean_paths,
-    _content_hash,
-    _json_list,
-    _upsert_conflict_alert,
     archive_memory,
     export_memories,
     get_memories_and_wal,
@@ -31,11 +26,6 @@ from .memory_crud import (
 )
 
 __all__ = [
-    "_clean_paths",
-    "_content_hash",
-    "_json_list",
-    "_reclaim_expired_leases",
-    "_upsert_conflict_alert",
     "archive_memory",
     "check_memory_drift",
     "commit_batch",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-token gate, flock guard, backoff cooldown, dual-watermark trigger, lease reclamation, prune & backup."""
+"""Zero-token gate, flock guard, async-safe backoff cooldown, dual-watermark trigger, lease healing, prune & backup."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import errno
 import fcntl
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -20,13 +21,34 @@ sys.dont_write_bytecode = True
 def _ensure_fallback_path() -> None:
     cur = os.environ.get("PATH", "")
     parts = [p for p in cur.split(os.pathsep) if p]
-    for fb in ("/usr/local/bin", "/usr/bin", "/bin"):
-        if fb not in parts:
-            parts.append(fb)
+    for fb in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", os.path.expanduser("~/.local/bin")):
+        if fb and fb not in parts:
+            if fb == "/opt/homebrew/bin":
+                parts.insert(0, fb)
+            else:
+                parts.append(fb)
     os.environ["PATH"] = os.pathsep.join(parts)
 
 
 def _bootstrap_lib_path() -> None:
+    """Resolve plugin lib directory; prefer sibling ../config.json first for PLUGIN_DATA installs."""
+    lib_candidates: list[str] = []
+
+    def _read_lib_from_cfg(cfg_path: str) -> None:
+        if not cfg_path or not os.path.isfile(cfg_path):
+            return
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                obj = json.load(fh)
+            if isinstance(obj, dict) and isinstance(obj.get("plugin_lib_dir"), str) and obj["plugin_lib_dir"].strip():
+                lib_candidates.append(os.path.expanduser(obj["plugin_lib_dir"].strip()))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    # 1. Sibling config.json relative to installed gate script (${DATA_DIR}/bin/ag_memory_gc_gate.py)
+    _read_lib_from_cfg(str(Path(__file__).resolve().parent.parent / "config.json"))
+
+    # 2. Environment / XDG / legacy fallback
     cand = os.environ.get("AG_MEMORY_DIR") or ""
     if not cand or "${" in cand:
         xdg = os.environ.get("XDG_DATA_HOME") or ""
@@ -34,17 +56,8 @@ def _bootstrap_lib_path() -> None:
             cand = os.path.join(xdg, "ag-memory")
         else:
             cand = os.path.expanduser("~/.local/share/ag-memory")
-    data_dir_guess = os.path.realpath(os.path.expanduser(cand))
-    cfg_file = os.path.join(data_dir_guess, "config.json")
-    lib_candidates: list[str] = []
-    if os.path.isfile(cfg_file):
-        try:
-            with open(cfg_file, "r", encoding="utf-8") as fh:
-                obj = json.load(fh)
-            if isinstance(obj, dict) and isinstance(obj.get("plugin_lib_dir"), str) and obj["plugin_lib_dir"].strip():
-                lib_candidates.append(os.path.expanduser(obj["plugin_lib_dir"].strip()))
-        except (OSError, ValueError, TypeError):
-            pass
+    _read_lib_from_cfg(os.path.join(os.path.realpath(os.path.expanduser(cand)), "config.json"))
+
     env_plugin = os.environ.get("AG_MEMORY_PLUGIN_DIR") or ""
     if env_plugin.strip():
         ep = os.path.expanduser(env_plugin.strip())
@@ -60,7 +73,13 @@ def _bootstrap_lib_path() -> None:
 _ensure_fallback_path()
 _bootstrap_lib_path()
 
-from ag_memory.config import load_config
+from ag_memory.config import (
+    ensure_dir_secure,
+    ensure_fallback_path,
+    load_config,
+    open_file_secure,
+    write_file_atomic_secure,
+)
 from ag_memory.db import (
     IncompatibleSchemaError,
     SchemaMigrationRequiredError,
@@ -72,8 +91,10 @@ from ag_memory.db import (
     open_registry_rw,
     sync_project_pending_stats,
 )
-from ag_memory.ops import gc_prune, reclaim_expired_leases
+from ag_memory.ops import gc_prune, project_lock, reclaim_expired_leases
 from ag_memory.telemetry import log_event
+
+ensure_fallback_path()
 
 
 def _read_heartbeat(data_dir: str) -> dict[str, Any]:
@@ -121,7 +142,6 @@ def _write_heartbeat(
     gate_reason: str,
 ) -> None:
     hb_path = os.path.join(data_dir, "gc_heartbeat.json")
-    tmp_path = hb_path + ".tmp"
     payload = {
         "checked_at": int(time.time()),
         "checked_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -137,14 +157,7 @@ def _write_heartbeat(
         "triggered": triggered,
         "gate_reason": gate_reason,
     }
-    old_umask = os.umask(0o077)
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.replace(tmp_path, hb_path)
-    finally:
-        os.umask(old_umask)
+    write_file_atomic_secure(hb_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", 0o600)
 
 
 def _list_db_backup_dirs(backup_root: str) -> list[str]:
@@ -154,7 +167,8 @@ def _list_db_backup_dirs(backup_root: str) -> list[str]:
         [
             os.path.join(backup_root, n)
             for n in os.listdir(backup_root)
-            if not n.startswith("plugin-")
+            if not n.startswith(".")
+            and not n.startswith("plugin-")
             and not n.startswith("pre-migrate-")
             and os.path.isdir(os.path.join(backup_root, n))
         ],
@@ -162,34 +176,80 @@ def _list_db_backup_dirs(backup_root: str) -> list[str]:
     )
 
 
+def expired_backups_summary(data_dir: str) -> dict[str, int]:
+    """Count and measure quarantined backups under backups/.expired/."""
+    exp_dir = os.path.join(data_dir, "backups", ".expired")
+    if not os.path.isdir(exp_dir):
+        return {"count": 0, "total_bytes": 0}
+    count = 0
+    total_bytes = 0
+    for name in os.listdir(exp_dir):
+        p = os.path.join(exp_dir, name)
+        count += 1
+        if os.path.isfile(p):
+            try:
+                total_bytes += os.path.getsize(p)
+            except OSError:
+                pass
+        elif os.path.isdir(p):
+            for root, _dirs, files in os.walk(p):
+                for fn in files:
+                    try:
+                        total_bytes += os.path.getsize(os.path.join(root, fn))
+                    except OSError:
+                        pass
+    return {"count": count, "total_bytes": total_bytes}
+
+
+def _quarantine_dir(backup_root: str, target_dir: str) -> bool:
+    exp_root = ensure_dir_secure(os.path.join(backup_root, ".expired"), 0o700)
+    dst = os.path.join(exp_root, f"{os.path.basename(target_dir)}-{int(time.time())}")
+    try:
+        os.replace(target_dir, dst)
+        return True
+    except OSError:
+        return False
+
+
+def _evict_dir(data_dir: str, backup_root: str, old: str) -> str | None:
+    bname = os.path.basename(old)
+    safe_trash = shutil.which("safe-trash") or os.path.expanduser("~/.local/bin/safe-trash")
+    if safe_trash and os.path.isfile(safe_trash) and os.access(safe_trash, os.X_OK):
+        proc = subprocess.run([safe_trash, old], text=True, capture_output=True, check=False)
+        if proc.returncode == 0:
+            return None
+    if os.path.isfile("/usr/bin/trash") and os.access("/usr/bin/trash", os.X_OK):
+        proc = subprocess.run(["/usr/bin/trash", old], text=True, capture_output=True, check=False)
+        if proc.returncode == 0:
+            return None
+    if _quarantine_dir(backup_root, old):
+        log_event(
+            data_dir,
+            "gc",
+            "auto_backup",
+            level="warn",
+            outcome="quarantined_expired",
+            details={"dir": bname},
+        )
+        return f"{bname}: quarantined_to_expired"
+    log_event(
+        data_dir,
+        "gc",
+        "auto_backup",
+        level="warn",
+        outcome="trash_deferred",
+        details={"dir": bname, "reason": "evict_failed"},
+    )
+    return f"{bname}: evict_failed"
+
+
 def _trim_old_backups(data_dir: str, backup_root: str, retain_count: int) -> list[str]:
     entries = _list_db_backup_dirs(backup_root)
-    safe_trash = os.path.expanduser("~/.local/bin/safe-trash")
     warnings: list[str] = []
     for old in entries[retain_count:]:
-        bname = os.path.basename(old)
-        if os.path.isfile(safe_trash) and os.access(safe_trash, os.X_OK):
-            proc = subprocess.run([safe_trash, old], text=True, capture_output=True, check=False)
-            if proc.returncode != 0:
-                warnings.append(f"{bname}: exit={proc.returncode}")
-                log_event(
-                    data_dir,
-                    "gc",
-                    "auto_backup",
-                    level="warn",
-                    outcome="trash_deferred",
-                    details={"dir": bname, "exit_code": proc.returncode},
-                )
-        else:
-            warnings.append(f"{bname}: safe-trash unavailable")
-            log_event(
-                data_dir,
-                "gc",
-                "auto_backup",
-                level="warn",
-                outcome="trash_deferred",
-                details={"dir": bname, "reason": "safe-trash_unavailable"},
-            )
+        w = _evict_dir(data_dir, backup_root, old)
+        if w:
+            warnings.append(w)
     return warnings
 
 
@@ -200,6 +260,8 @@ def _backup_sqlite_file(src_path: str, dst_path: str) -> None:
         scon = sqlite3.connect(src_path, timeout=2.5)
         dcon = sqlite3.connect(dst_path, timeout=2.5)
         scon.backup(dcon)
+        if os.path.exists(dst_path):
+            os.chmod(dst_path, 0o600)
     finally:
         if dcon is not None:
             dcon.close()
@@ -219,7 +281,7 @@ def _maybe_auto_backup(
     if now - last_backup_at < interval_hours * 3600:
         return last_backup_at, "skipped_fresh"
 
-    backup_root = os.path.join(data_dir, "backups")
+    backup_root = ensure_dir_secure(os.path.join(data_dir, "backups"), 0o700)
     existing = _list_db_backup_dirs(backup_root)
     if len(existing) >= hard_cap:
         _trim_old_backups(data_dir, backup_root, retain_count)
@@ -236,14 +298,14 @@ def _maybe_auto_backup(
             return last_backup_at, "cap_reached"
 
     ts = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-    bdir = os.path.join(backup_root, ts)
-    old_umask = os.umask(0o077)
+    tmp_dir = os.path.join(backup_root, f".tmp-{ts}")
+    final_dir = os.path.join(backup_root, f"auto-{ts}")
     backed_up = 0
     try:
-        os.makedirs(bdir, mode=0o700, exist_ok=True)
+        ensure_dir_secure(tmp_dir, 0o700)
         reg_src = os.path.join(data_dir, "registry.db")
         if os.path.exists(reg_src):
-            _backup_sqlite_file(reg_src, os.path.join(bdir, "registry.db"))
+            _backup_sqlite_file(reg_src, os.path.join(tmp_dir, "registry.db"))
             backed_up += 1
         reg_ro = open_registry_ro(data_dir)
         if reg_ro is not None:
@@ -254,9 +316,12 @@ def _maybe_auto_backup(
             for pid in pids:
                 dbp = find_project_db_by_id(data_dir, pid)
                 if dbp and os.path.exists(dbp):
-                    _backup_sqlite_file(dbp, os.path.join(bdir, os.path.basename(dbp)))
+                    _backup_sqlite_file(dbp, os.path.join(tmp_dir, os.path.basename(dbp)))
                     backed_up += 1
+        os.replace(tmp_dir, final_dir)
     except (OSError, sqlite3.Error) as exc:
+        if os.path.isdir(tmp_dir):
+            _quarantine_dir(backup_root, tmp_dir)
         log_event(
             data_dir,
             "gc",
@@ -266,8 +331,6 @@ def _maybe_auto_backup(
             error=f"{type(exc).__name__}: {exc}",
         )
         return last_backup_at, "failed"
-    finally:
-        os.umask(old_umask)
 
     _trim_old_backups(data_dir, backup_root, retain_count)
     log_event(
@@ -275,7 +338,7 @@ def _maybe_auto_backup(
         "gc",
         "auto_backup",
         outcome="ok",
-        details={"backup_dir": os.path.basename(bdir), "files": backed_up},
+        details={"backup_dir": os.path.basename(final_dir), "files": backed_up},
     )
     return now, "ok"
 
@@ -293,8 +356,16 @@ def _evaluate_previous_spawn(
     hb: dict[str, Any],
     backoff_minutes: list[int],
     lease_ttl_sec: int,
+    *,
+    spawn_guard_sec: int = 300,
+    spawn_timeout_sec: int = 600,
+    allow_zero_lease_failure: bool = True,
 ) -> tuple[int, int, int]:
-    """Check leases claimed since last_spawn_at to reset or advance backoff cooldown."""
+    """Check leases claimed since last_spawn_at (-2s jitter) to reset or advance backoff cooldown.
+
+    Async-safe: zero-lease spawns only fail once (now - last_spawn_at) >= max(spawn_guard_sec, spawn_timeout_sec)
+    on a subsequent gate check (never immediately after rc==0).
+    """
     last_spawn_at = int(hb["last_spawn_at"])
     last_eval = int(hb["last_evaluated_spawn_at"])
     failures = int(hb["consecutive_failures"])
@@ -308,7 +379,7 @@ def _evaluate_previous_spawn(
         SELECT committed_at, expires_at, claimed_at FROM gc_leases
         WHERE CASE WHEN claimed_at > 0 THEN claimed_at ELSE MAX(0, expires_at - ?) END >= ?
         """,
-        (lease_ttl_sec, last_spawn_at),
+        (lease_ttl_sec, max(0, last_spawn_at - 2)),
     ).fetchall()
     committed = 0
     aborted = 0
@@ -328,6 +399,15 @@ def _evaluate_previous_spawn(
     if committed > 0:
         return 0, 0, last_spawn_at
     if aborted > 0 and active == 0:
+        failures += 1
+        next_retry_at = now + _backoff_seconds(failures, backoff_minutes)
+        return failures, next_retry_at, last_spawn_at
+    if (
+        allow_zero_lease_failure
+        and not rows
+        and active == 0
+        and (now - last_spawn_at) >= max(int(spawn_guard_sec), int(spawn_timeout_sec))
+    ):
         failures += 1
         next_retry_at = now + _backoff_seconds(failures, backoff_minutes)
         return failures, next_retry_at, last_spawn_at
@@ -354,9 +434,9 @@ def _run_gate(data_dir: str) -> int:
         last_prune_at = now
         pruned = True
     else:
+        reclaimed += reclaim_expired_leases(None, data_dir, now)
         reg_r = open_registry_rw(data_dir)
         try:
-            reclaimed += reclaim_expired_leases(reg_r, data_dir, now)
             sess_cutoff = now - int(ret_cfg["session_seen_days"]) * 86400
             reg_r.execute("BEGIN IMMEDIATE;")
             reg_r.execute("DELETE FROM session_seen WHERE updated_at < ?", (sess_cutoff,))
@@ -388,6 +468,9 @@ def _run_gate(data_dir: str) -> int:
                 hb,
                 list(gc_cfg["backoff_minutes"]),
                 int(gc_cfg["lease_ttl_sec"]),
+                spawn_guard_sec=int(gc_cfg["spawn_guard_sec"]),
+                spawn_timeout_sec=int(gc_cfg["spawn_timeout_sec"]),
+                allow_zero_lease_failure=True,
             )
             active_row = reg_ro.execute(
                 "SELECT COUNT(*) FROM gc_leases WHERE committed_at IS NULL AND expires_at > ?",
@@ -411,13 +494,14 @@ def _run_gate(data_dir: str) -> int:
             if int(r["has_pending_wal"]) != 0:
                 clear_missing.append(pid)
             continue
-        pcon = open_proj_ro(dbp)
-        if pcon is None:
-            continue
-        try:
-            cnt, oldest_at = sync_project_pending_stats(data_dir, pcon, pid)
-        finally:
-            pcon.close()
+        with project_lock(data_dir, pid):
+            pcon = open_proj_ro(dbp)
+            if pcon is None:
+                continue
+            try:
+                cnt, oldest_at = sync_project_pending_stats(data_dir, pcon, pid)
+            finally:
+                pcon.close()
         if cnt > 0:
             pending_projects += 1
             if cnt >= watermark_count or (oldest_at > 0 and (now - oldest_at) >= watermark_age_sec):
@@ -603,6 +687,7 @@ def _run_gate(data_dir: str) -> int:
         )
         return proc.returncode
 
+    # Async-safe: do NOT penalize zero-lease immediately after rc==0.
     reg_post = open_registry_ro(data_dir)
     if reg_post is not None:
         try:
@@ -617,6 +702,9 @@ def _run_gate(data_dir: str) -> int:
                 },
                 backoff_mins,
                 int(gc_cfg["lease_ttl_sec"]),
+                spawn_guard_sec=int(gc_cfg["spawn_guard_sec"]),
+                spawn_timeout_sec=timeout_sec,
+                allow_zero_lease_failure=False,
             )
         finally:
             reg_post.close()
@@ -655,11 +743,7 @@ def _run_gate(data_dir: str) -> int:
 def main() -> int:
     data_dir = ensure_data_layout(get_data_dir())
     lock_path = os.path.join(data_dir, "gc_gate.lock")
-    old_umask = os.umask(0o077)
-    try:
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    finally:
-        os.umask(old_umask)
+    lock_fd = open_file_secure(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 
     try:
         try:

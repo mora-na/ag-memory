@@ -269,6 +269,95 @@ class TestGcAndConcurrency(unittest.TestCase):
 
             self.assertEqual(in_tx_violations, [], f"Git/subprocess ran inside active SQLite transaction: {in_tx_violations}")
 
+    def test_commit_batch_archive_id_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "data")
+            repo = os.path.join(tmp, "repo")
+            _init_git_repo(repo)
+            now = int(time.time())
+            _seed_pending_wal(data_dir, repo, 2, now - 60, conv_prefix="arch")
+
+            pinned_mem = ops.record_memory(
+                data_dir=data_dir,
+                workspace_path=repo,
+                kind="convention",
+                title="Pinned convention",
+                summary="Must remain pinned and immutable",
+                why_context="Guardrail test",
+                paths=["src/main.py"],
+            )
+            _, dbp = ops.resolve_project_for_op(data_dir, workspace_path=repo, create=False)
+            pcon = open_proj_rw(dbp)
+            try:
+                pcon.execute("UPDATE memories SET pinned = 1 WHERE id = ?", (pinned_mem["id"],))
+                pcon.commit()
+            finally:
+                pcon.close()
+            unpinned_mem = ops.record_memory(
+                data_dir=data_dir,
+                workspace_path=repo,
+                kind="episode",
+                title="Old episode to retire",
+                summary="Can be archived by commit_batch",
+                why_context="Archive happy path test",
+                paths=["src/main.py"],
+            )
+
+            batch = ops.prepare_batch(data_dir, workspace_path=repo, limit=10)
+            lease_id = batch["lease_id"]
+            self.assertIsNotNone(lease_id)
+
+            for bad_id in ("1", "WAL-1"):
+                with self.assertRaises(ValueError) as cm:
+                    ops.commit_batch(data_dir, lease_id=lease_id, upserts=[], archive_ids=[bad_id])
+                msg = str(cm.exception)
+                self.assertIn("archive_id invalid or pinned=1", msg)
+                self.assertIn("WAL", msg)
+                self.assertIn("M-*", msg)
+
+            with self.assertRaises(ValueError) as cm:
+                ops.commit_batch(data_dir, lease_id=lease_id, upserts=[], archive_ids=["M-deadbeef0000"])
+            msg = str(cm.exception)
+            self.assertIn("archive_id invalid or pinned=1", msg)
+            self.assertIn("not found in this project", msg)
+
+            with self.assertRaises(ValueError) as cm:
+                ops.commit_batch(data_dir, lease_id=lease_id, upserts=[], archive_ids=[pinned_mem["id"]])
+            msg = str(cm.exception)
+            self.assertIn("archive_id invalid or pinned=1", msg)
+            self.assertIn("immutable", msg)
+            self.assertIn("conflict", msg)
+
+            res = ops.commit_batch(data_dir, lease_id=lease_id, upserts=[], archive_ids=[unpinned_mem["id"]])
+            self.assertEqual(res["archived_count"], 1)
+            self.assertGreaterEqual(res["distilled_wal_count"], 2)
+
+    def test_mcp_maintain_schema_and_action_diagnostics(self) -> None:
+        if _BIN_DIR not in sys.path:
+            sys.path.insert(0, _BIN_DIR)
+        import ag_memory_mcp
+
+        maintain_tool = next(t for t in ag_memory_mcp._TOOLS if t["name"] == "maintain")
+        schema = maintain_tool["inputSchema"]
+        self.assertIn("action", schema.get("required", []))
+        props = schema["properties"]
+        for key in ("action", "lease_id", "upserts", "archive_ids"):
+            self.assertTrue(props[key].get("description"), f"missing description for maintain.{key}")
+        self.assertIn("M-*", props["archive_ids"]["description"])
+        self.assertIn("WAL", props["archive_ids"]["description"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "data")
+            with self.assertRaises(ValueError) as cm_empty:
+                ag_memory_mcp._tool_maintain(data_dir, {})
+            self.assertIn("action is required", str(cm_empty.exception))
+            self.assertIn("commit_batch", str(cm_empty.exception))
+
+            with self.assertRaises(ValueError) as cm_bad:
+                ag_memory_mcp._tool_maintain(data_dir, {"action": "bogus"})
+            self.assertIn("Unknown maintain action", str(cm_bad.exception))
+            self.assertIn("commit_batch", str(cm_bad.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

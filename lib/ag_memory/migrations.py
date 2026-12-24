@@ -1,4 +1,4 @@
-"""Transactional PRAGMA user_version schema migration engine with pre-migration backups & integrity checks."""
+"""Transactional PRAGMA user_version schema migration engine (v0/v2 -> v3 -> v4) with backups & integrity checks."""
 
 from __future__ import annotations
 
@@ -9,31 +9,48 @@ import os
 import sqlite3
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 from . import SCHEMA_VERSION
+from .config import ensure_dir_secure, open_file_secure
 from .db import (
-    PROJECT_DDL_STATEMENTS,
-    REGISTRY_DDL_STATEMENTS,
     IncompatibleSchemaError,
     ensure_data_layout,
     find_project_db_by_id,
     recompute_wal_episode,
     sync_project_pending_stats,
+)
+from .schema import (
+    PROJECT_DDL_STATEMENTS,
+    PROJECTS_PENDING_INDEX_DDL,
+    REGISTRY_DDL_STATEMENTS,
+    SCHEMA_MIGRATIONS_DDL,
+    apply_v3_fts_and_staging_objects,
+    apply_v4_project_objects,
+    drop_all_mem_and_wal_triggers,
+    drop_pin_triggers,
+    restore_pin_triggers,
     try_create_fts5vocab,
 )
+
+
+def _safe_json_list(raw: Any) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        obj = json.loads(str(raw))
+        return obj if isinstance(obj, list) else []
+    except (ValueError, TypeError):
+        return []
 
 
 @contextlib.contextmanager
 def _migrate_lock(data_dir: str) -> Iterator[None]:
     ensure_data_layout(data_dir)
     lock_path = os.path.join(data_dir, ".migrate.lock")
-    old_umask = os.umask(0o077)
-    try:
-        fh = open(lock_path, "a+", encoding="utf-8")  # noqa: SIM115
-    finally:
-        os.umask(old_umask)
-    with fh:
+    fd = open_file_secure(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             yield
@@ -44,7 +61,6 @@ def _migrate_lock(data_dir: str) -> Iterator[None]:
 def _backup_sqlite_file(src_path: str, dst_path: str) -> None:
     scon: sqlite3.Connection | None = None
     dcon: sqlite3.Connection | None = None
-    old_umask = os.umask(0o077)
     try:
         scon = sqlite3.connect(src_path, timeout=5.0)
         dcon = sqlite3.connect(dst_path, timeout=5.0)
@@ -52,23 +68,16 @@ def _backup_sqlite_file(src_path: str, dst_path: str) -> None:
         if os.path.exists(dst_path):
             os.chmod(dst_path, 0o600)
     finally:
-        os.umask(old_umask)
         if dcon is not None:
             dcon.close()
         if scon is not None:
             scon.close()
 
 
-def _make_pre_migrate_backup_dir(data_dir: str, label: str = "v3") -> str:
+def _make_pre_migrate_backup_dir(data_dir: str, label: str = "v4") -> str:
     ts = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     bdir = os.path.join(data_dir, "backups", f"pre-migrate-{label}-{ts}")
-    old_umask = os.umask(0o077)
-    try:
-        os.makedirs(bdir, mode=0o700, exist_ok=True)
-        os.chmod(bdir, 0o700)
-    finally:
-        os.umask(old_umask)
-    return bdir
+    return ensure_dir_secure(bdir, 0o700)
 
 
 def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
@@ -94,6 +103,53 @@ def _open_raw_rw(db_path: str) -> sqlite3.Connection:
     return con
 
 
+def _open_sqlite_ro_safe(db_path: str) -> sqlite3.Connection:
+    """Open SQLite read-only; fall back to immutable=1 only when no -wal/-shm sidecars exist."""
+    uri_base = Path(db_path).resolve().as_uri()
+    con = sqlite3.connect(uri_base + "?mode=ro", uri=True, timeout=2.0)
+    try:
+        con.execute("PRAGMA user_version;").fetchone()
+        return con
+    except sqlite3.OperationalError:
+        con.close()
+        if os.path.exists(db_path + "-wal") or os.path.exists(db_path + "-shm"):
+            raise
+        return sqlite3.connect(uri_base + "?mode=ro&immutable=1", uri=True, timeout=2.0)
+
+
+def _apply_registry_v2_to_v3(con: sqlite3.Connection, now: int) -> None:
+    con.execute(SCHEMA_MIGRATIONS_DDL)
+    pcols = _table_columns(con, "projects")
+    for col, spec in (
+        ("pending_wal_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("oldest_pending_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_gc_at", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in pcols:
+            con.execute(f"ALTER TABLE projects ADD COLUMN {col} {spec};")
+    lcols = _table_columns(con, "gc_leases")
+    if "claimed_at" not in lcols:
+        con.execute("ALTER TABLE gc_leases ADD COLUMN claimed_at INTEGER NOT NULL DEFAULT 0;")
+    con.execute("UPDATE gc_leases SET claimed_at = MAX(0, expires_at - 600) WHERE claimed_at = 0;")
+    con.execute("DROP INDEX IF EXISTS idx_proj_pending;")
+    con.execute(PROJECTS_PENDING_INDEX_DDL)
+    con.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (3, 'v2_to_v3_registry', ?)",
+        (now,),
+    )
+
+
+def _apply_registry_v3_to_v4(con: sqlite3.Connection, now: int) -> None:
+    con.execute(SCHEMA_MIGRATIONS_DDL)
+    pcols = _table_columns(con, "projects")
+    if "last_sweep_at" not in pcols:
+        con.execute("ALTER TABLE projects ADD COLUMN last_sweep_at INTEGER NOT NULL DEFAULT 0;")
+    con.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (4, 'v3_to_v4_registry', ?)",
+        (now,),
+    )
+
+
 def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | None = None) -> dict[str, Any]:
     if not os.path.exists(db_path):
         return {"db": db_path, "from_version": 0, "to_version": SCHEMA_VERSION, "status": "missing"}
@@ -109,8 +165,8 @@ def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | No
             return {"db": db_path, "from_version": uv_before, "to_version": uv_before, "status": "already_current"}
         con.close()
 
-        bdir = backup_dir or _make_pre_migrate_backup_dir(data_dir, "v3")
-        os.makedirs(bdir, mode=0o700, exist_ok=True)
+        bdir = backup_dir or _make_pre_migrate_backup_dir(data_dir, f"v{SCHEMA_VERSION}")
+        ensure_dir_secure(bdir, 0o700)
         bfile = os.path.join(bdir, os.path.basename(db_path))
         if not os.path.exists(bfile):
             _backup_sqlite_file(db_path, bfile)
@@ -133,39 +189,16 @@ def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | No
             if not has_tables:
                 for stmt in REGISTRY_DDL_STATEMENTS:
                     con.execute(stmt)
-                mig_name = "init_v3"
+                con.execute(
+                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v4', ?)",
+                    (SCHEMA_VERSION, now),
+                )
             else:
-                con.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS schema_migrations (
-                      version    INTEGER PRIMARY KEY,
-                      name       TEXT NOT NULL,
-                      applied_at INTEGER NOT NULL
-                    )
-                    """
-                )
-                pcols = _table_columns(con, "projects")
-                for col, spec in (
-                    ("pending_wal_count", "INTEGER NOT NULL DEFAULT 0"),
-                    ("oldest_pending_at", "INTEGER NOT NULL DEFAULT 0"),
-                    ("last_gc_at", "INTEGER NOT NULL DEFAULT 0"),
-                ):
-                    if col not in pcols:
-                        con.execute(f"ALTER TABLE projects ADD COLUMN {col} {spec};")
-                lcols = _table_columns(con, "gc_leases")
-                if "claimed_at" not in lcols:
-                    con.execute("ALTER TABLE gc_leases ADD COLUMN claimed_at INTEGER NOT NULL DEFAULT 0;")
-                con.execute("UPDATE gc_leases SET claimed_at = MAX(0, expires_at - 600) WHERE claimed_at = 0;")
-                con.execute("DROP INDEX IF EXISTS idx_proj_pending;")
-                con.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_proj_pending ON projects(has_pending_wal, last_gc_at ASC, oldest_pending_at ASC);"
-                )
-                mig_name = "v2_to_v3_registry"
+                if uv_cur < 3:
+                    _apply_registry_v2_to_v3(con, now)
+                if uv_cur < 4:
+                    _apply_registry_v3_to_v4(con, now)
 
-            con.execute(
-                "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                (SCHEMA_VERSION, mig_name, now),
-            )
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
             con.execute("COMMIT;")
         except BaseException:
@@ -192,9 +225,125 @@ def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | No
             pass
 
 
-def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | None = None) -> dict[str, Any]:
+def _apply_project_v2_to_v3(con: sqlite3.Connection, now: int) -> tuple[int, int]:
     from .recall import build_split_fts_tokens
 
+    reindexed = 0
+    episodes_built = 0
+    con.execute(SCHEMA_MIGRATIONS_DDL)
+    drop_all_mem_and_wal_triggers(con)
+    con.execute("DROP TABLE IF EXISTS memories_fts_vocab;")
+    con.execute("DROP TABLE IF EXISTS memories_fts;")
+    con.execute("DROP VIEW IF EXISTS memories_active_v;")
+    con.execute("DROP TABLE IF EXISTS wal_staging_fts;")
+
+    hcols = _table_columns(con, "memory_hits")
+    if hcols:
+        for col, spec in (
+            ("surfaced_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_surfaced_at", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in hcols:
+                con.execute(f"ALTER TABLE memory_hits ADD COLUMN {col} {spec};")
+
+    mcols = _table_columns(con, "memories")
+    for col, spec in (
+        ("core_tokens", "TEXT NOT NULL DEFAULT ''"),
+        ("detail_tokens", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in mcols:
+            con.execute(f"ALTER TABLE memories ADD COLUMN {col} {spec};")
+
+    rows = con.execute(
+        "SELECT id, project_id, title, summary, why_context, body, paths_json, symbols_json, tags_json FROM memories"
+    ).fetchall()
+    for r in rows:
+        ps = _safe_json_list(r["paths_json"])
+        syms = _safe_json_list(r["symbols_json"])
+        tgs = _safe_json_list(r["tags_json"])
+        core_tok, detail_tok, fts_tok = build_split_fts_tokens(
+            str(r["project_id"]),
+            str(r["title"]),
+            str(r["summary"]),
+            ps,
+            syms,
+            tgs,
+            body=str(r["body"]),
+            why_context=str(r["why_context"]),
+            mem_id=str(r["id"]),
+        )
+        con.execute(
+            "UPDATE memories SET core_tokens = ?, detail_tokens = ?, fts_tokens = ? WHERE id = ?",
+            (core_tok, detail_tok, fts_tok, str(r["id"])),
+        )
+        reindexed += 1
+
+    apply_v3_fts_and_staging_objects(con)
+    restore_pin_triggers(con)
+
+    ep_keys = con.execute(
+        "SELECT DISTINCT project_id, conversation_id FROM wal_events WHERE processed_state IN ('pending', 'leased')"
+    ).fetchall()
+    for ek in ep_keys:
+        res = recompute_wal_episode(
+            con,
+            str(ek["project_id"]),
+            str(ek["conversation_id"]),
+            bump_edit_seq=False,
+            mark_stop_synced=False,
+        )
+        if res is not None:
+            episodes_built += 1
+
+    con.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (3, 'v2_to_v3_project', ?)",
+        (now,),
+    )
+    return reindexed, episodes_built
+
+
+def _apply_project_v3_to_v4(con: sqlite3.Connection, now: int) -> None:
+    con.execute(SCHEMA_MIGRATIONS_DDL)
+    drop_pin_triggers(con)
+    try:
+        # Sanitize any historical self-referencing supersedes_id rows before installing triggers
+        con.execute("UPDATE memories SET supersedes_id = NULL WHERE supersedes_id IS NOT NULL AND supersedes_id = id;")
+
+        mcols = _table_columns(con, "memories")
+        if "drifted_since" not in mcols:
+            con.execute("ALTER TABLE memories ADD COLUMN drifted_since INTEGER NOT NULL DEFAULT 0;")
+
+        hcols = _table_columns(con, "memory_hits")
+        if hcols:
+            added_split = False
+            for col, spec in (
+                ("recall_hit_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("search_hit_count", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col not in hcols:
+                    con.execute(f"ALTER TABLE memory_hits ADD COLUMN {col} {spec};")
+                    added_split = True
+            if added_split:
+                con.execute(
+                    """
+                    UPDATE memory_hits
+                    SET recall_hit_count = MIN(hit_count, surfaced_count),
+                        search_hit_count = MAX(0, hit_count - surfaced_count)
+                    WHERE recall_hit_count = 0 AND search_hit_count = 0 AND hit_count > 0
+                    """
+                )
+
+        apply_v4_project_objects(con)
+    finally:
+        restore_pin_triggers(con)
+
+    con.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (4, 'v3_to_v4_project', ?)",
+        (now,),
+    )
+
+
+def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | None = None) -> dict[str, Any]:
     if not os.path.exists(db_path):
         return {"db": db_path, "from_version": 0, "to_version": SCHEMA_VERSION, "status": "missing"}
 
@@ -209,8 +358,8 @@ def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | Non
             return {"db": db_path, "from_version": uv_before, "to_version": uv_before, "status": "already_current"}
         con.close()
 
-        bdir = backup_dir or _make_pre_migrate_backup_dir(data_dir, "v3")
-        os.makedirs(bdir, mode=0o700, exist_ok=True)
+        bdir = backup_dir or _make_pre_migrate_backup_dir(data_dir, f"v{SCHEMA_VERSION}")
+        ensure_dir_secure(bdir, 0o700)
         bfile = os.path.join(bdir, os.path.basename(db_path))
         if not os.path.exists(bfile):
             _backup_sqlite_file(db_path, bfile)
@@ -236,215 +385,16 @@ def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | Non
                 for stmt in PROJECT_DDL_STATEMENTS:
                     con.execute(stmt)
                 try_create_fts5vocab(con)
-                mig_name = "init_v3"
+                con.execute(
+                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v4', ?)",
+                    (SCHEMA_VERSION, now),
+                )
             else:
-                con.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS schema_migrations (
-                      version    INTEGER PRIMARY KEY,
-                      name       TEXT NOT NULL,
-                      applied_at INTEGER NOT NULL
-                    )
-                    """
-                )
-                # Drop triggers & FTS objects BEFORE modifying memories (incl. pinned=1 rows)
-                for trig in (
-                    "trg_mem_pin_u",
-                    "trg_mem_pin_d",
-                    "trg_mem_ai",
-                    "trg_mem_ad",
-                    "trg_mem_au",
-                    "trg_wal_ep_ai",
-                    "trg_wal_ep_ad",
-                    "trg_wal_ep_au",
-                ):
-                    con.execute(f"DROP TRIGGER IF EXISTS {trig};")
-                con.execute("DROP TABLE IF EXISTS memories_fts_vocab;")
-                con.execute("DROP TABLE IF EXISTS memories_fts;")
-                con.execute("DROP VIEW IF EXISTS memories_active_v;")
-                con.execute("DROP TABLE IF EXISTS wal_staging_fts;")
+                if uv_cur < 3:
+                    reindexed, episodes_built = _apply_project_v2_to_v3(con, now)
+                if uv_cur < 4:
+                    _apply_project_v3_to_v4(con, now)
 
-                hcols = _table_columns(con, "memory_hits")
-                if hcols:
-                    for col, spec in (
-                        ("surfaced_count", "INTEGER NOT NULL DEFAULT 0"),
-                        ("last_surfaced_at", "INTEGER NOT NULL DEFAULT 0"),
-                    ):
-                        if col not in hcols:
-                            con.execute(f"ALTER TABLE memory_hits ADD COLUMN {col} {spec};")
-
-                mcols = _table_columns(con, "memories")
-                for col, spec in (
-                    ("core_tokens", "TEXT NOT NULL DEFAULT ''"),
-                    ("detail_tokens", "TEXT NOT NULL DEFAULT ''"),
-                ):
-                    if col not in mcols:
-                        con.execute(f"ALTER TABLE memories ADD COLUMN {col} {spec};")
-
-                rows = con.execute(
-                    "SELECT id, project_id, title, summary, why_context, body, paths_json, symbols_json, tags_json FROM memories"
-                ).fetchall()
-                for r in rows:
-                    ps = json.loads(r["paths_json"] or "[]")
-                    syms = json.loads(r["symbols_json"] or "[]")
-                    tgs = json.loads(r["tags_json"] or "[]")
-                    core_tok, detail_tok, fts_tok = build_split_fts_tokens(
-                        str(r["project_id"]),
-                        str(r["title"]),
-                        str(r["summary"]),
-                        ps,
-                        syms,
-                        tgs,
-                        body=str(r["body"]),
-                        why_context=str(r["why_context"]),
-                        mem_id=str(r["id"]),
-                    )
-                    con.execute(
-                        "UPDATE memories SET core_tokens = ?, detail_tokens = ?, fts_tokens = ? WHERE id = ?",
-                        (core_tok, detail_tok, fts_tok, str(r["id"])),
-                    )
-                    reindexed += 1
-
-                # Recreate 4-column memories_fts, view, vocab, and triggers
-                con.execute(
-                    """
-                    CREATE VIEW IF NOT EXISTS memories_active_v AS
-                      SELECT seq AS rowid, core_tokens, detail_tokens, title, summary FROM memories WHERE status = 'active'
-                    """
-                )
-                con.execute(
-                    """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                      core_tokens, detail_tokens, title, summary,
-                      content = 'memories_active_v',
-                      content_rowid = 'rowid',
-                      tokenize = "unicode61 tokenchars '_'"
-                    )
-                    """
-                )
-                con.execute(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS trg_mem_ai AFTER INSERT ON memories WHEN NEW.status = 'active' BEGIN
-                      INSERT INTO memories_fts(rowid, core_tokens, detail_tokens, title, summary)
-                      VALUES (NEW.seq, NEW.core_tokens, NEW.detail_tokens, NEW.title, NEW.summary);
-                    END
-                    """
-                )
-                con.execute(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS trg_mem_ad AFTER DELETE ON memories WHEN OLD.status = 'active' BEGIN
-                      INSERT INTO memories_fts(memories_fts, rowid, core_tokens, detail_tokens, title, summary)
-                      VALUES ('delete', OLD.seq, OLD.core_tokens, OLD.detail_tokens, OLD.title, OLD.summary);
-                    END
-                    """
-                )
-                con.execute(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS trg_mem_au AFTER UPDATE OF status, core_tokens, detail_tokens, title, summary ON memories BEGIN
-                      INSERT INTO memories_fts(memories_fts, rowid, core_tokens, detail_tokens, title, summary)
-                      SELECT 'delete', OLD.seq, OLD.core_tokens, OLD.detail_tokens, OLD.title, OLD.summary WHERE OLD.status = 'active';
-                      INSERT INTO memories_fts(rowid, core_tokens, detail_tokens, title, summary)
-                      SELECT NEW.seq, NEW.core_tokens, NEW.detail_tokens, NEW.title, NEW.summary WHERE NEW.status = 'active';
-                    END
-                    """
-                )
-                con.execute(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS trg_mem_pin_u BEFORE UPDATE ON memories WHEN OLD.pinned = 1 BEGIN
-                      SELECT RAISE(ABORT, 'ERR_PINNED_IMMUTABLE: modify via ag_memory_cli.py in user terminal');
-                    END
-                    """
-                )
-                con.execute(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS trg_mem_pin_d BEFORE DELETE ON memories WHEN OLD.pinned = 1 BEGIN
-                      SELECT RAISE(ABORT, 'ERR_PINNED_IMMUTABLE: unpin via ag_memory_cli.py first');
-                    END
-                    """
-                )
-                con.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild');")
-                try_create_fts5vocab(con)
-
-                # Create wal_episodes + wal_staging_fts and backfill from pending|leased rows
-                con.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS wal_episodes (
-                      ep_seq             INTEGER PRIMARY KEY,
-                      project_id         TEXT NOT NULL,
-                      conversation_id    TEXT NOT NULL,
-                      scope_branch       TEXT NOT NULL DEFAULT '*',
-                      summary_text       TEXT NOT NULL DEFAULT '',
-                      paths_json         TEXT NOT NULL DEFAULT '[]',
-                      fts_tokens         TEXT NOT NULL DEFAULT '',
-                      first_wal_id       INTEGER NOT NULL DEFAULT 0,
-                      last_wal_id        INTEGER NOT NULL DEFAULT 0,
-                      event_count        INTEGER NOT NULL DEFAULT 0,
-                      edit_seq           INTEGER NOT NULL DEFAULT 0,
-                      last_stop_edit_seq INTEGER NOT NULL DEFAULT 0,
-                      has_meaningful     INTEGER NOT NULL DEFAULT 0 CHECK(has_meaningful IN (0, 1)),
-                      updated_at         INTEGER NOT NULL,
-                      UNIQUE(project_id, conversation_id)
-                    )
-                    """
-                )
-                con.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_wal_ep_proj_time ON wal_episodes(project_id, has_meaningful, updated_at DESC)"
-                )
-                con.execute(
-                    """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS wal_staging_fts USING fts5(
-                      fts_tokens, summary_text,
-                      content = 'wal_episodes',
-                      content_rowid = 'ep_seq',
-                      tokenize = "unicode61 tokenchars '_'"
-                    )
-                    """
-                )
-                con.execute(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS trg_wal_ep_ai AFTER INSERT ON wal_episodes BEGIN
-                      INSERT INTO wal_staging_fts(rowid, fts_tokens, summary_text)
-                      VALUES (NEW.ep_seq, NEW.fts_tokens, NEW.summary_text);
-                    END
-                    """
-                )
-                con.execute(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS trg_wal_ep_ad AFTER DELETE ON wal_episodes BEGIN
-                      INSERT INTO wal_staging_fts(wal_staging_fts, rowid, fts_tokens, summary_text)
-                      VALUES ('delete', OLD.ep_seq, OLD.fts_tokens, OLD.summary_text);
-                    END
-                    """
-                )
-                con.execute(
-                    """
-                    CREATE TRIGGER IF NOT EXISTS trg_wal_ep_au AFTER UPDATE OF fts_tokens, summary_text ON wal_episodes BEGIN
-                      INSERT INTO wal_staging_fts(wal_staging_fts, rowid, fts_tokens, summary_text)
-                      VALUES ('delete', OLD.ep_seq, OLD.fts_tokens, OLD.summary_text);
-                      INSERT INTO wal_staging_fts(rowid, fts_tokens, summary_text)
-                      VALUES (NEW.ep_seq, NEW.fts_tokens, NEW.summary_text);
-                    END
-                    """
-                )
-                ep_keys = con.execute(
-                    "SELECT DISTINCT project_id, conversation_id FROM wal_events WHERE processed_state IN ('pending', 'leased')"
-                ).fetchall()
-                for ek in ep_keys:
-                    res = recompute_wal_episode(
-                        con,
-                        str(ek["project_id"]),
-                        str(ek["conversation_id"]),
-                        bump_edit_seq=False,
-                        mark_stop_synced=False,
-                    )
-                    if res is not None:
-                        episodes_built += 1
-                mig_name = "v2_to_v3_project"
-
-            con.execute(
-                "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                (SCHEMA_VERSION, mig_name, now),
-            )
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
             con.execute("COMMIT;")
         except BaseException:
@@ -486,23 +436,34 @@ def migrate_project_db(data_dir: str, db_path: str, backup_dir: str | None = Non
         return _migrate_project_unlocked(data_dir, db_path, backup_dir=backup_dir)
 
 
-def _open_sqlite_ro_safe(db_path: str) -> sqlite3.Connection:
-    """Open SQLite read-only, falling back to immutable=1 when WAL -shm cannot be created in a read-only dir."""
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
-    try:
-        con.execute("PRAGMA user_version;").fetchone()
-        return con
-    except sqlite3.OperationalError:
-        con.close()
-        return sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=2.0)
+def _discover_project_dbs(root: str, registered_pids: list[str]) -> list[tuple[str | None, str]]:
+    seen: set[str] = set()
+    items: list[tuple[str | None, str]] = []
+    for pid in registered_pids:
+        dbp = find_project_db_by_id(root, pid)
+        if dbp and os.path.exists(dbp):
+            rp = os.path.realpath(dbp)
+            seen.add(rp)
+            items.append((pid, dbp))
+    pdir = os.path.join(root, "projects")
+    if os.path.isdir(pdir):
+        for name in sorted(os.listdir(pdir)):
+            if name.endswith(".db"):
+                dbp = os.path.join(pdir, name)
+                rp = os.path.realpath(dbp)
+                if rp not in seen and os.path.isfile(dbp):
+                    items.append((None, dbp))
+                    seen.add(rp)
+    return items
 
 
 def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
-    """Migrate registry.db and all registered project DBs safely under exclusive .migrate.lock."""
+    """Migrate registry.db and all project DBs (registered + unregistered) under exclusive .migrate.lock."""
     if dry_run:
         root = os.path.realpath(os.path.expanduser(data_dir))
         reg_path = os.path.join(root, "registry.db")
         plan: list[dict[str, Any]] = []
+        pids: list[str] = []
         if os.path.exists(reg_path):
             rcon = _open_sqlite_ro_safe(reg_path)
             rcon.row_factory = sqlite3.Row
@@ -519,23 +480,23 @@ def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
                 pids = [str(r["project_id"]) for r in rcon.execute("SELECT project_id FROM projects").fetchall()]
             finally:
                 rcon.close()
-            for pid in pids:
-                dbp = find_project_db_by_id(root, pid)
-                if dbp and os.path.exists(dbp):
-                    pcon = _open_sqlite_ro_safe(dbp)
-                    try:
-                        puv = _read_user_version(pcon)
-                        plan.append(
-                            {
-                                "db": dbp,
-                                "project_id": pid,
-                                "current_version": puv,
-                                "target_version": SCHEMA_VERSION,
-                                "action": "migrate" if puv < SCHEMA_VERSION else ("incompatible" if puv > SCHEMA_VERSION else "noop"),
-                            }
-                        )
-                    finally:
-                        pcon.close()
+        for pid, dbp in _discover_project_dbs(root, pids):
+            pcon = _open_sqlite_ro_safe(dbp)
+            try:
+                puv = _read_user_version(pcon)
+                entry: dict[str, Any] = {
+                    "db": dbp,
+                    "current_version": puv,
+                    "target_version": SCHEMA_VERSION,
+                    "action": "migrate" if puv < SCHEMA_VERSION else ("incompatible" if puv > SCHEMA_VERSION else "noop"),
+                }
+                if pid is not None:
+                    entry["project_id"] = pid
+                else:
+                    entry["unregistered"] = True
+                plan.append(entry)
+            finally:
+                pcon.close()
         return {"dry_run": True, "target_version": SCHEMA_VERSION, "plan": plan}
 
     root = ensure_data_layout(data_dir)
@@ -550,9 +511,9 @@ def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
                 bdir = str(rres["backup_dir"])
             results.append(rres)
 
-        pids: list[str] = []
+        pids = []
         if os.path.exists(reg_path):
-            rcon = sqlite3.connect(f"file:{reg_path}?mode=ro", uri=True, timeout=2.0)
+            rcon = _open_sqlite_ro_safe(reg_path)
             rcon.row_factory = sqlite3.Row
             try:
                 pids = [str(r["project_id"]) for r in rcon.execute("SELECT project_id FROM projects").fetchall()]
@@ -560,21 +521,18 @@ def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
                 rcon.close()
 
         pending_synced = 0
-        for pid in pids:
-            dbp = find_project_db_by_id(root, pid)
-            if not dbp or not os.path.exists(dbp):
-                continue
+        for pid, dbp in _discover_project_dbs(root, pids):
             pres = _migrate_project_unlocked(root, dbp, backup_dir=bdir)
             if pres.get("backup_dir"):
                 bdir = str(pres["backup_dir"])
             results.append(pres)
-            # Authoritatively backfill pending_wal_count/oldest_pending_at into registry.db
-            pcon = _open_raw_rw(dbp)
-            try:
-                sync_project_pending_stats(root, pcon, pid)
-                pending_synced += 1
-            finally:
-                pcon.close()
+            if pid is not None:
+                pcon = _open_raw_rw(dbp)
+                try:
+                    sync_project_pending_stats(root, pcon, pid)
+                    pending_synced += 1
+                finally:
+                    pcon.close()
 
         return {
             "dry_run": False,

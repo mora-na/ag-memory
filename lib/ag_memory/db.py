@@ -1,4 +1,4 @@
-"""Per-project SQLite WAL+FTS5 v3 engine, version guards, hardware-locked authorizer, and hit buffer."""
+"""Per-project SQLite WAL+FTS5 v4 engine, version guards, hardware-locked authorizer, and hit buffer."""
 
 from __future__ import annotations
 
@@ -7,12 +7,20 @@ import collections
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
 
 from . import SCHEMA_VERSION
-from .config import resolve_data_dir
+from .config import ensure_dir_secure, resolve_data_dir
+from .schema import (
+    PROJECT_DDL_STATEMENTS,
+    REGISTRY_DDL_STATEMENTS,
+    drop_pin_triggers,
+    restore_pin_triggers,
+    try_create_fts5vocab,
+)
 
 
 class IncompatibleSchemaError(RuntimeError):
@@ -20,7 +28,7 @@ class IncompatibleSchemaError(RuntimeError):
 
 
 class SchemaMigrationRequiredError(RuntimeError):
-    """Raised when an existing pre-v3 DB is opened without allow_migrate=True."""
+    """Raised when an existing pre-v4 DB is opened without allow_migrate=True."""
 
 
 _DEFAULT_PRAGMAS = (
@@ -89,244 +97,6 @@ _WRITE_ACTIONS: set[int] = {
     if c is not None
 }
 
-REGISTRY_DDL_STATEMENTS: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      version    INTEGER PRIMARY KEY,
-      name       TEXT NOT NULL,
-      applied_at INTEGER NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS projects (
-      project_id        TEXT PRIMARY KEY,
-      canonical_key     TEXT NOT NULL UNIQUE,
-      slug              TEXT NOT NULL,
-      root_path         TEXT NOT NULL,
-      git_common_dir    TEXT,
-      is_submodule      INTEGER NOT NULL DEFAULT 0 CHECK(is_submodule IN (0, 1)),
-      default_branch    TEXT NOT NULL DEFAULT 'main',
-      last_sweep_sha    TEXT,
-      has_pending_wal   INTEGER NOT NULL DEFAULT 0 CHECK(has_pending_wal IN (0, 1)),
-      pending_wal_count INTEGER NOT NULL DEFAULT 0,
-      oldest_pending_at INTEGER NOT NULL DEFAULT 0,
-      last_gc_at        INTEGER NOT NULL DEFAULT 0,
-      created_at        INTEGER NOT NULL,
-      last_seen_at      INTEGER NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_proj_commondir ON projects(git_common_dir)",
-    "CREATE INDEX IF NOT EXISTS idx_proj_pending ON projects(has_pending_wal, last_gc_at ASC, oldest_pending_at ASC)",
-    """
-    CREATE TABLE IF NOT EXISTS gc_leases (
-      lease_id       TEXT PRIMARY KEY,
-      project_id     TEXT NOT NULL REFERENCES projects(project_id),
-      model_tier     TEXT NOT NULL CHECK(model_tier IN ('flash_lite', 'flash', 'pro')),
-      max_wal_id     INTEGER NOT NULL,
-      event_ids_json TEXT NOT NULL,
-      claimed_at     INTEGER NOT NULL DEFAULT 0,
-      expires_at     INTEGER NOT NULL,
-      committed_at   INTEGER
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_lease_proj ON gc_leases(project_id, expires_at)",
-    """
-    CREATE TABLE IF NOT EXISTS session_seen (
-      conv_hash         TEXT PRIMARY KEY,
-      project_id        TEXT NOT NULL DEFAULT '',
-      is_isolated_gate  INTEGER NOT NULL DEFAULT 0 CHECK(is_isolated_gate IN (0, 1)),
-      surfaced_ids_json TEXT NOT NULL DEFAULT '[]',
-      user_why          TEXT NOT NULL DEFAULT '',
-      user_why_flushed  INTEGER NOT NULL DEFAULT 0 CHECK(user_why_flushed IN (0, 1)),
-      last_failed_cat   TEXT NOT NULL DEFAULT '',
-      updated_at        INTEGER NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_seen_updated ON session_seen(updated_at)",
-)
-
-PROJECT_DDL_STATEMENTS: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      version    INTEGER PRIMARY KEY,
-      name       TEXT NOT NULL,
-      applied_at INTEGER NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS wal_events (
-      id              INTEGER PRIMARY KEY AUTOINCREMENT,
-      project_id      TEXT NOT NULL,
-      conversation_id TEXT NOT NULL,
-      scope_branch    TEXT NOT NULL,
-      base_sha        TEXT,
-      head_sha        TEXT,
-      is_dirty        INTEGER NOT NULL DEFAULT 1,
-      event_type      TEXT NOT NULL CHECK(event_type IN ('user_why', 'plan_why', 'file_edit', 'cmd_fail', 'cmd_fix', 'turn_stop')),
-      tool_name       TEXT NOT NULL DEFAULT '',
-      target_paths    TEXT NOT NULL DEFAULT '[]',
-      payload_json    TEXT NOT NULL,
-      lease_id        TEXT,
-      processed_state TEXT NOT NULL DEFAULT 'pending' CHECK(processed_state IN ('pending', 'leased', 'distilled', 'discarded')),
-      created_at      INTEGER NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_wal_proj_time ON wal_events(project_id, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_wal_proj_state ON wal_events(project_id, processed_state, created_at ASC)",
-    "CREATE INDEX IF NOT EXISTS idx_wal_conv ON wal_events(project_id, conversation_id, id ASC)",
-    """
-    CREATE TABLE IF NOT EXISTS wal_episodes (
-      ep_seq             INTEGER PRIMARY KEY,
-      project_id         TEXT NOT NULL,
-      conversation_id    TEXT NOT NULL,
-      scope_branch       TEXT NOT NULL DEFAULT '*',
-      summary_text       TEXT NOT NULL DEFAULT '',
-      paths_json         TEXT NOT NULL DEFAULT '[]',
-      fts_tokens         TEXT NOT NULL DEFAULT '',
-      first_wal_id       INTEGER NOT NULL DEFAULT 0,
-      last_wal_id        INTEGER NOT NULL DEFAULT 0,
-      event_count        INTEGER NOT NULL DEFAULT 0,
-      edit_seq           INTEGER NOT NULL DEFAULT 0,
-      last_stop_edit_seq INTEGER NOT NULL DEFAULT 0,
-      has_meaningful     INTEGER NOT NULL DEFAULT 0 CHECK(has_meaningful IN (0, 1)),
-      updated_at         INTEGER NOT NULL,
-      UNIQUE(project_id, conversation_id)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_wal_ep_proj_time ON wal_episodes(project_id, has_meaningful, updated_at DESC)",
-    """
-    CREATE VIRTUAL TABLE IF NOT EXISTS wal_staging_fts USING fts5(
-      fts_tokens, summary_text,
-      content = 'wal_episodes',
-      content_rowid = 'ep_seq',
-      tokenize = "unicode61 tokenchars '_'"
-    )
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS trg_wal_ep_ai AFTER INSERT ON wal_episodes BEGIN
-      INSERT INTO wal_staging_fts(rowid, fts_tokens, summary_text)
-      VALUES (NEW.ep_seq, NEW.fts_tokens, NEW.summary_text);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS trg_wal_ep_ad AFTER DELETE ON wal_episodes BEGIN
-      INSERT INTO wal_staging_fts(wal_staging_fts, rowid, fts_tokens, summary_text)
-      VALUES ('delete', OLD.ep_seq, OLD.fts_tokens, OLD.summary_text);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS trg_wal_ep_au AFTER UPDATE OF fts_tokens, summary_text ON wal_episodes BEGIN
-      INSERT INTO wal_staging_fts(wal_staging_fts, rowid, fts_tokens, summary_text)
-      VALUES ('delete', OLD.ep_seq, OLD.fts_tokens, OLD.summary_text);
-      INSERT INTO wal_staging_fts(rowid, fts_tokens, summary_text)
-      VALUES (NEW.ep_seq, NEW.fts_tokens, NEW.summary_text);
-    END
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS memories (
-      seq           INTEGER PRIMARY KEY,
-      id            TEXT NOT NULL UNIQUE,
-      project_id    TEXT NOT NULL,
-      scope_branch  TEXT NOT NULL DEFAULT '*',
-      layer         TEXT NOT NULL CHECK(layer IN ('L1_EPISODIC', 'L2_SEMANTIC')),
-      kind          TEXT NOT NULL CHECK(kind IN ('decision', 'gotcha', 'architecture', 'convention', 'runbook', 'episode')),
-      status        TEXT NOT NULL DEFAULT 'active'
-                    CHECK(status IN ('active', 'superseded', 'stale', 'conflict', 'archived')),
-      pinned        INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
-      drift_status  TEXT NOT NULL DEFAULT 'ok'
-                    CHECK(drift_status IN ('ok', 'file_modified', 'symbol_missing', 'path_missing')),
-      importance    INTEGER NOT NULL DEFAULT 3 CHECK(importance BETWEEN 1 AND 5),
-      confidence    REAL NOT NULL DEFAULT 0.85 CHECK(confidence BETWEEN 0.0 AND 1.0),
-      title         TEXT NOT NULL CHECK(length(title) <= 140),
-      summary       TEXT NOT NULL CHECK(length(summary) <= 360),
-      why_context   TEXT NOT NULL DEFAULT '' CHECK(length(why_context) <= 1200),
-      body          TEXT NOT NULL DEFAULT '' CHECK(length(body) <= 4000),
-      paths_json    TEXT NOT NULL DEFAULT '[]',
-      symbols_json  TEXT NOT NULL DEFAULT '[]',
-      tags_json     TEXT NOT NULL DEFAULT '[]',
-      base_sha      TEXT,
-      verified_sha  TEXT,
-      supersedes_id TEXT REFERENCES memories(id),
-      content_hash  TEXT NOT NULL,
-      core_tokens   TEXT NOT NULL DEFAULT '',
-      detail_tokens TEXT NOT NULL DEFAULT '',
-      fts_tokens    TEXT NOT NULL,
-      created_at    INTEGER NOT NULL,
-      updated_at    INTEGER NOT NULL,
-      verified_at   INTEGER NOT NULL DEFAULT 0,
-      UNIQUE(project_id, scope_branch, content_hash)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_mem_proj_time ON memories(project_id, status, updated_at DESC, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_mem_proj_created ON memories(project_id, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_mem_proj_branch ON memories(project_id, status, scope_branch, updated_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_mem_proj_pinned ON memories(project_id, status, pinned DESC, importance DESC)",
-    """
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_conflict_dedup
-      ON memories(project_id, supersedes_id) WHERE status = 'conflict'
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS memory_hits (
-      memory_id        TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
-      hit_count        INTEGER NOT NULL DEFAULT 0,
-      last_hit_at      INTEGER NOT NULL DEFAULT 0,
-      surfaced_count   INTEGER NOT NULL DEFAULT 0,
-      last_surfaced_at INTEGER NOT NULL DEFAULT 0
-    )
-    """,
-    """
-    CREATE VIEW IF NOT EXISTS memories_active_v AS
-      SELECT seq AS rowid, core_tokens, detail_tokens, title, summary FROM memories WHERE status = 'active'
-    """,
-    """
-    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-      core_tokens, detail_tokens, title, summary,
-      content = 'memories_active_v',
-      content_rowid = 'rowid',
-      tokenize = "unicode61 tokenchars '_'"
-    )
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS trg_mem_ai AFTER INSERT ON memories WHEN NEW.status = 'active' BEGIN
-      INSERT INTO memories_fts(rowid, core_tokens, detail_tokens, title, summary)
-      VALUES (NEW.seq, NEW.core_tokens, NEW.detail_tokens, NEW.title, NEW.summary);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS trg_mem_ad AFTER DELETE ON memories WHEN OLD.status = 'active' BEGIN
-      INSERT INTO memories_fts(memories_fts, rowid, core_tokens, detail_tokens, title, summary)
-      VALUES ('delete', OLD.seq, OLD.core_tokens, OLD.detail_tokens, OLD.title, OLD.summary);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS trg_mem_au AFTER UPDATE OF status, core_tokens, detail_tokens, title, summary ON memories BEGIN
-      INSERT INTO memories_fts(memories_fts, rowid, core_tokens, detail_tokens, title, summary)
-      SELECT 'delete', OLD.seq, OLD.core_tokens, OLD.detail_tokens, OLD.title, OLD.summary WHERE OLD.status = 'active';
-      INSERT INTO memories_fts(rowid, core_tokens, detail_tokens, title, summary)
-      SELECT NEW.seq, NEW.core_tokens, NEW.detail_tokens, NEW.title, NEW.summary WHERE NEW.status = 'active';
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS trg_mem_pin_u BEFORE UPDATE ON memories WHEN OLD.pinned = 1 BEGIN
-      SELECT RAISE(ABORT, 'ERR_PINNED_IMMUTABLE: modify via ag_memory_cli.py in user terminal');
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS trg_mem_pin_d BEFORE DELETE ON memories WHEN OLD.pinned = 1 BEGIN
-      SELECT RAISE(ABORT, 'ERR_PINNED_IMMUTABLE: unpin via ag_memory_cli.py first');
-    END
-    """,
-)
-
-
-def try_create_fts5vocab(con: sqlite3.Connection) -> bool:
-    """Create memories_fts_vocab virtual table if this SQLite build supports fts5vocab."""
-    try:
-        con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts_vocab USING fts5vocab(memories_fts, row)")
-        return True
-    except sqlite3.OperationalError:
-        return False
-
 
 def get_data_dir(override: str | None = None) -> str:
     """Resolve persistent external data directory (never inside a project workspace)."""
@@ -334,16 +104,11 @@ def get_data_dir(override: str | None = None) -> str:
 
 
 def ensure_data_layout(data_dir: str | None = None) -> str:
-    """Create 0700 data subdirectories without altering global process state permanently."""
+    """Create 0700 data subdirectories without altering global process umask."""
     root = get_data_dir(data_dir)
-    old_umask = os.umask(0o077)
-    try:
-        for sub in ("", "projects", "backups", "bin", "logs", "locks"):
-            p = os.path.join(root, sub) if sub else root
-            os.makedirs(p, mode=0o700, exist_ok=True)
-            os.chmod(p, 0o700)
-    finally:
-        os.umask(old_umask)
+    for sub in ("", "projects", "backups", "bin", "logs", "locks"):
+        p = os.path.join(root, sub) if sub else root
+        ensure_dir_secure(p, 0o700)
     return root
 
 
@@ -386,13 +151,13 @@ def _rw_authorizer(
 def _connect_secure(db_path: str, timeout_s: float = 2.5) -> tuple[sqlite3.Connection, bool]:
     parent = os.path.dirname(db_path)
     is_new = not os.path.exists(db_path) or os.path.getsize(db_path) == 0
-    old_umask = os.umask(0o077)
-    try:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        os.chmod(parent, 0o700)
-        con = sqlite3.connect(db_path, timeout=timeout_s, isolation_level=None)
-    finally:
-        os.umask(old_umask)
+    ensure_dir_secure(parent, 0o700)
+    con = sqlite3.connect(db_path, timeout=timeout_s, isolation_level=None)
+    if is_new and os.path.exists(db_path):
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
     con.row_factory = sqlite3.Row
     return con, is_new
 
@@ -422,7 +187,7 @@ def _init_fresh_registry_schema(con: sqlite3.Connection) -> None:
             for stmt in REGISTRY_DDL_STATEMENTS:
                 con.execute(stmt)
             con.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v3', ?)",
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v4', ?)",
                 (SCHEMA_VERSION, now),
             )
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
@@ -445,7 +210,7 @@ def _init_fresh_project_schema(con: sqlite3.Connection) -> None:
                 con.execute(stmt)
             try_create_fts5vocab(con)
             con.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v3', ?)",
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v4', ?)",
                 (SCHEMA_VERSION, now),
             )
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
@@ -857,27 +622,79 @@ def recompute_wal_episode(
 
 
 class HitBuffer:
-    """Non-blocking per-project hit counter flushed opportunistically with busy_timeout=0."""
+    """Thread-safe non-blocking per-project hit counter with configurable batch threshold and interval."""
 
-    def __init__(self) -> None:
+    def __init__(self, flush_threshold: int = 1, flush_interval_sec: float = 30.0) -> None:
+        self._lock = threading.Lock()
         self._counts: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+        self._recall_counts: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+        self._search_counts: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+        self._last_flush_at: dict[str, float] = {}
+        self._flush_threshold = max(1, int(flush_threshold))
+        self._flush_interval_sec = max(1.0, float(flush_interval_sec))
         atexit.register(self.flush_all)
 
-    def record_hits(self, db_path: str, mem_ids: list[str]) -> None:
+    def configure(self, *, flush_threshold: int = 5, flush_interval_sec: float = 30.0) -> None:
+        with self._lock:
+            self._flush_threshold = max(1, int(flush_threshold))
+            self._flush_interval_sec = max(1.0, float(flush_interval_sec))
+
+    def pending_total(self, db_path: str | None = None) -> int:
+        with self._lock:
+            if db_path is not None:
+                return int(sum(self._counts.get(db_path, {}).values()))
+            return int(sum(sum(c.values()) for c in self._counts.values()))
+
+    def record_hits(
+        self,
+        db_path: str,
+        mem_ids: list[str],
+        *,
+        recall_ids: set[str] | None = None,
+    ) -> None:
         if not db_path or not mem_ids:
             return
-        ctr = self._counts[db_path]
-        for mid in mem_ids:
-            if mid:
+        should_flush = False
+        now_m = time.monotonic()
+        with self._lock:
+            ctr = self._counts[db_path]
+            rctr = self._recall_counts[db_path]
+            sctr = self._search_counts[db_path]
+            for mid in mem_ids:
+                if not mid:
+                    continue
                 ctr[mid] += 1
-        if sum(ctr.values()) >= 1:
+                if recall_ids is not None and mid in recall_ids:
+                    rctr[mid] += 1
+                else:
+                    sctr[mid] += 1
+            total = sum(ctr.values())
+            last_f = self._last_flush_at.get(db_path, 0.0)
+            if total >= self._flush_threshold or (last_f > 0.0 and (now_m - last_f) >= self._flush_interval_sec):
+                should_flush = True
+            elif last_f == 0.0:
+                self._last_flush_at[db_path] = now_m
+        if should_flush:
             self.flush_db(db_path)
 
-    def flush_db(self, db_path: str) -> None:
-        ctr = self._counts.get(db_path)
-        if not ctr or not os.path.exists(db_path):
-            return
-        snap = dict(ctr)
+    def flush_db(self, db_path: str) -> bool:
+        """Atomically drain snapshot under lock so concurrent flushers never double-count; re-add on SQLite error."""
+        if not db_path or not os.path.exists(db_path):
+            return False
+        with self._lock:
+            ctr = self._counts.get(db_path)
+            if not ctr:
+                return True
+            snap_total = dict(ctr)
+            snap_recall = dict(self._recall_counts.get(db_path, {}))
+            snap_search = dict(self._search_counts.get(db_path, {}))
+            ctr.clear()
+            if db_path in self._recall_counts:
+                self._recall_counts[db_path].clear()
+            if db_path in self._search_counts:
+                self._search_counts[db_path].clear()
+            all_ids = set(snap_total.keys()) | set(snap_recall.keys()) | set(snap_search.keys())
+
         now = int(time.time())
         con: sqlite3.Connection | None = None
         try:
@@ -885,40 +702,57 @@ class HitBuffer:
             con.execute("PRAGMA busy_timeout = 0;")
             con.execute("PRAGMA foreign_keys = ON;")
             con.execute("BEGIN IMMEDIATE;")
-            for mid, delta in snap.items():
-                if delta <= 0:
+            for mid in all_ids:
+                dt = int(snap_total.get(mid, 0))
+                dr = int(snap_recall.get(mid, 0))
+                ds = int(snap_search.get(mid, 0))
+                if dt <= 0 and dr <= 0 and ds <= 0:
                     continue
                 con.execute(
                     """
-                    INSERT INTO memory_hits(memory_id, hit_count, last_hit_at)
-                    SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM memories WHERE id = ?)
+                    INSERT INTO memory_hits(memory_id, hit_count, recall_hit_count, search_hit_count, last_hit_at)
+                    SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM memories WHERE id = ?)
                     ON CONFLICT(memory_id) DO UPDATE SET
                         hit_count = memory_hits.hit_count + excluded.hit_count,
+                        recall_hit_count = memory_hits.recall_hit_count + excluded.recall_hit_count,
+                        search_hit_count = memory_hits.search_hit_count + excluded.search_hit_count,
                         last_hit_at = excluded.last_hit_at
                     """,
-                    (mid, delta, now, mid),
+                    (mid, dt, dr, ds, now, mid),
                 )
             con.execute("COMMIT;")
-            for mid, delta in snap.items():
-                ctr[mid] -= delta
-                if ctr[mid] <= 0:
-                    del ctr[mid]
+            with self._lock:
+                self._last_flush_at[db_path] = time.monotonic()
+            return True
         except sqlite3.Error:
             if con is not None:
                 try:
                     con.execute("ROLLBACK;")
                 except sqlite3.Error:
                     pass
+            # Restore drained counters on contention/failure so zero hits are lost
+            with self._lock:
+                for map_obj, snap in (
+                    (self._counts[db_path], snap_total),
+                    (self._recall_counts[db_path], snap_recall),
+                    (self._search_counts[db_path], snap_search),
+                ):
+                    for mid, delta in snap.items():
+                        if delta > 0:
+                            map_obj[mid] += delta
+            return False
         finally:
             if con is not None:
                 con.close()
 
     def flush_all(self) -> None:
-        for db_path in list(self._counts.keys()):
+        with self._lock:
+            paths = list(self._counts.keys())
+        for db_path in paths:
             self.flush_db(db_path)
 
 
-HIT_BUFFER = HitBuffer()
+HIT_BUFFER = HitBuffer(flush_threshold=1, flush_interval_sec=30.0)
 
 
 def record_surfaced_nonblocking(db_path: str, mem_ids: list[str]) -> bool:
@@ -938,8 +772,8 @@ def record_surfaced_nonblocking(db_path: str, mem_ids: list[str]) -> bool:
         for mid in uniq_ids:
             con.execute(
                 """
-                INSERT INTO memory_hits(memory_id, hit_count, last_hit_at, surfaced_count, last_surfaced_at)
-                SELECT ?, 0, 0, 1, ? WHERE EXISTS (SELECT 1 FROM memories WHERE id = ?)
+                INSERT INTO memory_hits(memory_id, hit_count, recall_hit_count, search_hit_count, last_hit_at, surfaced_count, last_surfaced_at)
+                SELECT ?, 0, 0, 0, 0, 1, ? WHERE EXISTS (SELECT 1 FROM memories WHERE id = ?)
                 ON CONFLICT(memory_id) DO UPDATE SET
                     surfaced_count = memory_hits.surfaced_count + 1,
                     last_surfaced_at = excluded.last_surfaced_at
@@ -969,7 +803,7 @@ def cli_set_pinned(db_path: str, mem_id: str, pinned_val: int) -> bool:
         if row is None:
             con.execute("ROLLBACK;")
             return False
-        con.execute("DROP TRIGGER IF EXISTS trg_mem_pin_u;")
+        drop_pin_triggers(con)
         try:
             now = int(time.time())
             if pinned_val:
@@ -983,13 +817,7 @@ def cli_set_pinned(db_path: str, mem_id: str, pinned_val: int) -> bool:
                     (now, mem_id),
                 )
         finally:
-            con.execute(
-                """
-                CREATE TRIGGER IF NOT EXISTS trg_mem_pin_u BEFORE UPDATE ON memories WHEN OLD.pinned = 1 BEGIN
-                  SELECT RAISE(ABORT, 'ERR_PINNED_IMMUTABLE: modify via ag_memory_cli.py in user terminal');
-                END
-                """
-            )
+            restore_pin_triggers(con)
         con.execute("COMMIT;")
         return True
     except BaseException:
@@ -1012,7 +840,7 @@ def reindex_project_fts(db_path: str, project_id: str) -> int:
     updated = 0
     try:
         con.execute("BEGIN IMMEDIATE;")
-        con.execute("DROP TRIGGER IF EXISTS trg_mem_pin_u;")
+        drop_pin_triggers(con)
         try:
             rows = con.execute(
                 "SELECT id, title, summary, why_context, body, paths_json, symbols_json, tags_json FROM memories WHERE project_id = ?",
@@ -1039,13 +867,7 @@ def reindex_project_fts(db_path: str, project_id: str) -> int:
                 )
                 updated += 1
         finally:
-            con.execute(
-                """
-                CREATE TRIGGER IF NOT EXISTS trg_mem_pin_u BEFORE UPDATE ON memories WHEN OLD.pinned = 1 BEGIN
-                  SELECT RAISE(ABORT, 'ERR_PINNED_IMMUTABLE: modify via ag_memory_cli.py in user terminal');
-                END
-                """
-            )
+            restore_pin_triggers(con)
         con.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild');")
         con.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1);")
         con.execute("COMMIT;")

@@ -347,7 +347,8 @@ def resolve_workspace(target_path: str, fallback_ws: str = "") -> ProjectCtx | N
                     is_sub = "/.git/modules/" in git_common_dir.replace("\\", "/")
                 else:
                     git_common_dir = git_dir
-                    is_sub = True
+                    # Distinguish git submodules (under .git/modules/) from --separate-git-dir repos
+                    is_sub = "/.git/modules/" in git_common_dir.replace("\\", "/")
                 break
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -701,7 +702,8 @@ def _rg_or_py_match(
     needle: str,
     word_boundary: bool = False,
     timeout: float = 0.8,
-) -> bool:
+) -> bool | None:
+    """Return True if found, False if confirmed absent, None if timed out/errored (inconclusive)."""
     if not needle:
         return True
     if not targets:
@@ -718,9 +720,10 @@ def _rg_or_py_match(
                 return True
             if proc.returncode == 1:
                 return False
-            # Any error (e.g. rc >= 2) fails safe to True
+            # Any error (e.g. rc >= 2) is inconclusive
+            return None
         except (OSError, subprocess.SubprocessError):
-            return True
+            return None
     file_targets = _collect_walk_files(targets, max_files=_MAX_PY_WALK_FILES)
     if not file_targets:
         return False
@@ -734,7 +737,7 @@ def _rg_or_py_match(
                 if (pat.search(content) is not None) if pat is not None else (needle in content):
                     return True
         except OSError:
-            return True
+            return None
     return False
 
 
@@ -755,7 +758,8 @@ def _split_rightmost_qualifier(sym: str) -> tuple[str, str, str] | None:
     return owner_full, best_delim, member
 
 
-def _symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> bool:
+def symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> bool | None:
+    """Return True if symbol found, False if absent, None if search timed out/errored."""
     if not symbol:
         return True
     sym = symbol.strip()
@@ -763,10 +767,17 @@ def _symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> boo
         return True
     sym_clean = sym[:-2].strip() if sym.endswith("()") else sym
 
-    if _rg_or_py_match(targets, sym, word_boundary=False, timeout=timeout):
+    m1 = _rg_or_py_match(targets, sym, word_boundary=False, timeout=timeout)
+    if m1 is True:
         return True
-    if sym_clean != sym and sym_clean and _rg_or_py_match(targets, sym_clean, word_boundary=False, timeout=timeout):
-        return True
+    if m1 is None:
+        return None
+    if sym_clean != sym and sym_clean:
+        m2 = _rg_or_py_match(targets, sym_clean, word_boundary=False, timeout=timeout)
+        if m2 is True:
+            return True
+        if m2 is None:
+            return None
 
     split = _split_rightmost_qualifier(sym_clean)
     if split is None:
@@ -776,8 +787,9 @@ def _symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> boo
         return False
     if not _IDENT_MIN3_RE.match(member):
         return False
-    if not _rg_or_py_match(targets, member, word_boundary=True, timeout=timeout):
-        return False
+    m3 = _rg_or_py_match(targets, member, word_boundary=True, timeout=timeout)
+    if m3 is not True:
+        return m3
 
     owner_parts = [p for p in re.split(r"[.#:/]+", owner_full) if p]
     owner = owner_parts[-1] if owner_parts else ""
@@ -789,10 +801,13 @@ def _symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> boo
     return True
 
 
+_symbol_exists = symbol_exists
+
+
 _PRUNE_SOURCE_DIRS = frozenset({"node_modules", "__pycache__", "target", "dist", "build", ".venv", "venv"})
 
 
-def _root_has_source_files(real_root: str) -> bool:
+def root_has_source_files(real_root: str) -> bool:
     visited_dirs = 0
     try:
         for _root, dirs, files in os.walk(real_root):
@@ -808,28 +823,7 @@ def _root_has_source_files(real_root: str) -> bool:
     return False
 
 
-def check_memory_drift(
-    root_path: str,
-    is_git: bool,
-    paths: list[str],
-    symbols: list[str],
-    verified_sha: str | None,
-    *,
-    allow_repo_fallback: bool = False,
-    deadline: float | None = None,
-) -> str | None:
-    """Safely check path & symbol drift; delegates to drift.check_memory_drift."""
-    from .drift import check_memory_drift as _drift_check
-
-    return _drift_check(
-        root_path,
-        is_git,
-        paths,
-        symbols,
-        verified_sha,
-        allow_repo_fallback=allow_repo_fallback,
-        deadline=deadline,
-    )
+_root_has_source_files = root_has_source_files
 
 
 def read_code_slices(root_path: str, paths: list[str], symbols: list[str], max_chars: int = 2400) -> str:

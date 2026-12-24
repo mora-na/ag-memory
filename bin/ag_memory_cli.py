@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import inspect
 import json
 import os
 import shutil
@@ -19,25 +18,21 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
-
-def _ensure_fallback_path() -> None:
-    cur = os.environ.get("PATH", "")
-    parts = [p for p in cur.split(os.pathsep) if p]
-    for fb in ("/usr/local/bin", "/usr/bin", "/bin"):
-        if fb not in parts:
-            parts.append(fb)
-    os.environ["PATH"] = os.pathsep.join(parts)
-
-
-_ensure_fallback_path()
-
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
 _LIB_DIR = str(_PLUGIN_DIR / "lib")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 from ag_memory import SCHEMA_VERSION, __version__
-from ag_memory.config import config_path, load_config, reset_config, set_config_value
+from ag_memory.config import (
+    config_path,
+    ensure_fallback_path,
+    load_config,
+    reset_config,
+    set_config_value,
+)
+
+ensure_fallback_path()
 from ag_memory.db import (
     cli_set_pinned,
     ensure_data_layout,
@@ -443,26 +438,13 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
 
 def _cmd_export(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
-    sig = inspect.signature(export_memories)
-    kwargs: dict[str, Any] = {}
-    if "workspace_path" in sig.parameters:
-        kwargs["workspace_path"] = args.workspace
-    if "fmt" in sig.parameters:
-        kwargs["fmt"] = args.format
-    elif "format" in sig.parameters:
-        kwargs["format"] = args.format
-    res = export_memories(data_dir, **kwargs)
+    res = export_memories(data_dir, workspace_path=args.workspace, fmt=args.format)
     if args.format == "md":
-        if isinstance(res, str):
-            text = res
-        elif isinstance(res, dict):
-            text = _format_memories_md(
-                str(res.get("slug") or ""),
-                str(res.get("project_id") or ""),
-                list(res.get("memories") or []),
-            )
-        else:
-            text = json.dumps(res, ensure_ascii=False, indent=2)
+        text = res if isinstance(res, str) else _format_memories_md(
+            str(res.get("slug") or ""),
+            str(res.get("project_id") or ""),
+            list(res.get("memories") or []),
+        )
     else:
         text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False, indent=2) + "\n"
     if args.output:
@@ -480,15 +462,12 @@ def _cmd_import(args: argparse.Namespace) -> int:
     else:
         raw = Path(args.input).read_text(encoding="utf-8")
     payload = json.loads(raw)
-    sig = inspect.signature(import_memories)
-    kwargs: dict[str, Any] = {}
-    if "workspace_path" in sig.parameters:
-        kwargs["workspace_path"] = args.workspace
-    for p_name in ("payload", "data", "bundle", "memories"):
-        if p_name in sig.parameters:
-            kwargs[p_name] = payload.get("memories", payload) if (p_name == "memories" and isinstance(payload, dict)) else payload
-            break
-    res = import_memories(data_dir, **kwargs)
+    res = import_memories(
+        data_dir,
+        workspace_path=args.workspace,
+        payload=payload,
+        restore_pinned=bool(getattr(args, "restore_pinned", False)),
+    )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
@@ -622,9 +601,63 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     else:
         add_check("registry_schema", True, "not initialized yet", critical=False)
 
-    for rel in ("bin/ag_memory_hook.py", "bin/ag_memory_mcp.py", "bin/ag_memory_gc_gate.py", "bin/pre_invocation_fast.sh", "hooks.json", "mcp_config.json"):
+    for rel in (
+        "bin/ag_memory_hook.py",
+        "bin/ag_memory_mcp.py",
+        "bin/ag_memory_gc_gate.py",
+        "bin/pre_invocation_fast.sh",
+        "bin/post_tool_use_fast.sh",
+        "hooks.json",
+        "mcp_config.json",
+    ):
         fp = _PLUGIN_DIR / rel
         add_check(f"plugin_file:{rel}", fp.is_file(), str(fp), critical=True)
+
+    # Check quarantined backups in backups/.expired/
+    exp_dir = Path(data_dir) / "backups" / ".expired"
+    if exp_dir.is_dir():
+        exp_count = 0
+        exp_bytes = 0
+        for item in exp_dir.iterdir():
+            exp_count += 1
+            if item.is_file():
+                try:
+                    exp_bytes += item.stat().st_size
+                except OSError:
+                    pass
+            elif item.is_dir():
+                for sub_f in item.rglob("*"):
+                    if sub_f.is_file():
+                        try:
+                            exp_bytes += sub_f.stat().st_size
+                        except OSError:
+                            pass
+        add_check(
+            "expired_backups",
+            exp_count == 0,
+            f"{exp_count} quarantined item(s), {exp_bytes} bytes in {exp_dir}",
+            critical=False,
+        )
+    else:
+        add_check("expired_backups", True, "0 items", critical=False)
+
+    # Check GC heartbeat freshness and sidecar cron parity
+    hb_path = Path(data_dir) / "gc_heartbeat.json"
+    if hb_path.is_file():
+        try:
+            hb_obj = json.loads(hb_path.read_text(encoding="utf-8"))
+            checked_at = int(hb_obj.get("checked_at") or 0)
+            age_h = (int(time.time()) - checked_at) / 3600.0 if checked_at > 0 else 999.0
+            add_check(
+                "gc_heartbeat_freshness",
+                age_h <= 6.0,
+                f"last checked {age_h:.1f}h ago ({hb_obj.get('checked_iso', 'unknown')})",
+                critical=False,
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            add_check("gc_heartbeat_freshness", False, str(exc), critical=False)
+    else:
+        add_check("gc_heartbeat_freshness", True, "no heartbeat yet", critical=False)
 
     gate_src = _PLUGIN_DIR / "bin" / "ag_memory_gc_gate.py"
     gate_mirror = Path(data_dir) / "bin" / "ag_memory_gc_gate.py"
@@ -643,6 +676,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         add_check("gate_mirror", True, str(gate_mirror), critical=False)
     sidecar_path = Path(os.path.expanduser("~/.gemini/config/sidecars/ag-memory-gc/sidecar.json"))
     add_check("sidecar_json", sidecar_path.is_file(), str(sidecar_path), critical=False)
+    if sidecar_path.is_file():
+        try:
+            sc_obj = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            sc_args = sc_obj.get("args") if isinstance(sc_obj, dict) else None
+            sc_cron = str(sc_args[0]) if (isinstance(sc_args, list) and sc_args) else ""
+            cfg_cron = str(load_config(data_dir)["gc"]["cron"])
+            add_check(
+                "sidecar_cron_sync",
+                sc_cron == cfg_cron,
+                f"sidecar='{sc_cron}' vs config='{cfg_cron}'"
+                + ("" if sc_cron == cfg_cron else " (re-run install.py --install-sidecar to sync)"),
+                critical=False,
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            add_check("sidecar_cron_sync", False, str(exc), critical=False)
 
     for tool_bin in ("git", "rg", "gitleaks"):
         found = shutil.which(tool_bin)
@@ -754,6 +802,7 @@ def main() -> int:
     p_imp = sub.add_parser("import")
     p_imp.add_argument("--workspace", required=True)
     p_imp.add_argument("--input", "--in", dest="input", required=True)
+    p_imp.add_argument("--restore-pinned", action="store_true", help="Restore pinned=1 memories from backup export")
 
     args = parser.parse_args()
     dispatch = {

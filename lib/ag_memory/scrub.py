@@ -8,6 +8,7 @@ import posixpath
 import re
 import shutil
 import subprocess
+from typing import Any
 
 _ENV_TEMPLATE_RE = re.compile(
     r"^(?:\.env\.(?:[a-zA-Z0-9_-]+\.)*(?:example|sample|template|defaults)(?:\.[a-zA-Z0-9_-]+)?|(?:example|sample|template)\.env)$",
@@ -20,6 +21,8 @@ _EXACT_SECRET_BASENAMES = {
     ".netrc",
     ".pgpass",
     ".my.cnf",
+    ".git-credentials",
+    ".htpasswd",
 }
 _BENIGN_MANIFEST_JSONS = {
     "package.json",
@@ -32,7 +35,7 @@ _BENIGN_MANIFEST_JSONS = {
     "sidecar.json",
     "composer.json",
 }
-_SECRET_EXT_RE = re.compile(r"\.(?:pem|key|jks|p12|pfx|keystore|kdbx)$", re.IGNORECASE)
+_SECRET_EXT_RE = re.compile(r"\.(?:pem|key|jks|p12|pfx|keystore|kdbx|tfstate|tfstate\.backup)$", re.IGNORECASE)
 _SSH_ID_RE = re.compile(r"^id_(?:rsa|dsa|ecdsa|ed25519)(?:$|[_.-])", re.IGNORECASE)
 _CRED_JSON_RE = re.compile(
     r"(?:credentials|client[_-]?secret|service[-_]?account).*\.json$|(?:^|[-_.])secrets?(?:$|[-_.].*)\.json$",
@@ -42,13 +45,14 @@ _PATH_SENSITIVE_SUFFIX_RE = re.compile(
     r"(?:^|/)(?:"
     r"\.gemini/config/(?:config|user_config)\.json|"
     r"\.config/gh/hosts\.yml|"
-    r"\.npmrc|\.pypirc|\.netrc|\.pgpass|\.my\.cnf|"
+    r"\.npmrc|\.pypirc|\.netrc|\.pgpass|\.my\.cnf|\.git-credentials|\.htpasswd|"
     r"\.m2/settings\.xml|"
     r"\.aws/(?:credentials|config)|"
     r"\.kube/config|"
     r"\.docker/config\.json|"
     r"\.ssh/(?:id_[^/]+|config|authorized_keys)|"
-    r"\.config/gcloud/.*credentials.*\.json"
+    r"\.config/gcloud/.*credentials.*\.json|"
+    r"terraform\.tfstate(?:\.backup)?"
     r")$",
     re.IGNORECASE,
 )
@@ -65,31 +69,44 @@ _PEM_BLOCK_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _TOKEN_PREFIX_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+    r"\b(?:sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|pk_(?:live|test)_[A-Za-z0-9]{16,}|"
+    r"AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|"
     r"github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|"
     r"hf_[A-Za-z0-9]{20,}|A(?:KIA|SIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|"
     r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b"
 )
-_URI_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)[^@\s/]+(@)")
+_URI_CREDS_RE = re.compile(r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,24}://[^/\s:@]{1,128}:)[^@\s/]{1,256}(@)")
 _CLI_SECRET_FLAG_RE = re.compile(
     r"(?:^|\s)(-(?:p|H)|--(?:password|passwd|token|api-key|secret|header))(?:\s+|=)(\"[^\"]*\"|'[^']*'|\S+)",
     re.IGNORECASE,
 )
 _KV_SECRET_RE = re.compile(
-    r"""((?:\\?['"])?[A-Za-z0-9_.-]*?(?:password|passwd|pwd|secret|secret[_-]?key|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|client[_-]?secret|token(?!s\b|ize|chars)|(?<=[_-])auth)(?=(?:\\?['"])?\s*[:=])(?:\\?['"])?\s*[:=]\s*)(\\"(?:\\\\.|[^"\\\r\n]){3,}\\"|\\'(?:\\\\.|[^'\\\r\n]){3,}\\'|"(?:\\.|[^"\\\r\n]){3,}"|'(?:\\.|[^'\\\r\n]){3,}'|[^\s'",;}\]]{4,})""",
+    r"""(?<![A-Za-z0-9_.-])((?:\\?['"])?[A-Za-z0-9_.-]{0,64}(?:password|passwd|pwd|secret|secret[_-]?key|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|client[_-]?secret|token(?!s\b|ize|chars)|(?<=[_-])auth)(?=(?:\\?['"])?\s*[:=])(?:\\?['"])?\s*[:=]\s*)(\\"(?:\\\\.|[^"\\\r\n]){3,}\\"|\\'(?:\\\\.|[^'\\\r\n]){3,}\\'|"(?:\\.|[^"\\\r\n]){3,}"|'(?:\\.|[^'\\\r\n]){3,}'|[^\s'",;}\]]{4,})""",
     re.IGNORECASE,
 )
-_NON_SECRET_TOKEN_KEYS = (
-    "max_token",
-    "min_token",
-    "num_token",
-    "total_token",
-    "prompt_token",
-    "output_token",
-    "input_token",
-    "fts_token",
-    "context_token",
+_NON_SECRET_TOKEN_KEYS = frozenset(
+    {
+        "max_token",
+        "max_tokens",
+        "min_token",
+        "min_tokens",
+        "num_token",
+        "num_tokens",
+        "total_token",
+        "total_tokens",
+        "prompt_token",
+        "prompt_tokens",
+        "output_token",
+        "output_tokens",
+        "input_token",
+        "input_tokens",
+        "fts_token",
+        "fts_tokens",
+        "context_token",
+        "context_tokens",
+    }
 )
+_PRE_REGEX_CHAR_CAP = 65536
 
 _READONLY_VERBS = {
     "ls",
@@ -220,11 +237,17 @@ def clip_text(text: str, max_len: int) -> str:
     return text[: max_len - 3] + "..."
 
 
+def _is_non_secret_token_key(key_norm: str) -> bool:
+    if key_norm in _NON_SECRET_TOKEN_KEYS:
+        return True
+    return key_norm.endswith(("_token_count", "_tokens"))
+
+
 def _kv_repl(m: re.Match[str]) -> str:
     prefix = m.group(1)
     val = m.group(2)
     key_norm = prefix.split(":", 1)[0].split("=", 1)[0].strip().strip("'\"\\").lower()
-    if any(marker in key_norm for marker in _NON_SECRET_TOKEN_KEYS):
+    if _is_non_secret_token_key(key_norm):
         return m.group(0)
     if val.startswith('\\"') and val.endswith('\\"'):
         return f'{prefix}\\"[REDACTED]\\"'
@@ -238,10 +261,11 @@ def _kv_repl(m: re.Match[str]) -> str:
 
 
 def scrub_text(text: str, max_len: int = 2000) -> str:
-    """Strip control chars, escape system tags, and redact secrets/credentials."""
+    """Strip control chars, escape system tags, and redact secrets/credentials with bounded pre-regex cap."""
     if not text:
         return ""
-    cleaned = "".join(ch for ch in text if ch in ("\n", "\t") or ord(ch) >= 32)
+    bounded = text[:_PRE_REGEX_CHAR_CAP]
+    cleaned = "".join(ch for ch in bounded if ch in ("\n", "\t") or ord(ch) >= 32)
     cleaned = _TAG_ESCAPE_RE.sub("[TAG-ESCAPED]", cleaned)
     cleaned = _PEM_BLOCK_RE.sub("[REDACTED_PEM_KEY]", cleaned)
     cleaned = _BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", cleaned)
@@ -756,7 +780,7 @@ def _find_gitleaks() -> str | None:
     hb_prefix = os.environ.get("HOMEBREW_PREFIX", "").strip()
     if hb_prefix:
         cands.append(os.path.join(hb_prefix, "bin", "gitleaks"))
-    cands.extend(["/usr/local/bin/gitleaks", "/usr/bin/gitleaks"])
+    cands.extend(["/opt/homebrew/bin/gitleaks", "/usr/local/bin/gitleaks", "/usr/bin/gitleaks"])
     for cand in cands:
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
@@ -785,3 +809,84 @@ def gitleaks_clean(text: str) -> tuple[bool, str]:
     except (OSError, subprocess.SubprocessError):
         return True, ""
     return True, ""
+
+
+def _redact_json_leaves(obj: Any, max_len: int) -> tuple[Any, bool]:
+    if isinstance(obj, str):
+        r, ch = redact_with_gitleaks(obj, max_len=max_len)
+        return r, ch
+    if isinstance(obj, list):
+        changed = False
+        out_list = []
+        for elem in obj:
+            ne, ch = _redact_json_leaves(elem, max_len)
+            out_list.append(ne)
+            changed = changed or ch
+        return out_list, changed
+    if isinstance(obj, dict):
+        changed = False
+        out_dict = {}
+        for k, v in obj.items():
+            nv, ch = _redact_json_leaves(v, max_len)
+            out_dict[k] = nv
+            changed = changed or ch
+        return out_dict, changed
+    return obj, False
+
+
+def redact_with_gitleaks(text: str, max_len: int = 2000) -> tuple[str, bool]:
+    """Scrub text and redact gitleaks-flagged leaves/lines fail-closed while preserving valid JSON.
+
+    Returns (sanitized_text, was_redacted_by_gitleaks).
+    """
+    cleaned = scrub_text(text, max_len=max_len)
+    if not cleaned:
+        return "", False
+    ok, _ = gitleaks_clean(cleaned)
+    if ok:
+        return cleaned, False
+
+    # Preserve valid JSON structure by redacting leaf string values only
+    stripped = cleaned.lstrip()
+    if stripped.startswith(("{", "[")):
+        import json as _json
+
+        try:
+            parsed = _json.loads(cleaned)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            red_obj, changed = _redact_json_leaves(parsed, max_len)
+            rebuilt_json = _json.dumps(red_obj, ensure_ascii=False)
+            ok_j, _ = gitleaks_clean(rebuilt_json)
+            if ok_j:
+                return clip_text(rebuilt_json, max_len), changed
+            return _json.dumps({"redacted": "[REDACTED_BY_GITLEAKS]"}), True
+
+    gl = _find_gitleaks()
+    if not gl or os.environ.get("AG_MEMORY_SKIP_GITLEAKS") == "1":
+        return "[REDACTED_BY_GITLEAKS]", True
+
+    # Try line-level redaction so benign prose context survives
+    lines = cleaned.splitlines()
+    if len(lines) > 1:
+        kept: list[str] = []
+        changed = False
+        for line in lines:
+            if not line.strip():
+                kept.append(line)
+                continue
+            ok_ln, _ = gitleaks_clean(line)
+            if ok_ln:
+                kept.append(line)
+            else:
+                kept.append("[REDACTED_BY_GITLEAKS]")
+                changed = True
+        rebuilt = "\n".join(kept)
+        if changed:
+            ok_after, _ = gitleaks_clean(rebuilt)
+            if ok_after:
+                return clip_text(rebuilt, max_len), True
+
+    # Fail-closed fallback: replace the flagged field entirely
+    return "[REDACTED_BY_GITLEAKS]", True

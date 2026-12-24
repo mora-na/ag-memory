@@ -1,6 +1,6 @@
 #!/bin/sh
 # pre_invocation_fast.sh — proto3 zero-omission safe fast-path for PreInvocation
-PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${HOME:-}/.local/bin:${PATH:-}"
 export PATH
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -19,7 +19,9 @@ fi
 
 PY=$(command -v python3 2>/dev/null || true)
 if [ -z "$PY" ] || [ ! -x "$PY" ]; then
-	if [ -x "/usr/local/bin/python3" ]; then
+	if [ -x "/opt/homebrew/bin/python3" ]; then
+		PY="/opt/homebrew/bin/python3"
+	elif [ -x "/usr/local/bin/python3" ]; then
 		PY="/usr/local/bin/python3"
 	else
 		PY="/usr/bin/python3"

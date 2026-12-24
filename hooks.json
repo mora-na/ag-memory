@@ -21,7 +21,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -B ./bin/ag_memory_hook.py post-tool-use",
+            "command": "/bin/sh ./bin/post_tool_use_fast.sh",
             "timeout": 3
           }
         ]

@@ -9,7 +9,7 @@
       ],
       "env": {
         "PYTHONUNBUFFERED": "1",
-        "PATH": "/usr/local/bin:/usr/bin:/bin"
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
       }
     }
   }
