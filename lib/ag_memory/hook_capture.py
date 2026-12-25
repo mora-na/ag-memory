@@ -80,6 +80,53 @@ def _subagent_has_file_edits(data_dir: str, project_id: str, conv_id: str) -> bo
         con.close()
 
 
+def _scrub_payload_recursive(val: Any, redact_fn: Any) -> Any:
+    if isinstance(val, str):
+        red_v, _ = redact_fn(val, max_len=1600)
+        return red_v
+    if isinstance(val, dict):
+        return {str(k): _scrub_payload_recursive(v, redact_fn) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_scrub_payload_recursive(item, redact_fn) for item in val]
+    return val
+
+
+def _safe_scope_branch(branch: str) -> str:
+    from ag_memory.scrub import gitleaks_clean, scrub_text
+
+    clean_br = scrub_text(str(branch or "*"), 80) or "*"
+    ok_gl, _ = gitleaks_clean(clean_br)
+    return clean_br if ok_gl else "[REDACTED_BRANCH]"
+
+
+def _parse_failed_cats(raw: str) -> list[str]:
+    val = str(raw or "").strip()
+    if not val:
+        return []
+    if val.startswith("["):
+        try:
+            arr = json.loads(val)
+            if isinstance(arr, list):
+                return [str(x).strip() for x in arr if str(x).strip()][:4]
+        except (ValueError, TypeError):
+            pass
+    return [val]
+
+
+def _serialize_failed_cats(cats: list[str]) -> str:
+    dedup: list[str] = []
+    for c in cats:
+        cs = str(c).strip()
+        if cs and cs not in dedup:
+            dedup.append(cs)
+    dedup = dedup[-4:]
+    if not dedup:
+        return ""
+    if len(dedup) == 1:
+        return dedup[0]
+    return json.dumps(dedup, ensure_ascii=False)
+
+
 def _append_wal(
     data_dir: str,
     ctx: Any,
@@ -99,13 +146,8 @@ def _append_wal(
     from ag_memory.git_ctx import compute_verified_binding, register_or_resolve_project
     from ag_memory.scrub import clip_text, redact_with_gitleaks
 
-    safe_payload: dict[str, Any] = {}
-    for pk, pv in payload_obj.items():
-        if isinstance(pv, str):
-            red_v, _ = redact_with_gitleaks(pv, max_len=1600)
-            safe_payload[pk] = red_v
-        else:
-            safe_payload[pk] = pv
+    safe_payload: dict[str, Any] = _scrub_payload_recursive(payload_obj, redact_with_gitleaks)
+    safe_branch = _safe_scope_branch(ctx.branch)
     safe_paths: list[str] = []
     for tp in target_paths[:16]:
         tp_s = str(tp)
@@ -133,9 +175,9 @@ def _append_wal(
         con.execute("BEGIN IMMEDIATE;")
         coalesced = False
         if event_type == "cmd_fail":
-            cur_cat = str(payload_obj.get("cat") or "")
-            cur_cmd = str(payload_obj.get("cmd") or "")
-            cur_err = str(payload_obj.get("err") or "")
+            cur_cat = str(safe_payload.get("cat") or "")
+            cur_cmd = str(safe_payload.get("cmd") or "")
+            cur_err = str(safe_payload.get("err") or "")
             cur_err_prefix = cur_err[:80]
             prev_fails = con.execute(
                 """
@@ -177,7 +219,7 @@ def _append_wal(
                 (
                     ctx.project_id,
                     conv_id,
-                    ctx.branch,
+                    safe_branch,
                     base_sha,
                     ctx.head_sha,
                     event_type,
@@ -402,12 +444,13 @@ def _apply_cmd_outcome(
     from ag_memory.scrub import gitleaks_clean, scrub_text
 
     reg = open_registry_rw(data_dir)
-    prev_fail = ""
+    prev_cats: list[str] = []
     try:
         srow = reg.execute("SELECT last_failed_cat FROM session_seen WHERE conv_hash = ?", (chash,)).fetchone()
         if srow is not None:
-            prev_fail = str(srow["last_failed_cat"] or "")
+            prev_cats = _parse_failed_cats(str(srow["last_failed_cat"] or ""))
         if fail_msg:
+            new_val = _serialize_failed_cats([*prev_cats, cat])
             reg.execute("BEGIN IMMEDIATE;")
             reg.execute(
                 """
@@ -415,12 +458,16 @@ def _apply_cmd_outcome(
                 VALUES (?, ?, 0, '[]', '', 0, ?, ?)
                 ON CONFLICT(conv_hash) DO UPDATE SET last_failed_cat = excluded.last_failed_cat, updated_at = excluded.updated_at
                 """,
-                (chash, ctx.project_id, cat, int(time.time())),
+                (chash, ctx.project_id, new_val, int(time.time())),
             )
             reg.execute("COMMIT;")
-        elif prev_fail == cat:
+        elif cat in prev_cats:
+            rem_cats = [c for c in prev_cats if c != cat]
             reg.execute("BEGIN IMMEDIATE;")
-            reg.execute("UPDATE session_seen SET last_failed_cat = '', updated_at = ? WHERE conv_hash = ?", (int(time.time()), chash))
+            reg.execute(
+                "UPDATE session_seen SET last_failed_cat = ?, updated_at = ? WHERE conv_hash = ?",
+                (_serialize_failed_cats(rem_cats), int(time.time()), chash),
+            )
             reg.execute("COMMIT;")
     finally:
         reg.close()
@@ -436,7 +483,7 @@ def _apply_cmd_outcome(
                 err_snip = "[REDACTED_ERROR]"
         _append_wal(data_dir, ctx, conv_id, "cmd_fail", "run_command", [], {"cat": cat, "cmd": skel, "err": err_snip})
         return "cmd_fail", bool(user_why_pending)
-    if prev_fail == cat:
+    if cat in prev_cats:
         _append_wal(data_dir, ctx, conv_id, "cmd_fix", "run_command", [], {"cat": cat, "cmd": skel, "ok": True})
         return "cmd_fix", False
     return "cmd_ok", False
@@ -556,6 +603,7 @@ def _append_or_dedup_file_edit(
     finally:
         reg.close()
 
+    safe_branch = _safe_scope_branch(ctx.branch)
     dbp = find_project_db_by_id(data_dir, ctx.project_id) or project_db_path(data_dir, ctx.slug, ctx.project_id)
     now = int(time.time())
     outcome = "wal_appended"
@@ -611,7 +659,7 @@ def _append_or_dedup_file_edit(
                 (
                     ctx.project_id,
                     conv_id,
-                    ctx.branch,
+                    safe_branch,
                     ctx.head_sha,
                     tool_name,
                     target_json,
@@ -791,7 +839,7 @@ def _handle_post_tool_use(payload: dict[str, Any], data_dir: str) -> dict[str, A
         sys.stdout.write("{}\n")
         return {"outcome": "skipped_empty", "conv_hash": chash, "details": {"tool": tool_name}}
 
-    if tool_name in ("write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"):
+    if tool_name in ("write_file", "edit_file"):
         if err:
             sys.stdout.write("{}\n")
             return {"outcome": "tool_error", "conv_hash": chash, "details": {"tool": tool_name}}
@@ -874,13 +922,16 @@ def _handle_post_tool_use(payload: dict[str, Any], data_dir: str) -> dict[str, A
         if not err and step_idx is not None and transcript_path and os.path.isfile(transcript_path):
             t_state, t_fail = _inspect_cmd_exit_from_transcript(transcript_path, step_idx)
             if t_state == "missing":
+                from ag_memory.scrub import redact_with_gitleaks
+
+                safe_skel, _ = redact_with_gitleaks(skel, max_len=300)
                 _enqueue_pending_cmd(
                     data_dir,
                     chash,
                     {
                         "step_idx": step_idx,
                         "cat": cat,
-                        "skel": skel,
+                        "skel": safe_skel,
                         "ws": fallback_ws or ctx.root_path,
                         "root_path": ctx.root_path,
                         "transcript_path": transcript_path,
@@ -926,9 +977,9 @@ def _upsert_turn_stop(data_dir: str, ctx: Any, conv_id: str, touched_paths: list
         recompute_wal_episode,
     )
     from ag_memory.git_ctx import compute_verified_binding, register_or_resolve_project
-    from ag_memory.scrub import clip_text, gitleaks_clean, scrub_text
+    from ag_memory.scrub import clip_text, gitleaks_clean
 
-    clean_branch = scrub_text(ctx.branch, 80) or "*"
+    clean_branch = _safe_scope_branch(ctx.branch)
     safe_paths: list[str] = []
     for p in touched_paths:
         ps = str(p).strip()
@@ -963,7 +1014,7 @@ def _upsert_turn_stop(data_dir: str, ctx: Any, conv_id: str, touched_paths: list
               AND event_type = 'turn_stop' AND processed_state = 'pending'
             ORDER BY id DESC LIMIT 1
             """,
-            (ctx.project_id, conv_id, ctx.branch),
+            (ctx.project_id, conv_id, clean_branch),
         ).fetchone()
         unioned: list[str] = []
         if existing is not None:
@@ -1021,7 +1072,7 @@ def _upsert_turn_stop(data_dir: str, ctx: Any, conv_id: str, touched_paths: list
                 (
                     ctx.project_id,
                     conv_id,
-                    ctx.branch,
+                    clean_branch,
                     base_sha,
                     ctx.head_sha,
                     targets_json,

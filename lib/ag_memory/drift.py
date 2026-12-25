@@ -23,7 +23,9 @@ from .config import (
 from .db import open_proj_ro, open_proj_rw, open_registry_rw
 from .git_ctx import (
     is_branch_memory_merged,
+    is_valid_git_sha,
     normalize_rel_path,
+    resolve_workspace,
     root_has_source_files,
     run_git_ro,
     symbol_exists,
@@ -142,7 +144,8 @@ def check_memory_drift(
                 if found is False:
                     return "symbol_missing"
 
-    if is_git and verified_sha and clean_paths:
+    if is_git and verified_sha and is_valid_git_sha(verified_sha) and clean_paths:
+        verified_sha = verified_sha.strip()
         skip_committed_diff = bool(
             sha_cum_cache is not None
             and verified_sha in sha_cum_cache
@@ -280,36 +283,57 @@ def _build_sha_cumulative_cache(
 
 
 def _record_gc_complete_heartbeat(data_dir: str, project_id: str, now: int) -> None:
-    """Update gc_heartbeat.json with GC completion timestamp and clear stale backoff counters."""
+    """Update gc_heartbeat.json with GC completion timestamp under lock and clear stale backoff counters."""
+    import fcntl
+
+    from .config import ensure_dir_secure, open_file_secure
+
     hb_path = os.path.join(data_dir, "gc_heartbeat.json")
-    payload: dict[str, Any] = {}
-    if os.path.isfile(hb_path):
-        try:
-            with open(hb_path, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                payload = loaded
-        except (OSError, ValueError, TypeError):
-            payload = {}
-    iso_now = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
-    payload["last_gc_complete_at"] = int(now)
-    payload["last_gc_complete_iso"] = iso_now
-    payload["last_gc_project_id"] = str(project_id)
-    if not payload.get("checked_at"):
-        payload["checked_at"] = int(now)
-        payload["checked_iso"] = iso_now
-    if int(payload.get("consecutive_failures") or 0) > 0:
-        payload["consecutive_failures"] = 0
-        payload["next_retry_at"] = 0
-        payload["last_evaluated_spawn_at"] = max(
-            int(payload.get("last_evaluated_spawn_at") or 0),
-            int(payload.get("last_spawn_at") or 0),
-            int(now),
-        )
+    locks_dir = ensure_dir_secure(os.path.join(data_dir, "locks"), 0o700)
+    lock_path = os.path.join(locks_dir, "gc_heartbeat.lock")
+    lfd: int | None = None
     try:
+        lfd = open_file_secure(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        payload: dict[str, Any] = {}
+        if os.path.isfile(hb_path):
+            try:
+                with open(hb_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except (OSError, ValueError, TypeError):
+                payload = {}
+        prev_complete = int(payload.get("last_gc_complete_at") or 0)
+        if int(now) >= prev_complete:
+            iso_now = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
+            payload["last_gc_complete_at"] = int(now)
+            payload["last_gc_complete_iso"] = iso_now
+            payload["last_gc_project_id"] = str(project_id)
+            if not payload.get("checked_at"):
+                payload["checked_at"] = int(now)
+                payload["checked_iso"] = iso_now
+        if int(payload.get("consecutive_failures") or 0) > 0:
+            payload["consecutive_failures"] = 0
+            payload["next_retry_at"] = 0
+            payload["last_evaluated_spawn_at"] = max(
+                int(payload.get("last_evaluated_spawn_at") or 0),
+                int(payload.get("last_spawn_at") or 0),
+                int(now),
+            )
         write_file_atomic_secure(hb_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", 0o600)
     except OSError:
         pass
+    finally:
+        if lfd is not None:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
 
 
 def _mark_sweep_registry(
@@ -463,7 +487,7 @@ def tier0_sweep(
         return {"status": "skipped", "reason": "db_unavailable"}
     try:
         rows = con_ro.execute(
-            "SELECT id, scope_branch, pinned, drift_status, drifted_since, title, paths_json, symbols_json, base_sha, verified_sha, content_hash "
+            "SELECT id, scope_branch, pinned, drift_status, drifted_since, title, paths_json, symbols_json, base_sha, verified_sha, content_hash, updated_at, verified_at "
             "FROM memories WHERE project_id = ? AND status = 'active' "
             "ORDER BY verified_at ASC, pinned DESC",
             (ctx.project_id,),
@@ -475,20 +499,20 @@ def tier0_sweep(
     on_default = (not ctx.is_git) or (ctx.branch == ctx.default_branch)
     allow_fallback = bool(force or mark_gc_complete)
     dirty_only = bool(same_sha and (dirty_paths or recheck_ids))
-    promotions_plan: list[tuple[str, str]] = []
-    drift_plan: list[tuple[str, str]] = []
+    promotions_plan: list[tuple[str, str, int]] = []
+    drift_plan: list[tuple[str, str, int, str, int]] = []
     pinned_alert_plan: list[tuple[str, str, str, list[str], list[str], str]] = []
     pin_ok_ids: list[str] = []
-    ok_checked_ids: list[str] = []
+    ok_checked_ids: list[tuple[str, int, str, int]] = []
     skipped_timeout = 0
     checked_count = 0
     file_cache: dict[str, str | None] = {}
     sha_diff_cache: dict[str, set[str] | None] = {ctx.head_sha: set()} if (ctx.head_sha and not force) else {}
     dirty_paths_cache: dict[str, set[str] | None] = {"wt": dirty_paths} if status_ok else {}
     distinct_shas = {
-        str(r["verified_sha"])
+        str(r["verified_sha"]).strip()
         for r in rows
-        if r["verified_sha"] and str(r["verified_sha"]) != (ctx.head_sha or "")
+        if r["verified_sha"] and is_valid_git_sha(str(r["verified_sha"])) and str(r["verified_sha"]).strip() != (ctx.head_sha or "")
     }
     sha_cum_cache: dict[str, frozenset[str]] = (
         _build_sha_cumulative_cache(ctx.root_path, distinct_shas, deadline)
@@ -498,6 +522,9 @@ def tier0_sweep(
 
     for r in rows:
         mem_id = str(r["id"])
+        row_updated_at = int(r["updated_at"] or 0)
+        row_verified_at = int(r["verified_at"] or 0)
+        row_ver_sha = str(r["verified_sha"] or "")
         paths = json.loads(r["paths_json"] or "[]")
         symbols = json.loads(r["symbols_json"] or "[]")
         is_pin = int(r["pinned"]) == 1
@@ -529,7 +556,7 @@ def tier0_sweep(
                     deadline=deadline,
                 )
             ):
-                promotions_plan.append((mem_id, str(r["content_hash"])))
+                promotions_plan.append((mem_id, str(r["content_hash"]), row_updated_at))
                 eff_branch = "*"
 
             should_check = (eff_branch in ("*", ctx.default_branch)) if on_default else (eff_branch == ctx.branch)
@@ -563,11 +590,11 @@ def tier0_sweep(
                     or (drift in ("path_missing", "symbol_missing") and cur_drifted_since <= 0)
                     or (drift == "ok" and cur_drifted_since != 0)
                 ):
-                    drift_plan.append((mem_id, drift))
+                    drift_plan.append((mem_id, drift, row_updated_at, row_ver_sha, row_verified_at))
                 elif drift == "ok" and (paths or symbols):
                     # Only refresh verified_at when actual paths or symbols are verified ok;
                     # pathless/symbol-less and drifted/file_modified memories must keep aging into review queues.
-                    ok_checked_ids.append(mem_id)
+                    ok_checked_ids.append((mem_id, row_updated_at, row_ver_sha, row_verified_at))
         except (OSError, subprocess.SubprocessError):
             skipped_timeout += 1
             continue
@@ -579,52 +606,58 @@ def tier0_sweep(
         con = open_proj_rw(dbp)
         try:
             con.execute("BEGIN IMMEDIATE;")
-            for mem_id, c_hash in promotions_plan:
+            for mem_id, c_hash, exp_upd in promotions_plan:
                 dup = con.execute(
                     "SELECT id FROM memories WHERE project_id = ? AND scope_branch = '*' AND content_hash = ?",
                     (ctx.project_id, c_hash),
                 ).fetchone()
                 if dup is not None:
                     cur = con.execute(
-                        "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ? AND status = 'active' AND pinned = 0",
-                        (now, mem_id),
+                        "UPDATE memories SET status = 'superseded', updated_at = ? "
+                        "WHERE id = ? AND status = 'active' AND pinned = 0 AND updated_at = ?",
+                        (now, mem_id, exp_upd),
                     )
                 else:
                     cur = con.execute(
-                        "UPDATE memories SET scope_branch = '*', updated_at = ? WHERE id = ? AND status = 'active' AND pinned = 0",
-                        (now, mem_id),
+                        "UPDATE memories SET scope_branch = '*', updated_at = ? "
+                        "WHERE id = ? AND status = 'active' AND pinned = 0 AND updated_at = ?",
+                        (now, mem_id, exp_upd),
                     )
                 if (cur.rowcount or 0) > 0:
                     promoted += 1
 
-            for mem_id, drift in drift_plan:
+            for mem_id, drift, exp_upd, exp_sha, exp_ver_at in drift_plan:
                 if drift in ("path_missing", "symbol_missing"):
                     cur = con.execute(
                         "UPDATE memories SET drift_status = ?, "
                         "drifted_since = CASE WHEN drifted_since > 0 THEN drifted_since ELSE ? END, "
-                        "verified_at = ? WHERE id = ? AND status = 'active' AND pinned = 0",
-                        (drift, now, now, mem_id),
+                        "verified_at = ? WHERE id = ? AND status = 'active' AND pinned = 0 "
+                        "AND updated_at = ? AND COALESCE(verified_sha, '') = ? AND verified_at = ?",
+                        (drift, now, now, mem_id, exp_upd, exp_sha, exp_ver_at),
                     )
                     if (cur.rowcount or 0) > 0:
                         drift_flagged += 1
                 elif drift == "ok":
                     con.execute(
                         "UPDATE memories SET drift_status = ?, drifted_since = 0, verified_at = ? "
-                        "WHERE id = ? AND status = 'active' AND pinned = 0",
-                        (drift, now, mem_id),
+                        "WHERE id = ? AND status = 'active' AND pinned = 0 "
+                        "AND updated_at = ? AND COALESCE(verified_sha, '') = ? AND verified_at = ?",
+                        (drift, now, mem_id, exp_upd, exp_sha, exp_ver_at),
                     )
                 else:
                     con.execute(
                         "UPDATE memories SET drift_status = ?, verified_at = ? "
-                        "WHERE id = ? AND status = 'active' AND pinned = 0",
-                        (drift, now, mem_id),
+                        "WHERE id = ? AND status = 'active' AND pinned = 0 "
+                        "AND updated_at = ? AND COALESCE(verified_sha, '') = ? AND verified_at = ?",
+                        (drift, now, mem_id, exp_upd, exp_sha, exp_ver_at),
                     )
 
-            for mem_id in ok_checked_ids:
+            for mem_id, exp_upd, exp_sha, exp_ver_at in ok_checked_ids:
                 con.execute(
                     "UPDATE memories SET verified_at = ? "
-                    "WHERE id = ? AND status = 'active' AND pinned = 0",
-                    (now, mem_id),
+                    "WHERE id = ? AND status = 'active' AND pinned = 0 "
+                    "AND updated_at = ? AND COALESCE(verified_sha, '') = ? AND verified_at = ?",
+                    (now, mem_id, exp_upd, exp_sha, exp_ver_at),
                 )
 
             for mem_id in pin_ok_ids:
@@ -668,7 +701,11 @@ def tier0_sweep(
     # even when their verified_sha != HEAD, while clean repos still return instant cached.
     is_detached = bool(ctx.is_git and ctx.branch.startswith("DETACHED:"))
     has_dirty_wt = bool(ctx.is_git and status_ok and dirty_paths)
-    if ctx.is_git and ctx.head_sha and on_default and skipped_timeout == 0 and not is_detached:
+    live_head_matches = True
+    if ctx.is_git and ctx.head_sha:
+        live_ctx = resolve_workspace(ctx.root_path, ctx.root_path)
+        live_head_matches = bool(live_ctx is not None and live_ctx.head_sha == ctx.head_sha)
+    if ctx.is_git and ctx.head_sha and on_default and skipped_timeout == 0 and not is_detached and live_head_matches:
         sweep_sha_update: str | None = f"{ctx.head_sha}:dirty" if has_dirty_wt else ctx.head_sha
     else:
         sweep_sha_update = None

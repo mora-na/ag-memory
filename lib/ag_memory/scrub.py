@@ -67,9 +67,15 @@ _TAG_ESCAPE_RE = re.compile(
 )
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\s\S]*?"
-    r"(?:-----END [A-Z0-9 ]*(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|\n\n|$)",
+    r"-----END [A-Z0-9 ]*(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
     re.IGNORECASE,
 )
+_PEM_TRUNCATED_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----"
+    r"(?:\r?\n(?:[A-Za-z0-9-]+:[ \t]*[^\r\n]*|[A-Za-z0-9+/=]{4,}|[ \t]*)){0,200}",
+    re.IGNORECASE,
+)
+_AUTH_HEADER_RE = re.compile(r"(?i)(\bAuthorization\s*:\s*)[^\r\n'\"]{6,}")
 _BEARER_RE = re.compile(r"\b(Bearer|Basic|Token|ApiKey|Api-Key)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _COOKIE_RE = re.compile(r"(?:^|[\n;\s])(Cookie|Set-Cookie)\s*:\s*[^\r\n]{4,}", re.IGNORECASE)
 _TOKEN_PREFIX_RE = re.compile(
@@ -79,7 +85,7 @@ _TOKEN_PREFIX_RE = re.compile(
     r"hf_[A-Za-z0-9]{20,}|A(?:KIA|SIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|"
     r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b"
 )
-_URI_CREDS_RE = re.compile(r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,24}://[^/\s:@]{1,128}:)[^@\s/]{1,256}(@)")
+_URI_CREDS_RE = re.compile(r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,24}://[^/\s:@]{0,128}:)[^@\s/]{1,256}(@)")
 _CLI_SECRET_FLAG_RE = re.compile(
     r"(?:^|\s)(-(?:p|H)|--(?:password|passwd|token|api-key|secret|header))(?:\s+|=)(\"[^\"]*\"|'[^']*'|\S+)",
     re.IGNORECASE,
@@ -92,6 +98,15 @@ _CURL_USER_RE = re.compile(
     r"\b(curl\b[^\n|&;]*?\s(?:-u|--user)(?:\s+|=))(\"[^\"]*\"|'[^']*'|\S+)",
     re.IGNORECASE,
 )
+_CURL_ATTACHED_FLAG_RE = re.compile(
+    r"\b(curl\b[^\n|&;]*?\s-[Hu])(\"[^\"]*\"|'[^']*'|[^\s'\"]+)",
+    re.IGNORECASE,
+)
+_URL_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api[_-]?key|access[_-]?token|auth|key|token|secret|password|passwd|sig|signature)=)([^&\s'\"#]{4,})",
+    re.IGNORECASE,
+)
+_BIDI_AND_SEP_RE = re.compile(r"[\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 _KV_SECRET_RE = re.compile(
     r"""(?<![A-Za-z0-9_.-])((?:\\?['"])?[A-Za-z0-9_.-]{0,64}(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|client[_-]?secret|token(?!s\b|ize|chars)|(?<=[_-])auth)[A-Za-z0-9_.-]{0,32}(?=(?:\\?['"])?\s*[:=])(?:\\?['"])?\s*[:=]\s*)(\\"(?:\\\\.|[^"\\\r\n]){3,}\\"|\\'(?:\\\\.|[^'\\\r\n]){3,}\\'|"(?:\\.|[^"\\\r\n]){3,}"|'(?:\\.|[^'\\\r\n]){3,}'|[^\s'",;}\]]{4,})""",
     re.IGNORECASE,
@@ -313,19 +328,24 @@ def _kv_repl(m: re.Match[str]) -> str:
 
 
 def scrub_text(text: str, max_len: int = 2000) -> str:
-    """Strip control chars, escape system tags, and redact secrets/credentials with bounded pre-regex cap."""
+    """Strip control/BiDi chars, escape system tags, and redact secrets/credentials with bounded pre-regex cap."""
     if not text:
         return ""
     bounded = text[:_PRE_REGEX_CHAR_CAP]
     cleaned = "".join(ch for ch in bounded if ch in ("\n", "\t") or ord(ch) >= 32)
+    cleaned = _BIDI_AND_SEP_RE.sub("", cleaned)
     cleaned = _TAG_ESCAPE_RE.sub("[TAG-ESCAPED]", cleaned)
-    cleaned = _PEM_BLOCK_RE.sub("[REDACTED_PEM_KEY]", cleaned)
+    cleaned = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", cleaned)
+    cleaned = _PEM_TRUNCATED_RE.sub("[REDACTED_PRIVATE_KEY]", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", cleaned)
     cleaned = _COOKIE_RE.sub(lambda m: f" {m.group(1)}: [REDACTED]", cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", cleaned)
     cleaned = _URI_CREDS_RE.sub(r"\1[REDACTED]\2", cleaned)
     cleaned = _DB_CLI_ATTACHED_PWD_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _CURL_USER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _CURL_ATTACHED_FLAG_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
 
     def _cli_repl(m: re.Match[str]) -> str:
         flag = m.group(1)
@@ -346,6 +366,7 @@ def escape_card_field(text: str, max_len: int = 240) -> str:
     if not text:
         return ""
     s = scrub_text(text, max_len=max(max_len * 2, 480))
+    s = _BIDI_AND_SEP_RE.sub("", s)
     s = re.sub(r"[\r\n\t]+", " ", s).strip()
     return html.escape(clip_text(s, max_len), quote=True)
 

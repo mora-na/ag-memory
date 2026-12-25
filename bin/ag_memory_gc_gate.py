@@ -188,33 +188,74 @@ def _write_heartbeat(
     last_gc_complete_iso: str = "",
     last_gc_project_id: str = "",
 ) -> None:
+    from ag_memory.config import ensure_dir_secure, open_file_secure
+
     hb_path = os.path.join(data_dir, "gc_heartbeat.json")
-    payload: dict[str, Any] = {
-        "checked_at": int(time.time()),
-        "checked_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "pending_projects": pending_projects,
-        "reclaimed_leases": reclaimed,
-        "last_prune_at": last_prune_at,
-        "last_backup_at": last_backup_at,
-        "last_spawn_at": last_spawn_at,
-        "last_evaluated_spawn_at": last_evaluated_spawn_at,
-        "consecutive_failures": consecutive_failures,
-        "next_retry_at": next_retry_at,
-        "backup_status": backup_status,
-        "triggered": triggered,
-        "gate_reason": gate_reason,
-    }
-    if tier2_backlog is not None:
-        payload["tier2_backlog"] = tier2_backlog
-        if tier2_backlog_at > 0:
-            payload["tier2_backlog_at"] = int(tier2_backlog_at)
-    if last_gc_complete_at > 0:
-        payload["last_gc_complete_at"] = int(last_gc_complete_at)
-        if last_gc_complete_iso:
-            payload["last_gc_complete_iso"] = last_gc_complete_iso
-        if last_gc_project_id:
-            payload["last_gc_project_id"] = last_gc_project_id
-    write_file_atomic_secure(hb_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", 0o600)
+    locks_dir = ensure_dir_secure(os.path.join(data_dir, "locks"), 0o700)
+    lock_path = os.path.join(locks_dir, "gc_heartbeat.lock")
+    lfd: int | None = None
+    try:
+        lfd = open_file_secure(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        disk_obj: dict[str, Any] = {}
+        if os.path.isfile(hb_path):
+            try:
+                with open(hb_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    disk_obj = loaded
+            except (OSError, ValueError, TypeError):
+                disk_obj = {}
+        disk_gc_at = int(disk_obj.get("last_gc_complete_at") or 0)
+        if disk_gc_at > int(last_gc_complete_at or 0):
+            eff_gc_at = disk_gc_at
+            eff_gc_iso = str(disk_obj.get("last_gc_complete_iso") or "")
+            eff_gc_pid = str(disk_obj.get("last_gc_project_id") or "")
+        else:
+            eff_gc_at = int(last_gc_complete_at or 0)
+            eff_gc_iso = str(last_gc_complete_iso or "")
+            eff_gc_pid = str(last_gc_project_id or "")
+        eff_failures = int(consecutive_failures)
+        eff_next_retry = int(next_retry_at)
+        if gate_reason not in ("spawn_timeout", "spawn_error", "spawn_failed") and disk_gc_at >= int(last_spawn_at or 0) and disk_gc_at > 0:
+            eff_failures = 0
+            eff_next_retry = 0
+        payload: dict[str, Any] = {
+            "checked_at": int(time.time()),
+            "checked_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "pending_projects": pending_projects,
+            "reclaimed_leases": reclaimed,
+            "last_prune_at": last_prune_at,
+            "last_backup_at": last_backup_at,
+            "last_spawn_at": last_spawn_at,
+            "last_evaluated_spawn_at": last_evaluated_spawn_at,
+            "consecutive_failures": eff_failures,
+            "next_retry_at": eff_next_retry,
+            "backup_status": backup_status,
+            "triggered": triggered,
+            "gate_reason": gate_reason,
+        }
+        if tier2_backlog is not None:
+            payload["tier2_backlog"] = tier2_backlog
+            if tier2_backlog_at > 0:
+                payload["tier2_backlog_at"] = int(tier2_backlog_at)
+        if eff_gc_at > 0:
+            payload["last_gc_complete_at"] = eff_gc_at
+            if eff_gc_iso:
+                payload["last_gc_complete_iso"] = eff_gc_iso
+            if eff_gc_pid:
+                payload["last_gc_project_id"] = eff_gc_pid
+        write_file_atomic_secure(hb_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", 0o600)
+    finally:
+        if lfd is not None:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
 
 
 def _list_db_backup_dirs(backup_root: str) -> list[str]:
@@ -364,8 +405,14 @@ def _maybe_auto_backup(
         if os.path.exists(reg_src):
             _backup_sqlite_file(reg_src, os.path.join(tmp_dir, "registry.db"))
             backed_up += 1
-        reg_ro = open_registry_ro(data_dir)
-        if reg_ro is not None:
+        glob_src = os.path.join(data_dir, "global.db")
+        if os.path.exists(glob_src):
+            _backup_sqlite_file(glob_src, os.path.join(tmp_dir, "global.db"))
+            backed_up += 1
+        if os.path.exists(reg_src):
+            reg_ro = open_registry_ro(data_dir, raise_on_busy=True)
+            if reg_ro is None:
+                raise sqlite3.OperationalError("registry.db is busy; aborting auto-backup")
             try:
                 pids = [str(r["project_id"]) for r in reg_ro.execute("SELECT project_id FROM projects").fetchall()]
             finally:

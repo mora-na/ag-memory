@@ -234,21 +234,31 @@ def _reclaim_single_project_locked(
     return reclaimed, len(healed)
 
 
-def reclaim_expired_leases(reg: sqlite3.Connection | None, data_dir: str, now: int) -> int:
+def reclaim_expired_leases(
+    reg: sqlite3.Connection | None,
+    data_dir: str,
+    now: int,
+    *,
+    project_ids: list[str] | None = None,
+) -> int:
     """Reclaim expired leases and orphan 'leased' WAL rows safely without holding registry write txns across project_lock."""
     # Ensure caller's connection is not inside a write txn before reading candidate IDs.
     own_reg = reg is None
     rcon = open_registry_ro(data_dir) if own_reg else reg
     if rcon is None:
         return 0
+    scope_set = {str(p).strip() for p in project_ids if str(p).strip()} if project_ids is not None else None
     try:
         all_pids = [str(r["project_id"]) for r in rcon.execute("SELECT project_id FROM projects").fetchall()]
+        if scope_set is not None:
+            all_pids = [p for p in all_pids if p in scope_set]
         expired_missing = [
             (str(r["lease_id"]), str(r["project_id"]))
             for r in rcon.execute(
                 "SELECT lease_id, project_id FROM gc_leases WHERE committed_at IS NULL AND expires_at < ?",
                 (now,),
             ).fetchall()
+            if (scope_set is None or str(r["project_id"]) in scope_set)
         ]
     finally:
         if own_reg:
@@ -320,7 +330,21 @@ def prepare_batch(
     default_branch = "main"
     lease_id = "L-" + uuid.uuid4().hex[:16]
 
-    reclaim_expired_leases(None, data_dir, now)
+    scoped_pids: list[str] | None = None
+    if workspace_path:
+        ws_ctx = resolve_workspace(workspace_path, workspace_path)
+        if ws_ctx is not None:
+            r_pre = open_registry_ro(data_dir)
+            if r_pre is not None:
+                try:
+                    ws_ctx = register_or_resolve_project(r_pre, ws_ctx, create=False)
+                finally:
+                    r_pre.close()
+            scoped_pids = [ws_ctx.project_id]
+    elif project_id:
+        scoped_pids = [str(project_id)]
+
+    reclaim_expired_leases(None, data_dir, now, project_ids=scoped_pids)
 
     candidates: list[tuple[str, str, str, str, str]] = []
     reg = open_registry_rw(data_dir)
@@ -1236,6 +1260,7 @@ def resolve_conflict(
                     str(trow["body"]),
                     why_context=str(trow["why_context"]),
                     mem_id=target_id,
+                    search_aliases=str(trow["search_aliases"] or "") if "search_aliases" in set(trow.keys()) else "",
                 )
                 cur_r = con.execute(
                     "UPDATE memories SET paths_json = ?, symbols_json = ?, drift_status = 'ok', drifted_since = 0, "
@@ -1829,6 +1854,70 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
             finally:
                 con.close()
 
+    if project_id is None:
+        from .db import GLOBAL_PROJECT_ID, global_db_path, open_global_rw
+
+        gdbp = global_db_path(data_dir)
+        if os.path.exists(gdbp):
+            with project_lock(data_dir, GLOBAL_PROJECT_ID):
+                gcon = open_global_rw(data_dir)
+                try:
+                    gcon.execute("BEGIN IMMEDIATE;")
+                    cur_gl1 = gcon.execute(
+                        """
+                        UPDATE memories SET status = 'archived', updated_at = ?
+                        WHERE project_id = ? AND status = 'active' AND pinned = 0
+                          AND layer = 'L1_EPISODIC' AND updated_at < ?
+                          AND id NOT IN (SELECT memory_id FROM memory_hits WHERE hit_count > 0)
+                        """,
+                        (now, GLOBAL_PROJECT_ID, now - l1_days * 86400),
+                    )
+                    total_l1_archived += cur_gl1.rowcount or 0
+                    cur_gmem = gcon.execute(
+                        """
+                        DELETE FROM memories
+                        WHERE project_id = ? AND pinned = 0
+                          AND status IN ('archived', 'superseded')
+                          AND updated_at < ?
+                          AND id NOT IN (SELECT supersedes_id FROM memories WHERE supersedes_id IS NOT NULL)
+                        """,
+                        (GLOBAL_PROJECT_ID, now - wal_days * 86400),
+                    )
+                    total_memories_pruned += cur_gmem.rowcount or 0
+                    gcon.execute("COMMIT;")
+                    gcon.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize');")
+                    gcon.execute("INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1);")
+                    has_stg_fts = gcon.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wal_staging_fts'"
+                    ).fetchone()
+                    if has_stg_fts is not None:
+                        gcon.execute("INSERT INTO wal_staging_fts(wal_staging_fts, rank) VALUES('integrity-check', 1);")
+                    gcon.execute("PRAGMA incremental_vacuum(50);")
+                    gcon.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                finally:
+                    gcon.close()
+
+    locks_pruned = 0
+    locks_dir = os.path.join(data_dir, "locks")
+    if os.path.isdir(locks_dir):
+        from .telemetry import _evict_log_file
+
+        lock_cutoff = now - seen_days * 86400
+        try:
+            for lname in sorted(os.listdir(locks_dir)):
+                if not (lname.startswith("qhash_") or (lname.startswith("adopt_") and lname.endswith(".json"))):
+                    continue
+                lpath = os.path.join(locks_dir, lname)
+                try:
+                    if os.path.isfile(lpath) and os.path.getmtime(lpath) < lock_cutoff:
+                        ok_ev, _w_ev = _evict_log_file(data_dir, locks_dir, lpath, lname)
+                        if ok_ev:
+                            locks_pruned += 1
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
     log_res = prune_old_logs(data_dir, retain_days=log_days)
     out: dict[str, Any] = {
         "status": "ok",
@@ -1840,6 +1929,7 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
         "wal_pruned": total_wal_pruned,
         "committed_leases_pruned": total_leases_pruned,
         "archived_memories_pruned": total_memories_pruned,
+        "locks_pruned": locks_pruned,
         "logs_pruned": log_res["pruned"],
     }
     if log_res["warnings"]:

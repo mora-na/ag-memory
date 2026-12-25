@@ -1243,6 +1243,7 @@ def get_memories_and_wal(
     project_id: str | None = None,
     conversation_id: str | None = None,
     scope: str | None = None,
+    raise_on_busy: bool = False,
 ) -> dict[str, Any]:
     """Fetch full M-* memories (project + global fallback) and WAL-* episodes with scrubbed sibling events."""
     from .drift import check_memory_drift
@@ -1256,7 +1257,11 @@ def get_memories_and_wal(
     if target is None:
         return {"memories": [], "missing_ids": clean_ids}
     t_pid, _t_slug, dbp, t_root, t_is_git, _t_def_br = target
-    con = open_global_ro(data_dir) if is_global else open_proj_ro(dbp)
+    con = (
+        open_global_ro(data_dir, raise_on_busy=raise_on_busy)
+        if is_global
+        else open_proj_ro(dbp, raise_on_busy=raise_on_busy)
+    )
     if con is None:
         return {"memories": [], "missing_ids": clean_ids}
 

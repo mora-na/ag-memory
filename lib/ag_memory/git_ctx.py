@@ -17,9 +17,16 @@ _GIT_BIN: str | None = None
 _RG_BIN: str | None = None
 _SUBCMD_NO_EXT = {"diff", "diff-tree", "log", "show"}
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_WORKTREE_CONFIG_RE = re.compile(r"^\s*worktree\s*=\s*(.+?)\s*$", re.IGNORECASE)
 _REMOTE_ORIGIN_RE = re.compile(r'^\[remote\s+"origin"\]\s*$', re.IGNORECASE)
 _SECTION_RE = re.compile(r"^\[.*\]\s*$")
 _URL_LINE_RE = re.compile(r"^\s*url\s*=\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def is_valid_git_sha(val: object) -> bool:
+    """Return True only for 7..64 hex git SHAs (blocks option/path injection such as --output=...)."""
+    return isinstance(val, str) and bool(_GIT_SHA_RE.match(val.strip()))
 
 
 @dataclass
@@ -320,6 +327,15 @@ def resolve_workspace(target_path: str, fallback_ws: str = "") -> ProjectCtx | N
     cur = start_dir
     while cur and cur != "/" and cur != home:
         dot_git = os.path.join(cur, ".git")
+        if os.path.islink(dot_git) and os.environ.get("AG_MEMORY_ALLOW_UNVERIFIED_GITDIR") != "1":
+            real_dot = os.path.realpath(dot_git)
+            if os.path.dirname(real_dot) != os.path.realpath(cur):
+                # Reject symlinked .git pointing outside current repo directory; fall through to dir_*
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+                continue
         if os.path.isdir(dot_git):
             git_dir = os.path.realpath(dot_git)
             git_common_dir = git_dir
@@ -333,7 +349,58 @@ def resolve_workspace(target_path: str, fallback_ws: str = "") -> ProjectCtx | N
                 line = ""
             if line.startswith("gitdir:"):
                 gd_raw = line.split("gitdir:", 1)[1].strip()
-                git_dir = os.path.realpath(gd_raw if os.path.isabs(gd_raw) else os.path.join(cur, gd_raw))
+                cand_git_dir = os.path.realpath(gd_raw if os.path.isabs(gd_raw) else os.path.join(cur, gd_raw))
+                allow_unverified = os.environ.get("AG_MEMORY_ALLOW_UNVERIFIED_GITDIR") == "1"
+                verified_gitdir = allow_unverified
+                if not verified_gitdir and os.path.isdir(cand_git_dir) and os.path.isfile(os.path.join(cand_git_dir, "HEAD")):
+                    real_dot_git = os.path.realpath(dot_git)
+                    real_cur = os.path.realpath(cur)
+                    back_file = os.path.join(cand_git_dir, "gitdir")
+                    if os.path.isfile(back_file):
+                        try:
+                            with open(back_file, "r", encoding="utf-8", errors="replace") as bfh:
+                                back_raw = bfh.read().strip()
+                            if back_raw:
+                                back_real = os.path.realpath(
+                                    back_raw if os.path.isabs(back_raw) else os.path.join(cand_git_dir, back_raw)
+                                )
+                                if back_real == real_dot_git:
+                                    verified_gitdir = True
+                        except OSError:
+                            pass
+                    if not verified_gitdir:
+                        gd_posix = cand_git_dir.replace("\\", "/")
+                        if "/.git/modules/" in gd_posix:
+                            wt_cfg: str | None = None
+                            cfg_file = os.path.join(cand_git_dir, "config")
+                            if os.path.isfile(cfg_file):
+                                try:
+                                    with open(cfg_file, "r", encoding="utf-8", errors="replace") as cfh:
+                                        for cline in cfh:
+                                            wm = _WORKTREE_CONFIG_RE.match(cline)
+                                            if wm:
+                                                wt_cfg = wm.group(1).strip()
+                                                break
+                                except OSError:
+                                    pass
+                            if wt_cfg:
+                                wt_real = os.path.realpath(
+                                    wt_cfg if os.path.isabs(wt_cfg) else os.path.join(cand_git_dir, wt_cfg)
+                                )
+                                if wt_real == real_cur:
+                                    verified_gitdir = True
+                            else:
+                                super_root = gd_posix.split("/.git/modules/", 1)[0]
+                                if super_root and real_cur.startswith(super_root.rstrip("/") + "/"):
+                                    verified_gitdir = True
+                if not verified_gitdir:
+                    # Reject forged/unverified .git pointer files; fall through to isolated dir_* project
+                    parent = os.path.dirname(cur)
+                    if parent == cur:
+                        break
+                    cur = parent
+                    continue
+                git_dir = cand_git_dir
                 commondir_file = os.path.join(git_dir, "commondir")
                 if os.path.isfile(commondir_file):
                     try:
@@ -468,6 +535,15 @@ def register_or_resolve_project(reg_con: sqlite3.Connection, ctx: ProjectCtx, cr
 
     if row is not None:
         if create:
+            is_linked_wt = bool(
+                ctx.is_git and ctx.git_dir and ctx.git_common_dir and ctx.git_dir != ctx.git_common_dir
+            )
+            existing_root = str(row["root_path"] or "") if "root_path" in set(row.keys()) else ""
+            persist_root = (
+                existing_root
+                if (is_linked_wt and existing_root and os.path.exists(existing_root))
+                else ctx.root_path
+            )
             reg_con.execute("BEGIN IMMEDIATE;")
             try:
                 reg_con.execute(
@@ -478,7 +554,7 @@ def register_or_resolve_project(reg_con: sqlite3.Connection, ctx: ProjectCtx, cr
                     """,
                     (
                         ctx.canonical_key,
-                        ctx.root_path,
+                        persist_root,
                         ctx.git_common_dir,
                         1 if ctx.is_submodule else 0,
                         ctx.default_branch,
@@ -498,8 +574,21 @@ def register_or_resolve_project(reg_con: sqlite3.Connection, ctx: ProjectCtx, cr
     if not create:
         return ctx
 
+    is_linked_wt_ins = bool(
+        ctx.is_git and ctx.git_dir and ctx.git_common_dir and ctx.git_dir != ctx.git_common_dir
+    )
     reg_con.execute("BEGIN IMMEDIATE;")
     try:
+        cur_existing = reg_con.execute(
+            "SELECT root_path FROM projects WHERE project_id = ?",
+            (ctx.project_id,),
+        ).fetchone()
+        existing_rp_ins = str(cur_existing["root_path"] or "") if cur_existing is not None else ""
+        persist_rp_ins = (
+            existing_rp_ins
+            if (is_linked_wt_ins and existing_rp_ins and os.path.exists(existing_rp_ins))
+            else ctx.root_path
+        )
         reg_con.execute(
             """
             INSERT INTO projects(
@@ -518,7 +607,7 @@ def register_or_resolve_project(reg_con: sqlite3.Connection, ctx: ProjectCtx, cr
                 ctx.project_id,
                 ctx.canonical_key,
                 ctx.slug,
-                ctx.root_path,
+                persist_rp_ins,
                 ctx.git_common_dir,
                 1 if ctx.is_submodule else 0,
                 ctx.default_branch,
@@ -608,6 +697,8 @@ def _patch_id_of_diff(
     *,
     deadline: float | None = None,
 ) -> str | None:
+    if any(a.startswith("-") and a not in ("--quiet", "--name-only", "--no-ext-diff", "--no-textconv", "--") for a in diff_args):
+        return None
     t_diff = _rem_git_timeout(deadline, 2.0)
     if t_diff is None:
         return None
@@ -646,6 +737,10 @@ def is_branch_memory_merged(
     """3-level branch->default merge verification (Ancestor / Rebase-Cherry / Path-Scoped Squash Patch-ID)."""
     if scope_branch in ("*", default_branch) or not base_sha or not verified_sha or verified_sha == base_sha:
         return False
+    if not (is_valid_git_sha(base_sha) and is_valid_git_sha(verified_sha)):
+        return False
+    base_sha = base_sha.strip()
+    verified_sha = verified_sha.strip()
     if deadline is not None and time.monotonic() >= deadline:
         return False
     def_ref = _default_ref(root_path, default_branch)

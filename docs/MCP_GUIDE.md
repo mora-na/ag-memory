@@ -1,8 +1,8 @@
-# MCP 工具与资源参考手册（MCP Guide — v6.0.0）
+# MCP 工具与资源参考手册（MCP Guide — v6.1.0）
 
-`bin/ag_memory_mcp.py` 为纯标准库 **JSON-RPC 2.0 并发 Stdio MCP 服务**（`serverInfo.name == "ag-memory_store"`, `version == "6.0.0"`），支持多行 LSP `Content-Length` 与 NDJSON 双帧协议（单消息上限 `4 MB`）。读请求（`search`/`get`/`inspect`/`resources/*`）分发到 `ThreadPoolExecutor(max_workers=4)`，写请求（`record`/`mutate`/`gc_ops`/`maintain`）串行到单写线程，`_STDOUT_LOCK` 保证响应帧零交错；守护进程内 `HIT_BUFFER` 按 `threshold=5`、空闲 `select` 周期 `30s`、`inspect(action="stats")` 前及 `SIGTERM`/退出（`busy_timeout=500ms`）批量原子落盘。
+`bin/ag_memory_mcp.py` 为纯标准库 **JSON-RPC 2.0 并发 Stdio MCP 服务**（`serverInfo.name == "ag-memory_store"`, `version == "6.1.0"`），支持多行 LSP `Content-Length` 与 NDJSON 双帧协议（单消息上限 `4 MB`）。读请求（`search`/`get`/`inspect`/`resources/*`）分发到 `ThreadPoolExecutor(max_workers=4)`，写请求（`record`/`mutate`/`gc_ops`）串行到单写线程，`_STDOUT_LOCK` 保证响应帧零交错；守护进程内 `HIT_BUFFER` 按 `threshold=5`、空闲 `select` 周期 `30s`、`inspect(action="stats")` 前及 `SIGTERM`/退出（`busy_timeout=500ms`）批量原子落盘。默认 `drift.session_sweep_mode="async"`（`SessionStart` 观测的是上一轮后台 sweep 的最终一致漂移状态）。
 
-## 1. 工具总览（7 工具，含 1 兼容别名）
+## 1. 工具总览（6 个正交工具）
 
 | 工具名 | 注解 | 说明 |
 | :--- | :--- | :--- |
@@ -12,7 +12,6 @@
 | **`inspect`** | `readOnlyHint: true` | 只读诊断：`status` / `stats`（含反馈统计）/ `logs` / `list_conflicts`（含 `M-*`、`DRIFT-M-*`、`REVIEW-M-*`）/ `audit`（含跨 `kind` 近重复审计） |
 | **`mutate`** | `readOnlyHint: false` | 生命周期变更：`update` / `archive` / `resolve_conflict` / `propose_pin`（不直接置 `pinned=1`）/ `feedback`（`useful`\|`irrelevant`\|`outdated`） |
 | **`gc_ops`** | `destructiveHint: true` | GC 与巡检运维：`tier0_sweep` / `prepare_batch` / `commit_batch` / `renew_lease` / `release_lease` / `gc_prune` |
-| `maintain` | `destructiveHint: true` | **向后兼容弃用别名**：委托至 `mutate`/`gc_ops` 同一处理逻辑 |
 
 ## 2. MCP Resources & Templates
 
@@ -24,5 +23,5 @@
 
 ## 3. 协议与错误反馈规范
 - **全量信任边界**：全部工具返回对象与全部 `resources/read` 均显式包含 `"trust": "data-only"`。
-- **结构化工具错误**：`isError: true` 的文本载荷为 JSON：`{"error", "code", "message", "hint"}`（常见 `code`：`DEPRECATED_ACTION` / `PINNED_IMMUTABLE` / `INVALID_ARCHIVE_ID` / `CONFLICT_NOT_FOUND` / `INVALID_LEASE` / `MISSING_SCOPE` / `SECRET_BLOCKED` / `SCHEMA_MISMATCH`）。
+- **结构化工具错误**：`isError: true` 的文本载荷为 JSON：`{"error", "code", "message", "hint"}`（常见 `code`：`PINNED_IMMUTABLE` / `INVALID_ARCHIVE_ID` / `CONFLICT_NOT_FOUND` / `INVALID_LEASE` / `MISSING_SCOPE` / `SECRET_BLOCKED` / `SCHEMA_MISMATCH`）。
 - **标准 JSON-RPC 错误**：解析失败或超 `4 MB` 返回 `-32700`；非对象/批请求返回 `-32600`；未知工具或缺失 `uri`/`name`/非法 `arguments` 返回 `-32602`。

@@ -166,6 +166,9 @@ class TestRecallPrecision(unittest.TestCase):
             data_dir = os.path.join(tmp, "data")
             repo_dir = os.path.join(tmp, "repo")
             _init_git_repo(repo_dir)
+            from ag_memory.config import set_config_value
+
+            set_config_value(data_dir, "recall.reserve_staging_slot", "true")
 
             for idx in range(3):
                 ops.record_memory(

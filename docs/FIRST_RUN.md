@@ -41,7 +41,7 @@
   - 开启后可运行 `python3 -B ./bin/ag_memory_cli.py reindex-vectors --workspace .` 回填历史向量。
 - **漂移自愈与 `DRIFT-M-*` 仲裁**：
   - 持续漂移超过 `drift.auto_archive_days` 的非置顶 `L1_EPISODIC` 在 `gc_prune` 自动归档；
-  - `L2_SEMANTIC` 以 `DRIFT-M-*` 出现在 `inspect(action="list_conflicts")`，可通过 `maintain(action="resolve_conflict", conflict_id="DRIFT-M-...", resolution_action="dismiss"|"relocate_scope"|"supersede")` 处理；
+  - `L2_SEMANTIC` 以 `DRIFT-M-*` 出现在 `inspect(action="list_conflicts")`，可通过 `mutate(action="resolve_conflict", conflict_id="DRIFT-M-...", resolution_action="dismiss"|"relocate_scope"|"supersede")` 处理；
   - `pinned = 1` 永不自动归档，其漂移告警在文件恢复 `ok` 后自动消警（不误伤语义冲突）。
 - **无损备份与恢复**：
   ```bash

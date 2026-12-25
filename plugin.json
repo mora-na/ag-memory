@@ -1,7 +1,7 @@
 {
   "name": "ag-memory",
   "displayName": "Project & Temporal Memory (SQLite + MCP)",
-  "version": "6.0.0",
+  "version": "6.1.0",
   "logo": "assets/logo.svg",
   "author": "mora-na",
   "homepage": "https://github.com/mora-na/ag-memory",

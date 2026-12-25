@@ -442,7 +442,7 @@ class TestV51Optimizations(unittest.TestCase):
             self.assertEqual(res_due["outcome"], "injected")
             self.assertIn("[MAINT-DUE|pathless_review=1]", buf_due.getvalue())
 
-            # MCP inspect(action='audit') & maintain(action='audit') redirect hint
+            # MCP inspect(action='audit') & mutate rejects read-only 'audit'
             mcp_mod = _load_script_module("ag_memory_mcp_v51", os.path.join(_BIN_DIR, "ag_memory_mcp.py"))
             r_aud = mcp_mod._handle_request(
                 {
@@ -463,13 +463,13 @@ class TestV51Optimizations(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "id": 11,
                     "method": "tools/call",
-                    "params": {"name": "maintain", "arguments": {"action": "audit", "workspace_path": repo}},
+                    "params": {"name": "mutate", "arguments": {"action": "audit", "workspace_path": repo}},
                 },
                 data_dir,
             )
             assert r_bad is not None
             self.assertTrue(r_bad["result"]["isError"])
-            self.assertIn("inspect(action='audit'", r_bad["result"]["content"][0]["text"])
+            self.assertIn("Unknown mutate action", r_bad["result"]["content"][0]["text"])
 
             # gc_gate 24h cycle writes tier2_backlog into gc_heartbeat.json
             gate_mod = _load_script_module("ag_memory_gc_gate_v51", os.path.join(_BIN_DIR, "ag_memory_gc_gate.py"))
@@ -573,7 +573,7 @@ class TestV51Optimizations(unittest.TestCase):
                 ],
             )
             self.assertEqual(com["committed_ids"], [rec["id"]])
-            self.assertEqual(__version__, "6.0.0")
+            self.assertEqual(__version__, "6.1.0")
 
     def test_v5_1_adversarial_edge_cases(self) -> None:
         """Regression suite for Bugs 1-6 found during independent review."""

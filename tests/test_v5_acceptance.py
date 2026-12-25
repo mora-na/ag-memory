@@ -569,9 +569,9 @@ class TestV5Acceptance(unittest.TestCase):
             r_unk = mcp_mod._handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bogus", "arguments": {}}}, data_dir)
             self.assertEqual(r_unk["error"]["code"], -32602)
 
-            # maintain archive
+            # mutate archive
             r_arch = mcp_mod._handle_request(
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "maintain", "arguments": {"action": "archive", "project_id": pid, "memory_id": mid}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mutate", "arguments": {"action": "archive", "project_id": pid, "memory_id": mid}}},
                 data_dir,
             )
             self.assertFalse(r_arch["result"]["isError"])

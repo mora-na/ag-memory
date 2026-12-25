@@ -81,7 +81,7 @@ def _transcript_lacks_user_input(
     return parsed > 0 and saw_explicit_non_user
 
 
-def _classify_isolation(payload: dict[str, Any]) -> tuple[bool, bool, bool]:
+def _classify_isolation(payload: dict[str, Any], *, is_session_start: bool = False) -> tuple[bool, bool, bool]:
     """Return (is_gc, is_structural_gate, is_subagent)."""
     traj = str(payload.get("trajectorySource") or "")
     parent_id = str(payload.get("parentConversationId") or "")
@@ -99,7 +99,7 @@ def _classify_isolation(payload: dict[str, Any]) -> tuple[bool, bool, bool]:
     has_nonempty_input = bool(last_in.strip())
     is_subagent = is_structural_gate or _transcript_lacks_user_input(
         transcript_path,
-        require_explicit_subagent=has_nonempty_input,
+        require_explicit_subagent=(has_nonempty_input or is_session_start),
     )
     return is_gc, is_structural_gate, is_subagent
 
@@ -118,7 +118,7 @@ def _workspace_list(payload: dict[str, Any]) -> list[str]:
 
 
 def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, Any]:
-    is_gc, _, is_subagent = _classify_isolation(payload)
+    is_gc, _, is_subagent = _classify_isolation(payload, is_session_start=True)
     if is_gc or is_subagent:
         sys.stdout.write("{}\n")
         return {"outcome": "isolated", "details": {"is_gc": is_gc, "is_subagent": is_subagent}}
@@ -175,16 +175,21 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
                         ).fetchone()
                         if srow is not None:
                             last_sha = str(srow["last_sweep_sha"] or "")
+                            last_sha_clean = last_sha.split(":", 1)[0]
                             last_sw_at = int(srow["last_sweep_at"] or 0)
                             recent_sweep = last_sw_at > 0 and (int(time.time()) - last_sw_at) < sweep_interval
-                            if recent_sweep and ((not ctx.is_git) or (ctx.head_sha and last_sha == ctx.head_sha)):
+                            if recent_sweep and (
+                                (not ctx.is_git)
+                                or (ctx.branch != ctx.default_branch)
+                                or (ctx.head_sha and last_sha_clean == ctx.head_sha)
+                            ):
                                 should_sweep = False
                     except sqlite3.Error:
                         pass
                     finally:
                         reg_sw.close()
             if should_sweep:
-                if str(dcfg.get("session_sweep_mode") or "sync").strip().lower() == "async":
+                if str(dcfg.get("session_sweep_mode") or "async").strip().lower() == "async":
                     try:
                         from ag_memory.drift import spawn_detached_sweep
 
@@ -365,7 +370,9 @@ def _format_recall_cards(
     *,
     multi_root: bool = False,
 ) -> list[str]:
-    """Format formal and staging recall cards, adding [slug] in multi-root sessions and summary hints when budget permits."""
+    """Format formal and staging recall cards with drift/summary-only cues and HTML-safe clipping."""
+    from ag_memory.scrub import clip_escaped_safe
+
     formal_bases: list[str] = []
     formal_summaries: list[str] = []
     for h in chosen_formal:
@@ -374,11 +381,14 @@ def _format_recall_cards(
         hkind = escape_card_field(str(h["kind"]), 20)
         hbranch = escape_card_field(str(h["scope_branch"]), 32)
         htitle = escape_card_field(str(h["title"]), 120)
+        drift_st = str(h.get("drift_status") or "")
+        drift_tag = f" [DRIFT-WARN:{drift_st}]" if drift_st in ("path_missing", "symbol_missing", "file_modified") else ""
+        body_tag = " [summary-only]" if h.get("has_body") is False else ""
         if str(h.get("scope") or "") == "global":
-            formal_bases.append(f"- [GLOBAL | {hid} | {hkind} | {dt}] {htitle}")
+            formal_bases.append(f"- [GLOBAL | {hid} | {hkind} | {dt}]{drift_tag}{body_tag} {htitle}")
         else:
             slug_pfx = f"[{escape_card_field(str(h.get('_slug') or ''), 20)}] " if (multi_root and h.get("_slug")) else ""
-            formal_bases.append(f"- {slug_pfx}[{hid} | {hkind} | {hbranch} | {dt}] {htitle}")
+            formal_bases.append(f"- {slug_pfx}[{hid} | {hkind} | {hbranch} | {dt}]{drift_tag}{body_tag} {htitle}")
         formal_summaries.append(escape_card_field(str(h.get("summary") or ""), 90))
 
     staging_lines: list[str] = []
@@ -401,9 +411,7 @@ def _format_recall_cards(
         take = min(len(summ), extra_budget - 3)
         if take < 12:
             continue
-        hint = summ[:take] if take == len(summ) else (summ[: take - 3] + "...")
-        if hint.endswith(("&", "&amp", "&lt", "&gt", "&quot", "&#39")):
-            hint = hint.rsplit("&", 1)[0]
+        hint = summ if take >= len(summ) else clip_escaped_safe(summ, take)
         if not hint:
             continue
         addition = f" — {hint}"
@@ -412,6 +420,41 @@ def _format_recall_cards(
             extra_budget -= len(addition)
     cards.extend(staging_lines)
     return cards
+
+
+def _persist_user_why_on_skip(
+    data_dir: str,
+    chash: str,
+    last_in: str,
+    cur_q_hash: str,
+    now: int,
+) -> None:
+    """Persist scrubbed user_why on multi-turn early returns so subsequent file_edits keep accurate intent."""
+    from ag_memory.db import open_registry_rw
+    from ag_memory.scrub import gitleaks_clean, might_contain_secret, scrub_text
+
+    clean_why = scrub_text(last_in, 600)
+    if clean_why and might_contain_secret(clean_why):
+        ok_why, _ = gitleaks_clean(clean_why, timeout=0.5)
+        if not ok_why:
+            clean_why = ""
+    reg_st = open_registry_rw(data_dir)
+    try:
+        reg_st.execute("BEGIN IMMEDIATE;")
+        reg_st.execute(
+            """
+            UPDATE session_seen
+            SET user_why = CASE WHEN ? != '' AND ? != user_why THEN ? ELSE user_why END,
+                user_why_flushed = CASE WHEN ? != '' AND ? != user_why THEN 0 ELSE user_why_flushed END,
+                last_query_hash = ?,
+                updated_at = ?
+            WHERE conv_hash = ?
+            """,
+            (clean_why, clean_why, clean_why, clean_why, clean_why, cur_q_hash, now, chash),
+        )
+        reg_st.execute("COMMIT;")
+    finally:
+        reg_st.close()
 
 
 def _write_qhash_cache(data_dir: str, chash: str, q_hash: str) -> None:
@@ -520,11 +563,15 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
             return {"outcome": "skipped_followup", "conv_hash": chash, "skip_log": True}
         if prev_inj_count >= int(rcfg.get("multi_turn_max_injections", 6)):
             _write_qhash_cache(data_dir, chash, cur_q_hash)
+            if last_in.strip():
+                _persist_user_why_on_skip(data_dir, chash, last_in, cur_q_hash, now)
             sys.stdout.write("{}\n")
             return {"outcome": "skipped_max_injections", "conv_hash": chash, "skip_log": True}
         cooldown_turns = int(rcfg.get("multi_turn_cooldown_turns", 2))
         if prev_recall_inv >= 0 and (inv_num - prev_recall_inv) < cooldown_turns:
             _write_qhash_cache(data_dir, chash, cur_q_hash)
+            if last_in.strip():
+                _persist_user_why_on_skip(data_dir, chash, last_in, cur_q_hash, now)
             sys.stdout.write("{}\n")
             return {"outcome": "skipped_cooldown", "conv_hash": chash, "skip_log": True}
         prev_tok_set: set[str] = set()
@@ -538,16 +585,7 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
             jaccard = (len(prev_tok_set & cur_tok_set) / union_sz) if union_sz > 0 else 1.0
             if jaccard >= float(rcfg.get("multi_turn_jaccard_max", 0.25)):
                 _write_qhash_cache(data_dir, chash, cur_q_hash)
-                reg_st = open_registry_rw(data_dir)
-                try:
-                    reg_st.execute("BEGIN IMMEDIATE;")
-                    reg_st.execute(
-                        "UPDATE session_seen SET last_query_hash = ?, updated_at = ? WHERE conv_hash = ?",
-                        (cur_q_hash, now, chash),
-                    )
-                    reg_st.execute("COMMIT;")
-                finally:
-                    reg_st.close()
+                _persist_user_why_on_skip(data_dir, chash, last_in, cur_q_hash, now)
                 sys.stdout.write("{}\n")
                 return {"outcome": "skipped_same_topic", "conv_hash": chash, "skip_log": True}
 
@@ -563,6 +601,7 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
     all_formal: list[dict[str, Any]] = []
     all_staging: list[dict[str, Any]] = []
     first_pid = ""
+    query_vec_cache: dict[tuple[str, str], list[float] | None] = {}
 
     for ws in ws_list:
         ctx = resolve_workspace(ws, ws)
@@ -603,6 +642,7 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
                 extra_stop_words=extra_sw,
                 semantic_config=cfg["recall"].get("semantic"),
                 data_dir=data_dir,
+                query_cache=query_vec_cache,
             )
             for h in hits:
                 lex_ok = h["cov_star"] >= min_cov_star and h["score"] >= min_score
@@ -625,7 +665,11 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
             )
             for st in stg:
                 sid = f"WAL-{st['wal_id']}"
-                if float(st.get("cov_star") or 0.0) >= 0.25 and sid not in surfaced_ids:
+                if (
+                    float(st.get("cov_star") or 0.0) >= 0.35
+                    and float(st.get("score") or 0.0) >= min_score
+                    and sid not in surfaced_ids
+                ):
                     st["_sid"] = sid
                     st["_pid"] = ctx.project_id
                     st["_slug"] = ctx.slug
@@ -643,6 +687,7 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
         dampen_decay_base=float(cfg["recall"].get("dampen_decay_base", dampen_factor)),
         extra_stop_words=extra_sw,
         semantic_config=cfg["recall"].get("semantic"),
+        query_cache=query_vec_cache,
     )
     gdbp = global_db_path(data_dir)
     best_global: dict[str, Any] | None = None

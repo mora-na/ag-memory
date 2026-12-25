@@ -17,7 +17,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|exit_plan_mode",
+        "matcher": "write_file|edit_file|run_command|exit_plan_mode",
         "hooks": [
           {
             "type": "command",

@@ -482,12 +482,11 @@ class TestV4Acceptance(unittest.TestCase):
             self.assertIn("inspect", tools)
             self.assertTrue(tools["inspect"]["annotations"]["readOnlyHint"])
             self.assertFalse(tools["inspect"]["annotations"]["destructiveHint"])
-            self.assertIn("properties", tools["maintain"]["inputSchema"]["properties"]["upserts"]["items"])
+            self.assertIn("properties", tools["gc_ops"]["inputSchema"]["properties"]["upserts"]["items"])
 
-            # Deprecated read-only actions are now cleanly rejected with actionable redirect hint to inspect
+            # Deprecated 'maintain' tool removed cleanly in v6.1 -> JSON-RPC -32602
             resp_old = mcp_mod._handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "maintain", "arguments": {"action": "status", "workspace_path": repo_dir}}}, data_dir)
-            self.assertTrue(resp_old["result"]["isError"])
-            self.assertIn("inspect", resp_old["result"]["content"][0]["text"])
+            self.assertEqual(resp_old["error"]["code"], -32602)
 
             # Resources list + read
             res_list = mcp_mod._handle_request({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}, data_dir)

@@ -249,18 +249,32 @@ def find_best_near_duplicate(
     similarity_threshold: float = 0.78,
     title_threshold: float = 0.85,
 ) -> dict[str, Any] | None:
-    """Find the strongest active near-duplicate candidate (including pinned=1) in (project, scope_branch, kind)."""
-    rows = con.execute(
-        """
-        SELECT id, layer, kind, status, pinned, drift_status, drifted_since, importance, confidence,
-               title, summary, why_context, body, paths_json, symbols_json, tags_json, search_aliases, content_hash
-        FROM memories
-        WHERE project_id = ? AND scope_branch = ? AND kind = ? AND status = 'active'
-        ORDER BY pinned DESC, updated_at DESC
-        LIMIT 1000
-        """,
-        (project_id, scope_branch, kind),
-    ).fetchall()
+    """Find the strongest active near-duplicate candidate in (project, scope_branch, kind), plus read-only '*' pinned=1 guard."""
+    if scope_branch != "*":
+        rows = con.execute(
+            """
+            SELECT id, layer, kind, status, pinned, drift_status, drifted_since, importance, confidence,
+                   title, summary, why_context, body, paths_json, symbols_json, tags_json, search_aliases, content_hash
+            FROM memories
+            WHERE project_id = ? AND kind = ? AND status = 'active'
+              AND (scope_branch = ? OR (scope_branch = '*' AND pinned = 1))
+            ORDER BY pinned DESC, (scope_branch = ?) DESC, updated_at DESC
+            LIMIT 1000
+            """,
+            (project_id, kind, scope_branch, scope_branch),
+        ).fetchall()
+    else:
+        rows = con.execute(
+            """
+            SELECT id, layer, kind, status, pinned, drift_status, drifted_since, importance, confidence,
+                   title, summary, why_context, body, paths_json, symbols_json, tags_json, search_aliases, content_hash
+            FROM memories
+            WHERE project_id = ? AND scope_branch = ? AND kind = ? AND status = 'active'
+            ORDER BY pinned DESC, updated_at DESC
+            LIMIT 1000
+            """,
+            (project_id, scope_branch, kind),
+        ).fetchall()
     if not rows:
         return None
 

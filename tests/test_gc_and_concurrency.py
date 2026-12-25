@@ -332,30 +332,32 @@ class TestGcAndConcurrency(unittest.TestCase):
             self.assertEqual(res["archived_count"], 1)
             self.assertGreaterEqual(res["distilled_wal_count"], 2)
 
-    def test_mcp_maintain_schema_and_action_diagnostics(self) -> None:
+    def test_mcp_gc_ops_schema_and_action_diagnostics(self) -> None:
         if _BIN_DIR not in sys.path:
             sys.path.insert(0, _BIN_DIR)
         import ag_memory_mcp
 
-        maintain_tool = next(t for t in ag_memory_mcp._TOOLS if t["name"] == "maintain")
-        schema = maintain_tool["inputSchema"]
+        tool_names = {t["name"] for t in ag_memory_mcp._TOOLS}
+        self.assertEqual(tool_names, {"search", "get", "record", "inspect", "mutate", "gc_ops"})
+        gc_tool = next(t for t in ag_memory_mcp._TOOLS if t["name"] == "gc_ops")
+        schema = gc_tool["inputSchema"]
         self.assertIn("action", schema.get("required", []))
         props = schema["properties"]
         for key in ("action", "lease_id", "upserts", "archive_ids"):
-            self.assertTrue(props[key].get("description"), f"missing description for maintain.{key}")
+            self.assertTrue(props[key].get("description"), f"missing description for gc_ops.{key}")
         self.assertIn("M-*", props["archive_ids"]["description"])
         self.assertIn("WAL", props["archive_ids"]["description"])
 
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = os.path.join(tmp, "data")
             with self.assertRaises(ValueError) as cm_empty:
-                ag_memory_mcp._tool_maintain(data_dir, {})
+                ag_memory_mcp._tool_gc_ops(data_dir, {})
             self.assertIn("action is required", str(cm_empty.exception))
             self.assertIn("commit_batch", str(cm_empty.exception))
 
             with self.assertRaises(ValueError) as cm_bad:
-                ag_memory_mcp._tool_maintain(data_dir, {"action": "bogus"})
-            self.assertIn("Unknown maintain action", str(cm_bad.exception))
+                ag_memory_mcp._tool_gc_ops(data_dir, {"action": "bogus"})
+            self.assertIn("Unknown gc_ops action", str(cm_bad.exception))
             self.assertIn("commit_batch", str(cm_bad.exception))
 
 

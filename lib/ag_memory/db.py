@@ -483,7 +483,8 @@ def _build_episode_text_and_tokens(
     from .recall import build_split_fts_tokens
 
     paths: list[str] = []
-    whys: list[str] = []
+    plan_whys: list[str] = []
+    user_whys: list[str] = []
     cmds: list[str] = []
     sem_parts: list[str] = []
     scope_branch = "*"
@@ -491,6 +492,14 @@ def _build_episode_text_and_tokens(
     last_wal_id = int(rows[-1]["id"])
     has_meaningful = 0
     updated_at = 0
+
+    def _clean_user_why(raw_val: str) -> str:
+        collapsed = " ".join(str(raw_val or "").split())
+        # Strip leading slash-command tokens (e.g. "/boost ", "/plan ") so raw commands don't pollute cards
+        import re as _re
+
+        stripped = _re.sub(r"^(?:/[A-Za-z0-9_-]+\s+)+", "", collapsed).strip()
+        return stripped or collapsed
 
     for r in rows:
         etype = str(r["event_type"])
@@ -515,20 +524,33 @@ def _build_episode_text_and_tokens(
             val = str(pdata.get(k) or "").strip()
             if val:
                 sem_parts.append(val)
-                if k == "why" and val not in whys:
-                    whys.append(val)
+                if k == "why":
+                    cleaned_why = _clean_user_why(val)
+                    if etype == "plan_why":
+                        if cleaned_why and cleaned_why not in plan_whys:
+                            plan_whys.append(cleaned_why)
+                    elif cleaned_why and cleaned_why not in user_whys:
+                        user_whys.append(cleaned_why)
                 elif k in ("cmd", "err") and val not in cmds:
                     cmds.append(val)
         summ_val = str(pdata.get("summary") or "").strip()
         if summ_val and not (summ_val.startswith("Session checkpoint on ") and "0 file(s) touched" in summ_val):
             has_meaningful = 1
             sem_parts.append(summ_val)
-            if summ_val not in whys and not summ_val.startswith("Session checkpoint on "):
-                whys.append(summ_val)
+            if not summ_val.startswith("Session checkpoint on "):
+                cleaned_summ = " ".join(summ_val.split())
+                if etype == "plan_why":
+                    if cleaned_summ and cleaned_summ not in plan_whys:
+                        plan_whys.append(cleaned_summ)
+                elif cleaned_summ and cleaned_summ not in user_whys:
+                    user_whys.append(cleaned_summ)
 
+    whys = [*plan_whys, *user_whys]
     summary_text = ""
-    if whys:
-        summary_text = whys[0]
+    if plan_whys:
+        summary_text = plan_whys[0]
+    elif user_whys:
+        summary_text = user_whys[0]
     elif cmds:
         summary_text = cmds[0]
     elif paths:

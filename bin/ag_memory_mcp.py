@@ -72,17 +72,15 @@ _SERVER_INSTRUCTIONS = (
     "record(...) after confirming root causes or decisions (store bilingual keywords in search_aliases to keep visible cards concise; use scope='global' for host/toolchain gotchas); "
     "inspect(...) for read-only status/stats/logs/list_conflicts/audit; "
     "mutate(...) for update/archive/resolve_conflict/propose_pin/feedback; "
-    "gc_ops(...) for tier0_sweep/prepare_batch/commit_batch/renew_lease/release_lease/gc_prune (maintain remains a deprecated compatibility alias)."
+    "gc_ops(...) for tier0_sweep/prepare_batch/commit_batch/renew_lease/release_lease/gc_prune."
 )
 
 _SHUTDOWN_REQUESTED = False
 _STDOUT_LOCK = threading.Lock()
-_READONLY_MAINTAIN_ACTIONS = frozenset({"status", "stats", "logs", "list_conflicts", "audit"})
 _VALID_MUTATE_ACTIONS = ("update", "archive", "resolve_conflict", "propose_pin", "feedback")
 _VALID_GC_ACTIONS = ("tier0_sweep", "prepare_batch", "commit_batch", "renew_lease", "release_lease", "gc_prune")
-_VALID_MAINTAIN_ACTIONS = (*_VALID_GC_ACTIONS, *_VALID_MUTATE_ACTIONS)
 _READONLY_TOOLS = frozenset({"search", "get", "inspect"})
-_ALL_TOOLS = frozenset({"search", "get", "record", "inspect", "mutate", "gc_ops", "maintain"})
+_ALL_TOOLS = frozenset({"search", "get", "record", "inspect", "mutate", "gc_ops"})
 
 
 def _on_shutdown_signal(_signum: int, _frame: Any) -> None:
@@ -188,7 +186,7 @@ _TOOLS = [
     },
     {
         "name": "record",
-        "description": "Save or supersede an architectural decision, bug root cause, convention, or episodic summary for a project (prefer bilingual zh+en summary/tags, actionable body for L2_SEMANTIC, and relative paths/symbols; near-duplicates auto-merge safely). Provide workspace_path or project_id.",
+        "description": "Save or supersede an architectural decision, bug root cause, convention, or episodic summary for a project (concise primary-language title/summary, hidden bilingual keywords in search_aliases, actionable body for L2_SEMANTIC, and relative paths/symbols; near-duplicates auto-merge safely). Provide workspace_path, project_id, or scope='global'.",
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
@@ -245,8 +243,56 @@ _TOOLS = [
         },
     },
     {
-        "name": "maintain",
-        "description": "Run mutating maintenance: tier0_sweep, leased WAL distillation (prepare_batch/commit_batch), conflict/stale_drift/pathless-review arbitration (resolve_conflict for M-*, DRIFT-M-*, or REVIEW-M-*), archive (retire a non-pinned M-* memory), or gc_prune. For read-only status/stats/logs/list_conflicts/audit, call the `inspect` tool instead.",
+        "name": "mutate",
+        "description": "Focused memory lifecycle mutations: update, archive, resolve_conflict (M-*, DRIFT-M-*, or REVIEW-M-*), propose_pin (never sets pinned=1 directly), or feedback (useful/irrelevant/outdated). For read-only diagnostics, call `inspect`.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "description": "Required mutation operation name: 'update', 'archive', 'resolve_conflict', 'propose_pin', or 'feedback'.",
+                    "enum": list(_VALID_MUTATE_ACTIONS),
+                },
+                "workspace_path": {"type": "string", "description": "Absolute path inside target workspace (optional if project_id is passed or scope='global')."},
+                "project_id": {"type": "string", "description": "Explicit project_id to pin update/archive/resolve_conflict/propose_pin/feedback to one project."},
+                "scope": {"type": "string", "enum": ["project", "global"], "default": "project", "description": "Set 'global' to target host/toolchain memories in global.db."},
+                "memory_id": {"type": "string", "description": "Existing non-pinned formal M-* memory ID to update, archive, propose_pin, or rate via feedback."},
+                "conflict_id": {"type": "string", "description": "Conflict ID from inspect(action='list_conflicts'|'audit'): explicit conflict 'M-*', stale-drift/file-modified 'DRIFT-M-*', or pathless-review 'REVIEW-M-*'."},
+                "resolution_action": {"type": "string", "enum": ["dismiss", "relocate_scope", "supersede"], "description": "For resolve_conflict: 'dismiss' (archive conflict, reset DRIFT-M-* to ok, or mark REVIEW-M-* verified), 'relocate_scope' (update paths/symbols & rebind SHA), or 'supersede' (replace old memory)."},
+                "resolution": {**_RESOLUTION_SCHEMA, "description": "Optional replacement memory fields when resolution_action is 'supersede' or 'relocate_scope'."},
+                "patch": {
+                    "type": "object",
+                    "description": "For action='update': incremental fields to patch on memory_id (title, summary, why_context, body, append_body, paths, symbols, tags, search_aliases, importance, verify_ok).",
+                    "properties": {
+                        "title": {"type": "string", "maxLength": 140},
+                        "summary": {"type": "string", "maxLength": 360},
+                        "why_context": {"type": "string", "maxLength": 1200},
+                        "body": {"type": "string", "maxLength": 4000},
+                        "append_body": {"type": "string", "maxLength": 4000},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "symbols": {"type": "array", "items": {"type": "string"}},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "search_aliases": {"type": "string", "maxLength": 400},
+                        "importance": {"type": "integer", "minimum": 1, "maximum": 5},
+                        "verify_ok": {"type": "boolean", "default": False},
+                    },
+                    "additionalProperties": False,
+                },
+                "reason": {"type": "string", "maxLength": 300, "description": "For propose_pin: rationale for proposing human pin review (never sets pinned=1 directly)."},
+                "verdict": {"type": "string", "enum": ["useful", "irrelevant", "outdated"], "description": "For feedback: explicit usefulness verdict."},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "gc_ops",
+        "description": "Focused GC & sweep operations: tier0_sweep, leased WAL distillation (prepare_batch/commit_batch/renew_lease/release_lease), or gc_prune. For read-only diagnostics, call `inspect`.",
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": True,
@@ -258,126 +304,19 @@ _TOOLS = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "description": "Required mutating operation name: 'tier0_sweep', 'prepare_batch', 'commit_batch', 'renew_lease', 'release_lease', 'resolve_conflict', 'update', 'archive', or 'gc_prune'.",
-                    "enum": [
-                        "tier0_sweep",
-                        "prepare_batch",
-                        "commit_batch",
-                        "renew_lease",
-                        "release_lease",
-                        "resolve_conflict",
-                        "update",
-                        "archive",
-                        "propose_pin",
-                        "feedback",
-                        "gc_prune",
-                    ],
+                    "description": "Required GC operation name: 'tier0_sweep', 'prepare_batch', 'commit_batch', 'renew_lease', 'release_lease', or 'gc_prune'.",
+                    "enum": list(_VALID_GC_ACTIONS),
                 },
-                "scope": {"type": "string", "enum": ["project", "global"], "default": "project"},
-                "verdict": {"type": "string", "enum": ["useful", "irrelevant", "outdated"], "description": "For feedback: explicit usefulness verdict."},
-                "reason": {"type": "string", "maxLength": 300, "description": "For propose_pin: rationale for proposing human pin review."},
-                "workspace_path": {"type": "string", "description": "Absolute path inside target workspace (required for tier0_sweep; optional if project_id is passed for prepare_batch/resolve_conflict/update/archive)."},
-                "project_id": {"type": "string", "description": "Explicit project_id to pin prepare_batch/gc_prune/resolve_conflict/update/archive to one project."},
-                "memory_id": {"type": "string", "description": "Existing non-pinned formal M-* memory ID to update or retire (required for action='update' or 'archive')."},
+                "workspace_path": {"type": "string", "description": "Absolute path inside target workspace (required for tier0_sweep; optional for prepare_batch/gc_prune)."},
+                "project_id": {"type": "string", "description": "Explicit project_id to pin prepare_batch/gc_prune to one project."},
                 "lease_id": {"type": "string", "description": "Lease ID returned by prepare_batch (required for commit_batch/renew_lease/release_lease)."},
                 "extend_sec": {"type": "integer", "minimum": 60, "maximum": 3600, "description": "For renew_lease: seconds to extend lease TTL from now."},
-                "model_tier": {"type": "string", "enum": ["flash_lite", "flash", "pro"], "default": "flash"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "model_tier": {"type": "string", "enum": ["flash_lite", "flash", "pro"], "default": "flash", "description": "Model tier recorded on leased distillation batches."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum pending WAL rows to lease in prepare_batch."},
                 "upserts": {"type": "array", "items": _UPSERT_ITEM_SCHEMA, "description": "For commit_batch: distilled formal memory objects (pinned=0 always; required keys per item: kind, title, summary)."},
                 "archive_ids": {"type": "array", "items": {"type": "string"}, "description": "For commit_batch ONLY: existing formal M-* memory IDs (pinned=0) to archive/retire. NEVER pass numeric WAL event IDs or WAL-* IDs — leased WAL rows are auto-marked distilled on commit_batch; pass [] if no M-* memory should be archived."},
-                "conflict_id": {"type": "string", "description": "Conflict ID from inspect(action='list_conflicts'|'audit'): explicit conflict 'M-*', stale-drift/file-modified 'DRIFT-M-*', or pathless-review 'REVIEW-M-*'."},
-                "resolution_action": {"type": "string", "enum": ["dismiss", "relocate_scope", "supersede"], "description": "For resolve_conflict: 'dismiss' (archive conflict, reset DRIFT-M-* to ok, or mark REVIEW-M-* verified), 'relocate_scope' (update paths/symbols & rebind SHA), or 'supersede' (replace old memory)."},
-                "resolution": {**_RESOLUTION_SCHEMA, "description": "Optional replacement memory fields when resolution_action is 'supersede' or 'relocate_scope'."},
-                "patch": {
-                    "type": "object",
-                    "description": "For action='update': incremental fields to patch on memory_id (title, summary, why_context, body, append_body, paths, symbols, tags, importance, verify_ok).",
-                    "properties": {
-                        "title": {"type": "string", "maxLength": 140},
-                        "summary": {"type": "string", "maxLength": 360},
-                        "why_context": {"type": "string", "maxLength": 1200},
-                        "body": {"type": "string", "maxLength": 4000},
-                        "append_body": {"type": "string", "maxLength": 4000},
-                        "paths": {"type": "array", "items": {"type": "string"}},
-                        "symbols": {"type": "array", "items": {"type": "string"}},
-                        "tags": {"type": "array", "items": {"type": "string"}},
-                        "search_aliases": {"type": "string", "maxLength": 400},
-                        "importance": {"type": "integer", "minimum": 1, "maximum": 5},
-                        "verify_ok": {"type": "boolean", "default": False},
-                    },
-                    "additionalProperties": False,
-                },
                 "force": {"type": "boolean", "default": False, "description": "For tier0_sweep: bypass cooldown and force drift verification."},
                 "mark_gc_complete": {"type": "boolean", "default": False, "description": "For tier0_sweep: record GC completion timestamp in heartbeat (set true only at end of a GC run)."},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "mutate",
-        "description": "Focused memory lifecycle mutations: update, archive, resolve_conflict, propose_pin (never sets pinned=1 directly), or feedback (useful/irrelevant/outdated).",
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "idempotentHint": False,
-            "openWorldHint": False,
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": list(_VALID_MUTATE_ACTIONS)},
-                "workspace_path": {"type": "string"},
-                "project_id": {"type": "string"},
-                "scope": {"type": "string", "enum": ["project", "global"], "default": "project"},
-                "memory_id": {"type": "string"},
-                "conflict_id": {"type": "string"},
-                "resolution_action": {"type": "string", "enum": ["dismiss", "relocate_scope", "supersede"]},
-                "resolution": _RESOLUTION_SCHEMA,
-                "patch": {
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string", "maxLength": 140},
-                        "summary": {"type": "string", "maxLength": 360},
-                        "why_context": {"type": "string", "maxLength": 1200},
-                        "body": {"type": "string", "maxLength": 4000},
-                        "append_body": {"type": "string", "maxLength": 4000},
-                        "paths": {"type": "array", "items": {"type": "string"}},
-                        "symbols": {"type": "array", "items": {"type": "string"}},
-                        "tags": {"type": "array", "items": {"type": "string"}},
-                        "search_aliases": {"type": "string", "maxLength": 400},
-                        "importance": {"type": "integer", "minimum": 1, "maximum": 5},
-                        "verify_ok": {"type": "boolean", "default": False},
-                    },
-                    "additionalProperties": False,
-                },
-                "reason": {"type": "string", "maxLength": 300},
-                "verdict": {"type": "string", "enum": ["useful", "irrelevant", "outdated"]},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "gc_ops",
-        "description": "Focused GC & sweep operations: tier0_sweep, prepare_batch, commit_batch, renew_lease, release_lease, or gc_prune.",
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "idempotentHint": False,
-            "openWorldHint": False,
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": list(_VALID_GC_ACTIONS)},
-                "workspace_path": {"type": "string"},
-                "project_id": {"type": "string"},
-                "lease_id": {"type": "string"},
-                "extend_sec": {"type": "integer", "minimum": 60, "maximum": 3600},
-                "model_tier": {"type": "string", "enum": ["flash_lite", "flash", "pro"], "default": "flash"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                "upserts": {"type": "array", "items": _UPSERT_ITEM_SCHEMA},
-                "archive_ids": {"type": "array", "items": {"type": "string"}},
-                "force": {"type": "boolean", "default": False},
-                "mark_gc_complete": {"type": "boolean", "default": False},
             },
             "required": ["action"],
         },
@@ -385,10 +324,67 @@ _TOOLS = [
 ]
 
 
+def _allowed_workspaces() -> list[str]:
+    raw = (os.environ.get("AG_MEMORY_ALLOWED_WORKSPACES") or "").strip()
+    if not raw:
+        return []
+    out: list[str] = []
+    for part in raw.split(os.pathsep):
+        p = part.strip()
+        if p:
+            out.append(os.path.realpath(os.path.expanduser(p)))
+    return out
+
+
+def _path_in_allowed(path_str: str, allowed: list[str]) -> bool:
+    if not allowed:
+        return True
+    if not path_str:
+        return False
+    rp = os.path.realpath(os.path.expanduser(path_str))
+    for root in allowed:
+        if rp == root or rp.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _allowed_project_ids(data_dir: str, allowed: list[str]) -> set[str]:
+    pids: set[str] = {GLOBAL_PROJECT_ID}
+    reg = open_registry_ro(data_dir)
+    if reg is not None:
+        try:
+            for r in reg.execute("SELECT project_id, root_path FROM projects").fetchall():
+                if _path_in_allowed(str(r["root_path"] or ""), allowed):
+                    pids.add(str(r["project_id"]))
+        finally:
+            reg.close()
+    return pids
+
+
+def _enforce_allowed_workspace(data_dir: str, *, ws: str | None = None, pid: str | None = None, scope: str | None = None) -> None:
+    allowed = _allowed_workspaces()
+    if not allowed:
+        return
+    if str(scope or "").strip().lower() == "global" or pid == GLOBAL_PROJECT_ID:
+        return
+    if ws and not _path_in_allowed(ws, allowed):
+        raise PermissionError(f"Workspace path outside AG_MEMORY_ALLOWED_WORKSPACES: {ws}")
+    if pid:
+        reg = open_registry_ro(data_dir)
+        if reg is not None:
+            try:
+                row = reg.execute("SELECT root_path FROM projects WHERE project_id = ?", (pid,)).fetchone()
+            finally:
+                reg.close()
+            if row is not None and not _path_in_allowed(str(row["root_path"] or ""), allowed):
+                raise PermissionError(f"Project {pid} outside AG_MEMORY_ALLOWED_WORKSPACES")
+
+
 def _tool_search(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     ws = str(args.get("workspace_path") or "").strip() or None
     pid = str(args.get("project_id") or "").strip() or None
     scope = str(args.get("scope") or "project").strip().lower()
+    _enforce_allowed_workspace(data_dir, ws=ws, pid=pid, scope=scope)
     include_global = bool(args.get("include_global", True))
     cfg = load_config(data_dir)
     rcfg = cfg["recall"]
@@ -408,6 +404,7 @@ def _tool_search(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
             dampen_decay_base=float(rcfg.get("dampen_decay_base", rcfg["dampen_factor"])),
             extra_stop_words=list(rcfg.get("extra_stop_words") or []),
             semantic_config=rcfg.get("semantic"),
+            raise_on_busy=True,
         )
         return {
             "trust": "data-only",
@@ -425,11 +422,12 @@ def _tool_search(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     if resolved is None:
         return {"trust": "data-only", "project_id": pid, "results": [], "staging_recent": []}
     ctx, dbp = resolved
-    con = open_proj_ro(dbp)
+    con = open_proj_ro(dbp, raise_on_busy=True)
     if con is None:
         return {"trust": "data-only", "project_id": ctx.project_id, "branch": ctx.branch, "results": [], "staging_recent": []}
     try:
         lim = int(args.get("limit") or 8)
+        query_cache: dict[tuple[str, str], list[float] | None] = {}
         res = search_memories(
             con,
             ctx.project_id,
@@ -452,6 +450,7 @@ def _tool_search(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
             extra_stop_words=list(rcfg.get("extra_stop_words") or []),
             semantic_config=rcfg.get("semantic"),
             data_dir=data_dir,
+            query_cache=query_cache,
         )
         if include_global and not (args.get("paths") and not str(args.get("query") or "").strip()):
             gres = search_global_memories(
@@ -469,6 +468,8 @@ def _tool_search(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
                 dampen_decay_base=float(rcfg.get("dampen_decay_base", rcfg["dampen_factor"])),
                 extra_stop_words=list(rcfg.get("extra_stop_words") or []),
                 semantic_config=rcfg.get("semantic"),
+                raise_on_busy=True,
+                query_cache=query_cache,
             )
             res = sorted(res + gres, key=lambda x: (x["score"], x["updated_at"]), reverse=True)[:lim]
         stg = []
@@ -503,7 +504,16 @@ def _tool_get(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     conv_id = str(args.get("conversation_id") or "").strip() or None
     if not ids or (scope != "global" and pid != "__global__" and not ws and not pid):
         raise ValueError("ids and (workspace_path or project_id or scope='global') are required for get")
-    res = get_memories_and_wal(data_dir, ids=ids, workspace_path=ws, project_id=pid, conversation_id=conv_id, scope=scope)
+    _enforce_allowed_workspace(data_dir, ws=ws or None, pid=pid, scope=scope)
+    res = get_memories_and_wal(
+        data_dir,
+        ids=ids,
+        workspace_path=ws,
+        project_id=pid,
+        conversation_id=conv_id,
+        scope=scope,
+        raise_on_busy=True,
+    )
     return {"trust": "data-only", **res}
 
 
@@ -513,6 +523,7 @@ def _tool_record(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     scope = str(args.get("scope") or "project").strip().lower()
     if scope != "global" and pid != "__global__" and not ws and not pid:
         raise ValueError("workspace_path or project_id (or scope='global') is required for record")
+    _enforce_allowed_workspace(data_dir, ws=ws, pid=pid, scope=scope)
     missing = [k for k in ("kind", "title", "summary") if not str(args.get(k) or "").strip()]
     if missing:
         raise ValueError(f"Missing required field(s) for record: {', '.join(missing)}")
@@ -543,36 +554,52 @@ def _tool_inspect(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     act = str(args.get("action") or "")
     ws = args.get("workspace_path")
     pid = args.get("project_id")
+    allowed = _allowed_workspaces()
+    if ws or pid:
+        _enforce_allowed_workspace(data_dir, ws=str(ws) if ws else None, pid=str(pid) if pid else None)
+    allowed_pids = _allowed_project_ids(data_dir, allowed) if (allowed and not ws and not pid) else None
     if act == "status":
-        return {"trust": "data-only", **get_status(data_dir, workspace_path=ws, project_id=pid)}
+        out_st = get_status(data_dir, workspace_path=ws, project_id=pid)
+        if allowed_pids is not None and isinstance(out_st.get("projects"), list):
+            out_st = dict(out_st)
+            out_st["projects"] = [p for p in out_st["projects"] if str(p.get("project_id") or "") in allowed_pids]
+        return {"trust": "data-only", **out_st}
     if act == "stats":
         HIT_BUFFER.flush_all(timeout_ms=250)
-        return {
-            "trust": "data-only",
-            **collect_stats(
-                data_dir,
-                workspace_path=ws,
-                project_id=pid,
-                days=int(args.get("days") or 7),
-            ),
-        }
+        out_stats = collect_stats(
+            data_dir,
+            workspace_path=ws,
+            project_id=pid,
+            days=int(args.get("days") or 7),
+        )
+        if allowed_pids is not None and isinstance(out_stats.get("projects"), list):
+            out_stats = dict(out_stats)
+            out_stats["projects"] = [p for p in out_stats["projects"] if str(p.get("project_id") or "") in allowed_pids]
+        return {"trust": "data-only", **out_stats}
     if act == "logs":
         eff_pid = pid
         if not eff_pid and ws:
             res = resolve_project_for_op(data_dir, workspace_path=str(ws), create=False)
             if res is not None:
                 eff_pid = res[0].project_id
-        return {
-            "trust": "data-only",
-            **query_logs(
-                data_dir,
-                days=int(args.get("days") or 7),
-                level=args.get("level"),
-                component=args.get("component"),
-                project_id=eff_pid,
-                limit=int(args.get("limit") or 50),
-            ),
-        }
+        out_logs = query_logs(
+            data_dir,
+            days=int(args.get("days") or 7),
+            level=args.get("level"),
+            component=args.get("component"),
+            project_id=eff_pid,
+            limit=int(args.get("limit") or 50),
+        )
+        if allowed_pids is not None and isinstance(out_logs.get("events"), list):
+            filt_ev = [
+                ev
+                for ev in out_logs["events"]
+                if not ev.get("project_id") or str(ev.get("project_id")) in allowed_pids
+            ]
+            out_logs = dict(out_logs)
+            out_logs["events"] = filt_ev
+            out_logs["count"] = len(filt_ev)
+        return {"trust": "data-only", **out_logs}
     if act == "list_conflicts":
         if not pid:
             if not ws:
@@ -591,75 +618,22 @@ def _tool_inspect(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
             ),
         }
     if act == "audit":
-        return {"trust": "data-only", **audit_project_memories(data_dir, workspace_path=ws, project_id=pid)}
+        out_aud = audit_project_memories(data_dir, workspace_path=ws, project_id=pid)
+        if allowed_pids is not None and isinstance(out_aud.get("projects"), list):
+            out_aud = dict(out_aud)
+            out_aud["projects"] = [p for p in out_aud["projects"] if str(p.get("project_id") or "") in allowed_pids]
+        return {"trust": "data-only", **out_aud}
     raise ValueError(f"Unknown inspect action: {act!r} (valid: status, stats, logs, list_conflicts, audit)")
 
 
-def _tool_maintain(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
+def _tool_mutate(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     act = str(args.get("action") or "").strip()
     if not act:
-        raise ValueError(
-            "action is required for maintain (valid mutating actions: "
-            + ", ".join(_VALID_MAINTAIN_ACTIONS)
-            + ")"
-        )
+        raise ValueError("action is required for mutate (valid: " + ", ".join(_VALID_MUTATE_ACTIONS) + ")")
     ws = args.get("workspace_path")
     pid = args.get("project_id")
-    if act in _READONLY_MAINTAIN_ACTIONS:
-        raise ValueError(
-            f"Read-only action '{act}' was removed from maintain in v5. "
-            f"Use the read-only 'inspect' tool instead: inspect(action='{act}', ...)."
-        )
-    if act == "tier0_sweep":
-        if not ws:
-            raise ValueError("workspace_path is required for tier0_sweep")
-        return {
-            "trust": "data-only",
-            **tier0_sweep(
-                data_dir,
-                str(ws),
-                force=bool(args.get("force", False)),
-                mark_gc_complete=bool(args.get("mark_gc_complete", False)),
-            ),
-        }
-    if act == "prepare_batch":
-        return {
-            "trust": "data-only",
-            **prepare_batch(
-                data_dir,
-                workspace_path=ws,
-                project_id=pid,
-                model_tier=str(args.get("model_tier") or "flash"),
-                limit=int(args.get("limit") or 40),
-            ),
-        }
-    if act == "commit_batch":
-        return {
-            "trust": "data-only",
-            **commit_batch(
-                data_dir,
-                lease_id=str(args.get("lease_id") or ""),
-                upserts=args.get("upserts"),
-                archive_ids=args.get("archive_ids"),
-            ),
-        }
-    if act == "renew_lease":
-        return {
-            "trust": "data-only",
-            **renew_lease(
-                data_dir,
-                lease_id=str(args.get("lease_id") or ""),
-                extend_sec=args.get("extend_sec"),
-            ),
-        }
-    if act == "release_lease":
-        return {
-            "trust": "data-only",
-            **release_lease(
-                data_dir,
-                lease_id=str(args.get("lease_id") or ""),
-            ),
-        }
+    if ws or pid:
+        _enforce_allowed_workspace(data_dir, ws=str(ws) if ws else None, pid=str(pid) if pid else None, scope=str(args.get("scope") or ""))
     if act == "update":
         mem_id = str(args.get("memory_id") or "").strip()
         scope = str(args.get("scope") or "").strip().lower() or None
@@ -749,27 +723,96 @@ def _tool_maintain(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
                 scope=scope,
             ),
         }
-    if act == "gc_prune":
-        return {"trust": "data-only", **gc_prune(data_dir, project_id=pid)}
-    raise ValueError(
-        f"Unknown maintain action: {act!r} (valid mutating actions: "
-        + ", ".join(_VALID_MAINTAIN_ACTIONS)
-        + ")"
-    )
+    raise ValueError(f"Unknown mutate action: {act!r} (valid: {', '.join(_VALID_MUTATE_ACTIONS)})")
 
 
-def _tool_mutate(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
-    act = str(args.get("action") or "").strip()
-    if act not in _VALID_MUTATE_ACTIONS:
-        raise ValueError(f"Unknown mutate action: {act!r} (valid: {', '.join(_VALID_MUTATE_ACTIONS)})")
-    return _tool_maintain(data_dir, args)
+def _enforce_lease_workspace(data_dir: str, lease_id: str) -> None:
+    allowed = _allowed_workspaces()
+    if not allowed or not lease_id:
+        return
+    reg = open_registry_ro(data_dir)
+    if reg is None:
+        raise PermissionError("Cannot verify lease workspace against AG_MEMORY_ALLOWED_WORKSPACES")
+    try:
+        lrow = reg.execute("SELECT project_id FROM gc_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+    finally:
+        reg.close()
+    if lrow is not None:
+        _enforce_allowed_workspace(data_dir, pid=str(lrow["project_id"]))
 
 
 def _tool_gc_ops(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     act = str(args.get("action") or "").strip()
-    if act not in _VALID_GC_ACTIONS:
-        raise ValueError(f"Unknown gc_ops action: {act!r} (valid: {', '.join(_VALID_GC_ACTIONS)})")
-    return _tool_maintain(data_dir, args)
+    if not act:
+        raise ValueError("action is required for gc_ops (valid: " + ", ".join(_VALID_GC_ACTIONS) + ")")
+    ws = args.get("workspace_path")
+    pid = args.get("project_id")
+    allowed = _allowed_workspaces()
+    if ws or pid:
+        _enforce_allowed_workspace(data_dir, ws=str(ws) if ws else None, pid=str(pid) if pid else None)
+    if act == "tier0_sweep":
+        if not ws:
+            raise ValueError("workspace_path is required for tier0_sweep")
+        return {
+            "trust": "data-only",
+            **tier0_sweep(
+                data_dir,
+                str(ws),
+                force=bool(args.get("force", False)),
+                mark_gc_complete=bool(args.get("mark_gc_complete", False)),
+            ),
+        }
+    if act == "prepare_batch":
+        if allowed and not (ws or pid):
+            raise PermissionError("workspace_path or project_id is required when AG_MEMORY_ALLOWED_WORKSPACES is set")
+        return {
+            "trust": "data-only",
+            **prepare_batch(
+                data_dir,
+                workspace_path=ws,
+                project_id=pid,
+                model_tier=str(args.get("model_tier") or "flash"),
+                limit=int(args.get("limit") or 40),
+            ),
+        }
+    if act == "commit_batch":
+        lid = str(args.get("lease_id") or "")
+        _enforce_lease_workspace(data_dir, lid)
+        return {
+            "trust": "data-only",
+            **commit_batch(
+                data_dir,
+                lease_id=lid,
+                upserts=args.get("upserts"),
+                archive_ids=args.get("archive_ids"),
+            ),
+        }
+    if act == "renew_lease":
+        lid = str(args.get("lease_id") or "")
+        _enforce_lease_workspace(data_dir, lid)
+        return {
+            "trust": "data-only",
+            **renew_lease(
+                data_dir,
+                lease_id=lid,
+                extend_sec=args.get("extend_sec"),
+            ),
+        }
+    if act == "release_lease":
+        lid = str(args.get("lease_id") or "")
+        _enforce_lease_workspace(data_dir, lid)
+        return {
+            "trust": "data-only",
+            **release_lease(
+                data_dir,
+                lease_id=lid,
+            ),
+        }
+    if act == "gc_prune":
+        if allowed and not pid:
+            raise PermissionError("project_id is required when AG_MEMORY_ALLOWED_WORKSPACES is set")
+        return {"trust": "data-only", **gc_prune(data_dir, project_id=pid)}
+    raise ValueError(f"Unknown gc_ops action: {act!r} (valid: {', '.join(_VALID_GC_ACTIONS)})")
 
 
 def _list_resources(data_dir: str) -> list[dict[str, Any]]:
@@ -781,12 +824,16 @@ def _list_resources(data_dir: str) -> list[dict[str, Any]]:
             "mimeType": "application/json",
         }
     ]
+    allowed = _allowed_workspaces()
     reg = open_registry_ro(data_dir)
     if reg is not None:
         try:
-            for r in reg.execute("SELECT project_id, slug FROM projects ORDER BY last_seen_at DESC LIMIT 20").fetchall():
+            for r in reg.execute("SELECT project_id, slug, root_path FROM projects ORDER BY last_seen_at DESC LIMIT 20").fetchall():
                 pid = str(r["project_id"])
                 slug = str(r["slug"])
+                rp = str(r["root_path"] or "")
+                if allowed and not _path_in_allowed(rp, allowed):
+                    continue
                 resources.append(
                     {
                         "uri": f"memory://project/{pid}/pinned",
@@ -809,8 +856,12 @@ def _list_resources(data_dir: str) -> list[dict[str, Any]]:
 
 
 def _read_resource(data_dir: str, uri: str) -> dict[str, Any]:
+    allowed = _allowed_workspaces()
     if uri == "memory://projects":
         payload = get_status(data_dir)
+        if allowed and isinstance(payload.get("projects"), list):
+            payload = dict(payload)
+            payload["projects"] = [p for p in payload["projects"] if _path_in_allowed(str(p.get("root_path") or ""), allowed)]
         return {
             "contents": [
                 {
@@ -825,6 +876,7 @@ def _read_resource(data_dir: str, uri: str) -> dict[str, Any]:
         parts = tail.split("/")
         if len(parts) == 2 and parts[0] and parts[1] in ("pinned", "status"):
             pid, kind = parts[0], parts[1]
+            _enforce_allowed_workspace(data_dir, pid=pid)
             if kind == "status":
                 if pid == GLOBAL_PROJECT_ID:
                     gcon_s = open_global_ro(data_dir)
@@ -902,8 +954,10 @@ def _read_resource(data_dir: str, uri: str) -> dict[str, Any]:
 
 def _error_hint(exc: Exception, tool_name: str, action: str) -> tuple[str, str]:
     msg = str(exc)
-    if "removed from maintain" in msg or "Use the read-only 'inspect'" in msg:
-        return "DEPRECATED_ACTION", f"Call inspect(action='{action}', ...) instead of maintain."
+    if "locked" in msg.lower() or "busy" in msg.lower():
+        return "DB_BUSY", "Database is temporarily busy; retry shortly."
+    if "AG_MEMORY_ALLOWED_WORKSPACES" in msg:
+        return "FORBIDDEN_WORKSPACE", "Target workspace/project is outside AG_MEMORY_ALLOWED_WORKSPACES."
     if "pinned=1" in msg or "immutable" in msg:
         return "PINNED_IMMUTABLE", "Ask the user to run ag_memory_cli.py unpin in their terminal, or emit status='conflict' with supersedes_id."
     if "archive_id invalid" in msg:
@@ -911,7 +965,7 @@ def _error_hint(exc: Exception, tool_name: str, action: str) -> tuple[str, str]:
     if "Open conflict not found" in msg or "Stale-drift target" in msg or "Review target" in msg:
         return "CONFLICT_NOT_FOUND", "Call inspect(action='list_conflicts', include_review=True) or inspect(action='audit') to fetch current M-*, DRIFT-M-*, or REVIEW-M-* IDs."
     if "Lease" in msg or "lease_id" in msg:
-        return "INVALID_LEASE", "Call maintain(action='prepare_batch', ...) to claim a fresh lease before commit_batch."
+        return "INVALID_LEASE", "Call gc_ops(action='prepare_batch', ...) to claim a fresh lease before commit_batch."
     if "Missing required field" in msg:
         return "INVALID_ARGUMENT", f"Supply all required fields for {tool_name} per its inputSchema."
     if "workspace_path" in msg or "project_id" in msg:
@@ -928,7 +982,10 @@ def _handle_request(req: dict[str, Any], data_dir: str) -> dict[str, Any] | None
         return None
     req_id = req["id"]
     method = str(req.get("method") or "")
-    params = req.get("params") or {}
+    raw_params = req.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expected object"}}
+    params = raw_params or {}
 
     if method == "initialize":
         client_pv = str(params.get("protocolVersion") or "")
@@ -993,7 +1050,7 @@ def _handle_request(req: dict[str, Any], data_dir: str) -> dict[str, Any] | None
         if not isinstance(targs, dict):
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "arguments must be an object"}}
         t0 = time.monotonic()
-        ev_name = str(targs.get("action") or tname) if tname in ("maintain", "inspect", "mutate", "gc_ops") else tname
+        ev_name = str(targs.get("action") or tname) if tname in ("inspect", "mutate", "gc_ops") else tname
         try:
             if tname == "search":
                 res = _tool_search(data_dir, targs)
@@ -1005,10 +1062,8 @@ def _handle_request(req: dict[str, Any], data_dir: str) -> dict[str, Any] | None
                 res = _tool_inspect(data_dir, targs)
             elif tname == "mutate":
                 res = _tool_mutate(data_dir, targs)
-            elif tname == "gc_ops":
-                res = _tool_gc_ops(data_dir, targs)
             else:
-                res = _tool_maintain(data_dir, targs)
+                res = _tool_gc_ops(data_dir, targs)
             log_event(
                 data_dir,
                 f"mcp:{tname}",
@@ -1222,7 +1277,19 @@ def main() -> int:
     pending_futures: set[concurrent.futures.Future[None]] = set()
 
     def _run_and_write(req_obj: dict[str, Any], framing_mode: str) -> None:
-        resp = _handle_request(req_obj, data_dir)
+        try:
+            resp = _handle_request(req_obj, data_dir)
+        except Exception as exc:  # noqa: BLE001 — never swallow worker errors and hang JSON-RPC clients
+            sys.stderr.write(f"[ag-memory-mcp] unhandled worker error: {type(exc).__name__}: {exc}\n")
+            sys.stderr.flush()
+            if "id" in req_obj:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_obj.get("id"),
+                    "error": {"code": -32603, "message": f"Internal error: {type(exc).__name__}: {exc}"},
+                }
+            else:
+                resp = None
         if resp is not None:
             try:
                 _write_message(resp, framing_mode)
@@ -1328,10 +1395,35 @@ def main() -> int:
     except BrokenPipeError:
         pass
     finally:
+        try:
+            shutdown_timeout = max(0.2, float(os.environ.get("AG_MEMORY_MCP_SHUTDOWN_TIMEOUT_SEC", "15.0")))
+        except ValueError:
+            shutdown_timeout = 15.0
         with pending_lock:
             to_wait = list(pending_futures)
+        not_done: set[concurrent.futures.Future[None]] = set()
         if to_wait:
-            concurrent.futures.wait(to_wait, timeout=15.0)
+            _done, not_done = concurrent.futures.wait(to_wait, timeout=shutdown_timeout)
+        if not_done:
+            read_pool.shutdown(wait=False, cancel_futures=True)
+            write_pool.shutdown(wait=False, cancel_futures=True)
+            HIT_BUFFER.flush_all(timeout_ms=500)
+            if wakeup_fd_installed:
+                try:
+                    signal.set_wakeup_fd(-1)
+                except (ValueError, OSError):
+                    pass
+            for fd in (wakeup_r, wakeup_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except OSError:
+                pass
+            os._exit(0)
         read_pool.shutdown(wait=True, cancel_futures=False)
         write_pool.shutdown(wait=True, cancel_futures=False)
         if wakeup_fd_installed:

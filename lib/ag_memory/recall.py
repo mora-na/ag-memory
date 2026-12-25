@@ -149,8 +149,10 @@ def _load_query_idf(
 
 
 def _build_fts_match_expr(q_weights: dict[str, float], idf_map: dict[str, float]) -> str:
-    """Keep all weighted query tokens (including generic CJK bigrams) eligible in FTS5 MATCH."""
-    ranked_toks = sorted(q_weights.keys(), key=lambda t: -(q_weights[t] * idf_map.get(t, 1.0)))[:300]
+    """Keep all weighted query tokens eligible in FTS5 MATCH; drop u_* unigrams when stronger tokens exist."""
+    non_u = [t for t in q_weights if not t.startswith("u_")]
+    eligible = non_u if non_u else list(q_weights.keys())
+    ranked_toks = sorted(eligible, key=lambda t: -(q_weights[t] * idf_map.get(t, 1.0)))[:300]
     return " OR ".join('"' + t.replace('"', '""') + '"' for t in ranked_toks)
 
 
@@ -164,24 +166,24 @@ def _compute_cov_star(
     if not q_weights:
         return 0.0
     idf = idf_map or {}
-    query_has_unigram = any(t.startswith("u_") for t in q_weights)
+    query_only_unigrams = all(t.startswith("u_") for t in q_weights)
 
     eff_q = {t: w * idf.get(t, 1.0) for t, w in q_weights.items()}
-    # Exclude u_* index unigrams from denominator when query has no unigrams (fixes CJK cov_core depression)
+    # Exclude index u_* unigrams from denominator unless the query contains only unigrams (or matches that exact u_*)
     eff_core = {
         t: w * idf.get(t, 1.0)
         for t, w in m_core.items()
-        if query_has_unigram or not t.startswith("u_")
+        if query_only_unigrams or not t.startswith("u_") or t in eff_q
     }
     eff_core_hit = dict(eff_core)
     if m_paths:
         for t, w in m_paths.items():
-            if query_has_unigram or not t.startswith("u_"):
+            if query_only_unigrams or not t.startswith("u_") or t in eff_q:
                 add_weight(eff_core_hit, t, w * idf.get(t, 1.0))
     eff_all = {
         t: w * idf.get(t, 1.0)
         for t, w in m_all.items()
-        if query_has_unigram or not t.startswith("u_")
+        if query_only_unigrams or not t.startswith("u_") or t in eff_q
     }
 
     w_q_total = sum(eff_q.values())
@@ -273,8 +275,9 @@ def _apply_semantic_rerank(
     decay_base: float = 0.90,
     now: int = 0,
     data_dir: str = "",
+    query_cache: dict[tuple[str, str], list[float] | None] | None = None,
 ) -> list[dict[str, Any]]:
-    q_vec = fetch_embedding(q_clean, sem_cfg, data_dir=data_dir)
+    q_vec = fetch_embedding(q_clean, sem_cfg, data_dir=data_dir, query_cache=query_cache)
     if not q_vec:
         return scored
     eff_now = now or int(time.time())
@@ -361,6 +364,7 @@ def _apply_semantic_rerank(
                         "confidence": conf,
                         "title": str(row["title"]),
                         "summary": str(row["summary"]),
+                        "has_body": bool(str(row["body"] or "").strip()),
                         "paths": mem_paths,
                         "created_at": int(row["created_at"]),
                         "updated_at": int(row["updated_at"]),
@@ -398,6 +402,7 @@ def search_memories(
     extra_stop_words: list[str] | None = None,
     semantic_config: dict[str, Any] | None = None,
     data_dir: str = "",
+    query_cache: dict[tuple[str, str], list[float] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Hybrid FTS5 + IDF asymmetric coverage + temporal/path/branch + optional semantic rerank."""
     now = int(time.time())
@@ -573,6 +578,7 @@ def search_memories(
                 "confidence": conf,
                 "title": str(row["title"]),
                 "summary": str(row["summary"]),
+                "has_body": bool(str(row["body"] or "").strip()),
                 "paths": mem_paths,
                 "created_at": int(row["created_at"]),
                 "updated_at": int(row["updated_at"]),
@@ -607,6 +613,7 @@ def search_memories(
             decay_base=decay_base,
             now=now,
             data_dir=data_dir,
+            query_cache=query_cache,
         )
 
     if sort_by == "recent":
@@ -723,13 +730,14 @@ def search_recent_staging(
                 if tok and tok != pt and tok not in ep_all:
                     add_weight(ep_all, tok, 0.9)
             cov_star = _compute_cov_star(q_weights, ep_core, ep_all, idf_map=idf_map, m_paths=ep_paths_toks)
-            if not (cov_star >= 0.25 or path_hit):
+            if not (cov_star >= 0.35 or path_hit):
                 continue
             s_bm25 = _norm_bm25(raw_bm25)
-            score = 0.72 * cov_star + 0.28 * s_bm25 + (0.15 if path_hit else 0.0) + (0.08 if scope_hit else 0.0)
+            raw_score = 0.72 * cov_star + 0.28 * s_bm25 + (0.15 if path_hit else 0.0) + (0.08 if scope_hit else 0.0)
+            score = 0.85 * raw_score
         else:
             cov_star = 1.0 if path_hit else 0.75
-            score = cov_star + (0.15 if path_hit else 0.0) + (0.08 if scope_hit else 0.0)
+            score = 0.85 * (cov_star + (0.15 if path_hit else 0.0) + (0.08 if scope_hit else 0.0))
 
         hits.append(
             {
@@ -766,11 +774,13 @@ def search_global_memories(
     dampen_decay_base: float | None = None,
     extra_stop_words: list[str] | None = None,
     semantic_config: dict[str, Any] | None = None,
+    raise_on_busy: bool = False,
+    query_cache: dict[tuple[str, str], list[float] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Search global toolchain memories in ${DATA_DIR}/global.db (never touches project DBs)."""
     from .db import GLOBAL_PROJECT_ID, open_global_ro
 
-    con = open_global_ro(data_dir)
+    con = open_global_ro(data_dir, raise_on_busy=raise_on_busy)
     if con is None:
         return []
     try:
@@ -796,6 +806,7 @@ def search_global_memories(
             extra_stop_words=extra_stop_words,
             semantic_config=semantic_config,
             data_dir=data_dir,
+            query_cache=query_cache,
         )
         for h in hits:
             h["scope"] = "global"

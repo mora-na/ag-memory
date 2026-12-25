@@ -87,7 +87,7 @@ class TestV6Architecture(unittest.TestCase):
             os.environ["AG_MEMORY_ALLOW_TMP_WORKSPACE"] = self._old_allow_tmp
 
     def test_version_and_config_v3_migration(self) -> None:
-        self.assertEqual(__version__, "6.0.0")
+        self.assertEqual(__version__, "6.1.0")
         self.assertEqual(SCHEMA_VERSION, 6)
         self.assertEqual(CONFIG_VERSION, 3)
         with tempfile.TemporaryDirectory() as tmp:
@@ -106,7 +106,7 @@ class TestV6Architecture(unittest.TestCase):
             self.assertEqual(cfg["recall"]["dampen_min_surfaced"], 15)
             self.assertTrue(cfg["recall"]["semantic"]["endpoint"].endswith("/api/embed"))
             self.assertTrue(cfg["recall"]["multi_turn_enabled"])
-            self.assertEqual(cfg["drift"]["session_sweep_mode"], "sync")
+            self.assertEqual(cfg["drift"]["session_sweep_mode"], "async")
 
     def test_ac1_global_scope_isolation_and_fallback(self) -> None:
         """AC-1: Global toolchain memories live in global.db, reject repo paths, never leak across projects."""
@@ -367,10 +367,9 @@ class TestV6Architecture(unittest.TestCase):
                 paths=["src/mod_0.py"],
             )
 
-            # Verify split tools & maintain compat alias
+            # Verify exact 6 focused tools (deprecated 'maintain' removed in v6.1.0)
             names = {t["name"] for t in ag_memory_mcp._TOOLS}
-            for expected in ("search", "get", "record", "inspect", "mutate", "gc_ops", "maintain"):
-                self.assertIn(expected, names)
+            self.assertEqual(names, {"search", "get", "record", "inspect", "mutate", "gc_ops"})
 
             # Launch real stdio subprocess and fire multiple concurrent requests
             proc = subprocess.Popen(
@@ -387,7 +386,7 @@ class TestV6Architecture(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "gc_ops", "arguments": {"action": "tier0_sweep", "workspace_path": repo, "force": True}}},
                     {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "search", "arguments": {"workspace_path": repo, "query": "Concurrent MCP framing"}}},
                     {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mutate", "arguments": {"action": "feedback", "workspace_path": repo, "memory_id": m1["id"], "verdict": "useful"}}},
-                    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "maintain", "arguments": {"action": "feedback", "workspace_path": repo, "memory_id": m1["id"], "verdict": "useful"}}},
+                    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "mutate", "arguments": {"action": "feedback", "workspace_path": repo, "memory_id": m1["id"], "verdict": "useful"}}},
                 ]
                 for r in reqs:
                     proc.stdin.write(json.dumps(r) + "\n")
@@ -400,7 +399,7 @@ class TestV6Architecture(unittest.TestCase):
                     self.assertTrue(bool(line.strip()), "expected response line")
                     obj = json.loads(line)
                     resps[obj["id"]] = obj
-                self.assertEqual(resps[1]["result"]["serverInfo"]["version"], "6.0.0")
+                self.assertEqual(resps[1]["result"]["serverInfo"]["version"], "6.1.0")
                 self.assertFalse(resps[2]["result"]["isError"])
                 self.assertFalse(resps[3]["result"]["isError"])
                 self.assertFalse(resps[4]["result"]["isError"])

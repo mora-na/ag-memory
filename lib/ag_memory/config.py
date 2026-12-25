@@ -40,7 +40,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_cards": 3,
         "max_recall_chars": 880,
         "max_pin_chars": 700,
-        "reserve_staging_slot": True,
+        "reserve_staging_slot": False,
         "dampen_min_surfaced": 15,
         "dampen_factor": 0.90,
         "dampen_decay_base": 0.90,
@@ -64,7 +64,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_archive_days": 30,
         "session_sweep_interval_sec": 3600,
         "session_sweep_deadline_ms": 800,
-        "session_sweep_mode": "sync",
+        "session_sweep_mode": "async",
         "gc_sweep_deadline_sec": 15,
         "pathless_review_days": 30,
     },
@@ -384,7 +384,7 @@ def _migrate_raw_config(raw: dict[str, Any]) -> dict[str, Any]:
             recall.setdefault("multi_turn_max_injections", 6)
         drift = migrated.setdefault("drift", {})
         if isinstance(drift, dict):
-            drift.setdefault("session_sweep_mode", "sync")
+            drift.setdefault("session_sweep_mode", "async")
     migrated["config_version"] = CONFIG_VERSION
     return migrated
 

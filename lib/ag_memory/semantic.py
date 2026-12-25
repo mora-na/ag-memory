@@ -229,6 +229,7 @@ def fetch_embedding(
     sem_cfg: dict[str, Any] | None,
     *,
     data_dir: str = "",
+    query_cache: dict[tuple[str, str], list[float] | None] | None = None,
 ) -> list[float] | None:
     """Fetch a single embedding vector over stdlib urllib with strict timeout, no-redirect SSRF guard & circuit breaker."""
     if not sem_cfg or not bool(sem_cfg.get("enabled", False)):
@@ -239,6 +240,9 @@ def fetch_embedding(
     endpoint = str(sem_cfg.get("endpoint") or "").strip()
     model = str(sem_cfg.get("model") or "").strip()
     allow_remote = bool(sem_cfg.get("allow_remote", False))
+    cache_key = (model, text[:4000])
+    if query_cache is not None and cache_key in query_cache:
+        return query_cache[cache_key]
 
     cb_key = (provider, endpoint, model)
     now_m = time.monotonic()
@@ -327,8 +331,21 @@ def fetch_embedding(
                 _CB_STATE.pop(cb_key, None)
                 if data_dir:
                     _write_cb_disk(data_dir, cb_key, 0, 0.0)
-            return [float(v) for v in emb]
+            vec = [float(v) for v in emb]
+            if query_cache is not None:
+                query_cache[cache_key] = vec
+            return vec
+        with _CB_LOCK:
+            cur_fails = _CB_STATE.get(cb_key, (0, 0.0))[0]
+            new_fails = max(fails, cur_fails) + 1
+            new_open = (time.monotonic() + _CB_COOLDOWN_SEC) if new_fails >= _CB_FAIL_THRESHOLD else 0.0
+            _CB_STATE[cb_key] = (new_fails, new_open)
+            if data_dir:
+                open_epoch = (time.time() + _CB_COOLDOWN_SEC) if new_fails >= _CB_FAIL_THRESHOLD else 0.0
+                _write_cb_disk(data_dir, cb_key, new_fails, open_epoch)
         _log_semantic_warn(data_dir, "invalid_response", "missing_embedding_vector", provider, model)
+        if query_cache is not None:
+            query_cache[cache_key] = None
         return None
     except (OSError, ValueError, TypeError, urllib.error.URLError, TimeoutError) as exc:
         with _CB_LOCK:
@@ -340,6 +357,8 @@ def fetch_embedding(
                 open_epoch = (time.time() + _CB_COOLDOWN_SEC) if new_fails >= _CB_FAIL_THRESHOLD else 0.0
                 _write_cb_disk(data_dir, cb_key, new_fails, open_epoch)
         _log_semantic_warn(data_dir, "error", f"{type(exc).__name__}: {exc}", provider, model)
+        if query_cache is not None:
+            query_cache[cache_key] = None
         return None
 
 

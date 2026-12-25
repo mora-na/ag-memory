@@ -20,7 +20,7 @@ if command -v jq >/dev/null 2>&1; then
 		or (
 			(.error // "") == ""
 			and (.stderr // "") == ""
-			and ((.toolResult.stderr // "") == "")
+			and ((if (.toolResult | type) == "object" then (.toolResult.stderr // "") else "" end) == "")
 			and (.toolCall.name // "") == "run_command"
 			and ((.toolCall.args.CommandLine // "") | type == "string")
 			and (

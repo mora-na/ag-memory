@@ -449,8 +449,10 @@ def _cmd_backup(args: argparse.Namespace) -> int:
         glob_src = global_db_path(data_dir)
         if os.path.exists(glob_src):
             _backup_sqlite_file(glob_src, os.path.join(tmp_dir, "global.db"))
-        reg = open_registry_ro(data_dir)
-        if reg is not None:
+        if os.path.exists(reg_src):
+            reg = open_registry_ro(data_dir, raise_on_busy=True)
+            if reg is None:
+                raise sqlite3.OperationalError("registry.db is busy; aborting backup")
             try:
                 pids = [str(row["project_id"]) for row in reg.execute("SELECT project_id FROM projects").fetchall()]
             finally:

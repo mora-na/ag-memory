@@ -1,14 +1,14 @@
-# ag-memory (v6.0.0)
+# ag-memory (v6.1.0)
 
 零侵入、本地优先（local-first）的 AI 编程助手双域（项目 + 全局工具链）时序记忆系统。基于 SQLite WAL + FTS5 v6 引擎、异步 `SessionStart` 漂移扫描、并发 Stdio MCP 服务、多轮主题切换自适应召回、隐式/显式反馈闭环、Manifest 校验同步与 `rtk` 感知快速 Hook。
 
 ## 核心特性（v6.0.0 新增）
 
 - **双域记忆隔离（Project + Global Toolchain）**：新增 `${DATA_DIR}/global.db`（`project_id="__global__"`）专门沉淀跨项目本机环境/工具链经验，禁绑仓库相对路径；`PreInvocation` 最多混入 1 条 `[GLOBAL | M-xxx]` 高置信卡片，严格隔离不同项目库。
-- **异步 `SessionStart` 扫描 & 并发 MCP 守护进程**：支持 `drift.session_sweep_mode="async"`（per-project `flock` + 防风暴 stamp 分离后台扫）；MCP 拆分为 `read_pool(4)` + 单写 `write_pool(1)` 与 `_STDOUT_LOCK`，消除重操作对轻量检索的 Head-of-Line 阻塞。
+- **异步 `SessionStart` 扫描 & 并发 MCP 守护进程**：默认 `drift.session_sweep_mode="async"`（per-project `flock` + 防风暴 stamp 分离后台扫，`SessionStart` 观测的是上一轮 sweep 的最终一致漂移状态）；MCP 拆分为 `read_pool(4)` + 单写 `write_pool(1)` 与 `_STDOUT_LOCK`，消除重操作对轻量检索的 Head-of-Line 阻塞。
 - **多轮主题切换自适应召回 & 闭环反馈**：`pre_invocation_fast.sh` + `hook_recall.py` 通过 `qhash_*` 与 Jaccard/冷却/上限控制在新话题出现时二次召回；新增 `memory_feedback` 表（显式 `useful`/`irrelevant`/`outdated` + `file_edit` 隐式采纳）。
 - **`search_aliases` 与紧凑卡片**：隐藏双语同义词仅参与 `core_tokens` 索引（权重 `1.6`），释放可见卡片 `880` 字符预算。
-- **MCP 工具面精简拆分 & 人类审批 `propose_pin`**：新增 `mutate` 与 `gc_ops`（保留 `maintain` 兼容别名）；Agent 可发起 `propose_pin` 提案，由人类终端 `review-pins` 决定是否 `pinned=1`。
+- **MCP 工具面精简拆分（6 正交工具）& 人类审批 `propose_pin`**：彻底移除已弃用 `maintain` 别名，MCP 仅暴露 `search`/`get`/`record`/`inspect`/`mutate`/`gc_ops`；Agent 可发起 `propose_pin` 提案，由人类终端 `review-pins` 决定是否 `pinned=1`。
 - **Manifest 驱动同步 & 无损回滚**：`install.py --sync-from <repo>` 生成 `MANIFEST.sha256` 并由 `doctor` 强校验；新增 `ag_memory_cli.py rollback --backup <pre-migrate-dir>`、`semantic-setup`；`dedup.py` 精细化 `numeric_signature` 并新增跨 `kind` 审计。
 - **详尽演进与验收设计**：参见 [docs/ARCHITECTURE_V6_PLAN.md](docs/ARCHITECTURE_V6_PLAN.md)。
 
@@ -36,7 +36,7 @@
   - `prepare_batch` 确认 pending WAL 后才插入租约（零 `NO_WORK` 假 `aborted`），支持多项目轮询；`_reclaim_single_project_locked` 立即自愈未过期已提交租约。
   - `v4 -> v5` 迁移在 `BEGIN IMMEDIATE` 内完成完整性与双 FTS5 校验后才提交 `user_version = 5`。
 - **Agent 友好 MCP v5 & 零裂脑安装**：
-  - `maintain` 去除废弃只读动作、新增 `archive`，`search`/`get`/`record` 同时支持 `workspace_path` 与 `project_id`，全量响应带 `trust="data-only"`，`get` 返回 `missing_ids`，支持 `resources/templates/list`、标准 JSON-RPC `-32700`/`-32600`/`-32602` 与 `HIT_BUFFER` 空闲定时刷盘。
+  - `inspect` / `mutate` / `gc_ops` 三权分离，`search`/`get`/`record` 同时支持 `workspace_path` 与 `project_id`，全量响应带 `trust="data-only"`，`get` 返回 `missing_ids`，支持 `resources/templates/list`、标准 JSON-RPC `-32700`/`-32600`/`-32602` 与 `HIT_BUFFER` 空闲定时刷盘。
   - `install.py` 新装初始化 `registry.db` 消除 `$PLUGIN_DATA` 裂脑，Sidecar 支持 `CRON_TZ=<IANA>`、`sandbox.read_only_paths` 与 `--data-dir`；CLI 支持 `doctor --fix`、`archive`、`record`、`gc-prune`、`resolve-conflict`、`reindex`、`reindex-vectors`。
 
 ## 文档导航

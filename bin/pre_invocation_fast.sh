@@ -11,32 +11,69 @@ input=$(cat 2>/dev/null) || {
 }
 
 if command -v jq >/dev/null 2>&1; then
-	is_first=$(printf '%s' "$input" | jq -r 'if (.invocationNum // 0) == 0 then "1" else "0" end' 2>/dev/null || printf '1')
-	if [ "$is_first" != "1" ]; then
-		# Short-circuit empty input, GC sidecar, or AGENT_API calls immediately
-		should_skip=$(printf '%s' "$input" | jq -r '
-			if (((.trajectorySource // "") | endswith("AGENT_API"))
+	# Single jq invocation using @base64 so multiline/tabbed lastUserInput is safe in POSIX /bin/sh
+	parsed_b64=$(printf '%s' "$input" | jq -r '
+		[
+			(if (.invocationNum // 0) == 0 then "1" else "0" end),
+			(if (((.trajectorySource // "") | endswith("AGENT_API"))
 				or (((.lastUserInput // "") | sub("^[[:space:]]+"; "")) | startswith("[AG-MEMORY-GC]"))
 				or (((.lastUserInput // "") | gsub("^[[:space:]]+|[[:space:]]+$"; "")) | length == 0))
-			then "1" else "0" end
-		' 2>/dev/null || printf '0')
-		if [ "$should_skip" = "1" ]; then
-			printf '{}\n'
-			exit 0
-		fi
-		# Short-circuit unchanged user prompt on follow-up invocations via qhash cache file
-		DATA_DIR="${AG_MEMORY_DIR:-${HOME:-}/.local/share/ag-memory}"
-		if [ -d "$DATA_DIR/locks" ] && command -v shasum >/dev/null 2>&1; then
-			conv_id=$(printf '%s' "$input" | jq -r '.conversationId // "unknown"' 2>/dev/null || printf 'unknown')
-			chash=$(printf '%s' "$conv_id" | shasum -a 256 | cut -c1-16)
-			qfile="$DATA_DIR/locks/qhash_${chash}"
-			if [ -f "$qfile" ]; then
-				trimmed_q=$(printf '%s' "$input" | jq -r '(.lastUserInput // "") | gsub("^[[:space:]]+|[[:space:]]+$"; "")' 2>/dev/null || printf '')
-				cur_qh=$(printf '%s' "$trimmed_q" | shasum -a 256 | cut -c1-24)
-				prev_qh=$(cat "$qfile" 2>/dev/null || printf '')
-				if [ -n "$cur_qh" ] && [ "$cur_qh" = "$prev_qh" ]; then
+			then "1" else "0" end),
+			(.conversationId // "unknown" | tostring),
+			((.lastUserInput // "") | gsub("^[[:space:]]+|[[:space:]]+$"; ""))
+		] | map(@base64) | join(" ")
+	' 2>/dev/null || printf '')
+	if [ -n "$parsed_b64" ]; then
+		IFS=' ' read -r f_first f_skip f_conv f_query <<EOF
+$parsed_b64
+EOF
+		if [ -n "$f_first" ] && [ -n "$f_skip" ] && [ -n "$f_conv" ] && [ -n "$f_query" ]; then
+			is_first=$(printf '%s' "$f_first" | base64 -d 2>/dev/null || printf '1')
+			should_skip=$(printf '%s' "$f_skip" | base64 -d 2>/dev/null || printf '0')
+			if [ "$is_first" != "1" ]; then
+				if [ "$should_skip" = "1" ]; then
 					printf '{}\n'
 					exit 0
+				fi
+				# Mirror lib/ag_memory/config.py resolve_data_dir() verbatim (ignoring unexpanded ${...})
+				_is_valid_dir() {
+					# shellcheck disable=SC2016
+					[ -n "$1" ] && case "$1" in *'${'*) return 1 ;; esac
+				}
+				DATA_DIR=""
+				if _is_valid_dir "${AG_MEMORY_DIR:-}"; then
+					DATA_DIR="$AG_MEMORY_DIR"
+				else
+					_xdg_dir=""
+					if _is_valid_dir "${XDG_DATA_HOME:-}"; then
+						_xdg_dir="${XDG_DATA_HOME}/ag-memory"
+					fi
+					_legacy_dir="${HOME:-}/.local/share/ag-memory"
+					if [ -n "$_xdg_dir" ] && [ -f "$_xdg_dir/registry.db" ]; then
+						DATA_DIR="$_xdg_dir"
+					elif [ -f "$_legacy_dir/registry.db" ]; then
+						DATA_DIR="$_legacy_dir"
+					elif _is_valid_dir "${PLUGIN_DATA:-}"; then
+						DATA_DIR="$PLUGIN_DATA"
+					elif [ -n "$_xdg_dir" ]; then
+						DATA_DIR="$_xdg_dir"
+					else
+						DATA_DIR="$_legacy_dir"
+					fi
+				fi
+				if [ -d "$DATA_DIR/locks" ] && command -v shasum >/dev/null 2>&1; then
+					conv_id=$(printf '%s' "$f_conv" | base64 -d 2>/dev/null || printf 'unknown')
+					trimmed_q=$(printf '%s' "$f_query" | base64 -d 2>/dev/null || printf '')
+					chash=$(printf '%s' "$conv_id" | shasum -a 256 | cut -c1-16)
+					qfile="$DATA_DIR/locks/qhash_${chash}"
+					if [ -f "$qfile" ]; then
+						cur_qh=$(printf '%s' "$trimmed_q" | shasum -a 256 | cut -c1-24)
+						prev_qh=$(cat "$qfile" 2>/dev/null || printf '')
+						if [ -n "$cur_qh" ] && [ "$cur_qh" = "$prev_qh" ]; then
+							printf '{}\n'
+							exit 0
+						fi
+					fi
 				fi
 			fi
 		fi

@@ -59,6 +59,7 @@ _GENERIC_CJK_BIGRAMS = {
     "执行",
 }
 _CJK_STOP_CHARS = set("是在和与或把被给从到这那个")
+_CJK_UNIGRAM_STOP_CHARS = _CJK_STOP_CHARS | set("里用对向也都很太更最中上下前后内外让并及于由以就还再又")
 _CJK_PARTICLE_SPLIT_RE = re.compile(r"[的了吗呢吧啊么]+")
 
 # Domain/tech identifiers moved out of hard stop-word drop into low-weight searchable tier (0.60)
@@ -204,7 +205,9 @@ def tokenize_dual(
             if not seg:
                 continue
             if len(seg) == 1:
-                w1 = 0.8 if for_index else (0.25 if seg in _CJK_STOP_CHARS or seg in extra_set else 1.1)
+                if not for_index and (seg in _CJK_UNIGRAM_STOP_CHARS or seg in extra_set):
+                    continue
+                w1 = 0.8 if for_index else 1.1
                 add_weight(weights, f"u_{seg}", w1)
                 continue
             for i in range(len(seg) - 1):

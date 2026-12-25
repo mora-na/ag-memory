@@ -1074,7 +1074,7 @@ class TestP0P1Evolution(unittest.TestCase):
                         "jsonrpc": "2.0",
                         "id": 2,
                         "method": "tools/call",
-                        "params": {"name": "maintain", "arguments": {"action": "update", "workspace_path": repo, "memory_id": m1["id"], "patch": {}}},
+                        "params": {"name": "mutate", "arguments": {"action": "update", "workspace_path": repo, "memory_id": m1["id"], "patch": {}}},
                     }
                 )
                 self.assertTrue(r_empty["result"]["isError"])
@@ -1083,7 +1083,7 @@ class TestP0P1Evolution(unittest.TestCase):
                         "jsonrpc": "2.0",
                         "id": 3,
                         "method": "tools/call",
-                        "params": {"name": "maintain", "arguments": {"action": "prepare_batch", "workspace_path": repo, "limit": 5}},
+                        "params": {"name": "gc_ops", "arguments": {"action": "prepare_batch", "workspace_path": repo, "limit": 5}},
                     }
                 )
                 lid = json.loads(r_prep["result"]["content"][0]["text"])["lease_id"]
@@ -1093,7 +1093,7 @@ class TestP0P1Evolution(unittest.TestCase):
                         "jsonrpc": "2.0",
                         "id": 4,
                         "method": "tools/call",
-                        "params": {"name": "maintain", "arguments": {"action": "renew_lease", "lease_id": lid, "extend_sec": 700}},
+                        "params": {"name": "gc_ops", "arguments": {"action": "renew_lease", "lease_id": lid, "extend_sec": 700}},
                     }
                 )
                 self.assertEqual(json.loads(r_ren["result"]["content"][0]["text"])["status"], "renewed")
@@ -1102,7 +1102,7 @@ class TestP0P1Evolution(unittest.TestCase):
                         "jsonrpc": "2.0",
                         "id": 5,
                         "method": "tools/call",
-                        "params": {"name": "maintain", "arguments": {"action": "release_lease", "lease_id": lid}},
+                        "params": {"name": "gc_ops", "arguments": {"action": "release_lease", "lease_id": lid}},
                     }
                 )
                 self.assertEqual(json.loads(r_rel["result"]["content"][0]["text"])["status"], "released")

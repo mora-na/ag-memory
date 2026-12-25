@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from typing import Any
 
 from . import SCHEMA_VERSION
 from .db import make_memory_id, open_proj_ro, open_proj_rw
+from .git_ctx import is_valid_git_sha
 from .schema import drop_pin_triggers, restore_pin_triggers
 from .scrub import gitleaks_clean, scrub_text
 from .telemetry import log_event
@@ -204,9 +206,15 @@ def import_memories_impl(
         raw_chash = str(raw.get("content_hash") or "").strip()
         eff_chash = raw_chash if (raw_chash and len(raw_chash) <= 64) else _content_hash(kind, title, summary)
         hits_raw = raw.get("hits") if isinstance(raw.get("hits"), dict) else {}
+        raw_cand_id = str(raw.get("id") or "").strip()
+        cand_id = raw_cand_id if re.match(r"^M-[A-Za-z0-9_-]{1,30}$", raw_cand_id) else ""
+        raw_base_sha = raw.get("base_sha")
+        raw_ver_sha = raw.get("verified_sha")
+        safe_base_sha = raw_base_sha.strip() if is_valid_git_sha(raw_base_sha) else None
+        safe_ver_sha = raw_ver_sha.strip() if is_valid_git_sha(raw_ver_sha) else None
         prepared.append(
             {
-                "cand_id": str(raw.get("id") or "").strip(),
+                "cand_id": cand_id,
                 "kind": kind,
                 "layer": layer,
                 "status": st,
@@ -223,8 +231,8 @@ def import_memories_impl(
                 "symbols": symbols,
                 "tags": tags,
                 "scope_branch": branch_val,
-                "base_sha": raw.get("base_sha"),
-                "verified_sha": raw.get("verified_sha"),
+                "base_sha": safe_base_sha,
+                "verified_sha": safe_ver_sha,
                 "supersedes_id": str(raw.get("supersedes_id") or "").strip() or None,
                 "content_hash": eff_chash,
                 "created_at": int(raw.get("created_at") or 0),

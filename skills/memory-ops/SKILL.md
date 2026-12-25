@@ -8,7 +8,7 @@ description: >-
   archive obsolete memories, or inspect ag-memory usage/logs.
 ---
 
-# Project Memory Operations (`memory-ops` — v6.0.0)
+# Project Memory Operations (`memory-ops` — v6.1.0)
 
 1. **Inspect, Audit & Tier-0 Sweep**:
    - Call `ag-memory_store` `inspect(action="status", workspace_path="<repo>")` (read-only; reports `expired_backups`, `drifted_memories`, `drifted_since_zero`, `stale_drift_count`, `pathless_review_count`, and `empty_body_count`).
@@ -25,7 +25,7 @@ description: >-
 3. **Tier-2 Conflict, Stale-Drift, Pathless Review & Pin Proposal Arbitration (`pro` / `inherit`)**:
    - Call `inspect(action="list_conflicts", workspace_path="<repo>", include_review=True)` or `inspect(action="audit", workspace_path="<repo>")`.
    - Apply `mutate(action="resolve_conflict", conflict_id="M-..."|"DRIFT-M-..."|"REVIEW-M-...", resolution_action="dismiss"|"relocate_scope"|"supersede", resolution=...)`.
-   - Use `mutate(action="update", memory_id="M-...", patch={...})` for incremental edits (`append_body`, `search_aliases`, `verify_ok`), `mutate(action="feedback", memory_id="M-...", verdict="useful"|"irrelevant"|"outdated")` for closed-loop ranking, `mutate(action="propose_pin", memory_id="M-...", reason="...")` to queue human pin review (`review-pins`), and `mutate(action="archive", memory_id="M-...", ...)` to retire obsolete entries (`maintain` remains a deprecated alias).
+   - Use `mutate(action="update", memory_id="M-...", patch={...})` for incremental edits (`append_body`, `search_aliases`, `verify_ok`), `mutate(action="feedback", memory_id="M-...", verdict="useful"|"irrelevant"|"outdated")` for closed-loop ranking, `mutate(action="propose_pin", memory_id="M-...", reason="...")` to queue human pin review (`review-pins`), and `mutate(action="archive", memory_id="M-...", ...)` to retire obsolete entries.
 4. **Recall, Stats, Logs & CLI Administration**:
    - Expand `M-*` (with `global.db` fallback) or `WAL-*` staging IDs via `get(ids=[...], workspace_path|project_id|scope="global", conversation_id=...)`.
-   - Run `python3 -B "${PLUGIN_ROOT}/bin/ag_memory_cli.py" doctor [--fix]` (verifies `MANIFEST.sha256`, `global.db`, and `gate_mirror`), `review-pins`, `semantic-setup --provider ollama --model bge-m3 [--apply --backfill]`, `rollback --backup <pre-migrate-dir>`, `audit`, `reindex`, `reindex-vectors`, `gc-prune`, `export`, or `import --restore-pinned` from your terminal.
+   - Run `python3 -B ~/.gemini/config/plugins/ag-memory/bin/ag_memory_cli.py doctor [--fix]` (verifies `MANIFEST.sha256`, `global.db`, and `gate_mirror`), `review-pins`, `semantic-setup --provider ollama --model bge-m3 [--apply --backfill]`, `rollback --backup <pre-migrate-dir>`, `audit`, `reindex`, `reindex-vectors`, `gc-prune`, `export`, or `import --restore-pinned` from your terminal.
