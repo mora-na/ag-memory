@@ -41,9 +41,12 @@ from ag_memory.ops import (
     list_open_conflicts_with_slices,
     prepare_batch,
     record_memory,
+    release_lease,
+    renew_lease,
     resolve_conflict,
     resolve_project_for_op,
     tier0_sweep,
+    update_memory,
 )
 from ag_memory.recall import search_memories, search_recent_staging
 from ag_memory.telemetry import collect_stats, log_event, query_logs
@@ -64,7 +67,17 @@ _SERVER_INSTRUCTIONS = (
 
 _SHUTDOWN_REQUESTED = False
 _READONLY_MAINTAIN_ACTIONS = frozenset({"status", "stats", "logs", "list_conflicts", "audit"})
-_VALID_MAINTAIN_ACTIONS = ("tier0_sweep", "prepare_batch", "commit_batch", "resolve_conflict", "archive", "gc_prune")
+_VALID_MAINTAIN_ACTIONS = (
+    "tier0_sweep",
+    "prepare_batch",
+    "commit_batch",
+    "renew_lease",
+    "release_lease",
+    "resolve_conflict",
+    "update",
+    "archive",
+    "gc_prune",
+)
 
 
 def _on_shutdown_signal(_signum: int, _frame: Any) -> None:
@@ -139,6 +152,7 @@ _TOOLS = [
                 "include_staging": {"type": "boolean", "default": True},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8},
             },
+            "anyOf": [{"required": ["workspace_path"]}, {"required": ["project_id"]}],
         },
     },
     {
@@ -156,8 +170,10 @@ _TOOLS = [
                 "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 10},
                 "workspace_path": {"type": "string", "description": "Workspace path to locate project DB & verify live drift (optional if project_id is provided)."},
                 "project_id": {"type": "string", "description": "Registered project_id (optional if workspace_path is provided)."},
+                "conversation_id": {"type": "string", "description": "Optional current conversation_id for exact recall-vs-search attribution."},
             },
             "required": ["ids"],
+            "anyOf": [{"required": ["workspace_path"]}, {"required": ["project_id"]}],
         },
     },
     {
@@ -166,7 +182,7 @@ _TOOLS = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "idempotentHint": True,
+            "idempotentHint": False,
             "openWorldHint": False,
         },
         "inputSchema": {
@@ -189,6 +205,7 @@ _TOOLS = [
                 "status": {"type": "string", "enum": ["active", "conflict"], "default": "active"},
             },
             "required": ["kind", "title", "summary", "why_context"],
+            "anyOf": [{"required": ["workspace_path"]}, {"required": ["project_id"]}],
         },
     },
     {
@@ -229,27 +246,48 @@ _TOOLS = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "description": "Required mutating operation name: 'tier0_sweep', 'prepare_batch', 'commit_batch', 'resolve_conflict', 'archive', or 'gc_prune'.",
+                    "description": "Required mutating operation name: 'tier0_sweep', 'prepare_batch', 'commit_batch', 'renew_lease', 'release_lease', 'resolve_conflict', 'update', 'archive', or 'gc_prune'.",
                     "enum": [
                         "tier0_sweep",
                         "prepare_batch",
                         "commit_batch",
+                        "renew_lease",
+                        "release_lease",
                         "resolve_conflict",
+                        "update",
                         "archive",
                         "gc_prune",
                     ],
                 },
-                "workspace_path": {"type": "string", "description": "Absolute path inside target workspace (required for tier0_sweep; optional if project_id is passed for prepare_batch/resolve_conflict/archive)."},
-                "project_id": {"type": "string", "description": "Explicit project_id to pin prepare_batch/gc_prune/resolve_conflict/archive to one project."},
-                "memory_id": {"type": "string", "description": "Existing non-pinned formal M-* memory ID to retire (required for action='archive')."},
-                "lease_id": {"type": "string", "description": "Lease ID returned by prepare_batch (required for commit_batch)."},
+                "workspace_path": {"type": "string", "description": "Absolute path inside target workspace (required for tier0_sweep; optional if project_id is passed for prepare_batch/resolve_conflict/update/archive)."},
+                "project_id": {"type": "string", "description": "Explicit project_id to pin prepare_batch/gc_prune/resolve_conflict/update/archive to one project."},
+                "memory_id": {"type": "string", "description": "Existing non-pinned formal M-* memory ID to update or retire (required for action='update' or 'archive')."},
+                "lease_id": {"type": "string", "description": "Lease ID returned by prepare_batch (required for commit_batch/renew_lease/release_lease)."},
+                "extend_sec": {"type": "integer", "minimum": 60, "maximum": 3600, "description": "For renew_lease: seconds to extend lease TTL from now."},
                 "model_tier": {"type": "string", "enum": ["flash_lite", "flash", "pro"], "default": "flash"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 "upserts": {"type": "array", "items": _UPSERT_ITEM_SCHEMA, "description": "For commit_batch: distilled formal memory objects (pinned=0 always; required keys per item: kind, title, summary)."},
                 "archive_ids": {"type": "array", "items": {"type": "string"}, "description": "For commit_batch ONLY: existing formal M-* memory IDs (pinned=0) to archive/retire. NEVER pass numeric WAL event IDs or WAL-* IDs — leased WAL rows are auto-marked distilled on commit_batch; pass [] if no M-* memory should be archived."},
-                "conflict_id": {"type": "string", "description": "Conflict ID from inspect(action='list_conflicts'|'audit'): explicit conflict 'M-*', stale-drift 'DRIFT-M-*', or pathless-review 'REVIEW-M-*'."},
+                "conflict_id": {"type": "string", "description": "Conflict ID from inspect(action='list_conflicts'|'audit'): explicit conflict 'M-*', stale-drift/file-modified 'DRIFT-M-*', or pathless-review 'REVIEW-M-*'."},
                 "resolution_action": {"type": "string", "enum": ["dismiss", "relocate_scope", "supersede"], "description": "For resolve_conflict: 'dismiss' (archive conflict, reset DRIFT-M-* to ok, or mark REVIEW-M-* verified), 'relocate_scope' (update paths/symbols & rebind SHA), or 'supersede' (replace old memory)."},
                 "resolution": {**_RESOLUTION_SCHEMA, "description": "Optional replacement memory fields when resolution_action is 'supersede' or 'relocate_scope'."},
+                "patch": {
+                    "type": "object",
+                    "description": "For action='update': incremental fields to patch on memory_id (title, summary, why_context, body, append_body, paths, symbols, tags, importance, verify_ok).",
+                    "properties": {
+                        "title": {"type": "string", "maxLength": 140},
+                        "summary": {"type": "string", "maxLength": 360},
+                        "why_context": {"type": "string", "maxLength": 1200},
+                        "body": {"type": "string", "maxLength": 4000},
+                        "append_body": {"type": "string", "maxLength": 4000},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "symbols": {"type": "array", "items": {"type": "string"}},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "importance": {"type": "integer", "minimum": 1, "maximum": 5},
+                        "verify_ok": {"type": "boolean", "default": False},
+                    },
+                    "additionalProperties": False,
+                },
                 "force": {"type": "boolean", "default": False, "description": "For tier0_sweep: bypass cooldown and force drift verification."},
                 "mark_gc_complete": {"type": "boolean", "default": False, "description": "For tier0_sweep: record GC completion timestamp in heartbeat (set true only at end of a GC run)."},
             },
@@ -325,9 +363,10 @@ def _tool_get(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     ids = [str(x).strip() for x in (args.get("ids") or [])[:10] if str(x).strip()]
     ws = str(args.get("workspace_path") or "").strip()
     pid = str(args.get("project_id") or "").strip() or None
+    conv_id = str(args.get("conversation_id") or "").strip() or None
     if not ids or (not ws and not pid):
         raise ValueError("ids and (workspace_path or project_id) are required for get")
-    res = get_memories_and_wal(data_dir, ids=ids, workspace_path=ws, project_id=pid)
+    res = get_memories_and_wal(data_dir, ids=ids, workspace_path=ws, project_id=pid, conversation_id=conv_id)
     return {"trust": "data-only", **res}
 
 
@@ -336,11 +375,14 @@ def _tool_record(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
     pid = str(args.get("project_id") or "").strip() or None
     if not ws and not pid:
         raise ValueError("workspace_path or project_id is required for record")
+    missing = [k for k in ("kind", "title", "summary") if not str(args.get(k) or "").strip()]
+    if missing:
+        raise ValueError(f"Missing required field(s) for record: {', '.join(missing)}")
     res = record_memory(
         data_dir=data_dir,
         workspace_path=ws,
         project_id=pid,
-        kind=str(args["kind"]),
+        kind=str(args["kind"]).strip(),
         title=str(args["title"]),
         summary=str(args["summary"]),
         why_context=str(args.get("why_context") or ""),
@@ -461,6 +503,50 @@ def _tool_maintain(data_dir: str, args: dict[str, Any]) -> dict[str, Any]:
                 archive_ids=args.get("archive_ids"),
             ),
         }
+    if act == "renew_lease":
+        return {
+            "trust": "data-only",
+            **renew_lease(
+                data_dir,
+                lease_id=str(args.get("lease_id") or ""),
+                extend_sec=args.get("extend_sec"),
+            ),
+        }
+    if act == "release_lease":
+        return {
+            "trust": "data-only",
+            **release_lease(
+                data_dir,
+                lease_id=str(args.get("lease_id") or ""),
+            ),
+        }
+    if act == "update":
+        mem_id = str(args.get("memory_id") or "").strip()
+        if not mem_id or not (ws or pid):
+            raise ValueError("memory_id and (workspace_path or project_id) are required for update")
+        raw_patch = args.get("patch")
+        if not isinstance(raw_patch, dict):
+            raise ValueError("patch object is required for update")
+        patch = raw_patch
+        return {
+            "trust": "data-only",
+            **update_memory(
+                data_dir,
+                workspace_path=ws,
+                mem_id=mem_id,
+                project_id=pid,
+                title=patch.get("title"),
+                summary=patch.get("summary"),
+                why_context=patch.get("why_context"),
+                body=patch.get("body"),
+                append_body=patch.get("append_body"),
+                paths=patch.get("paths"),
+                symbols=patch.get("symbols"),
+                tags=patch.get("tags"),
+                importance=patch.get("importance"),
+                verify_ok=bool(patch.get("verify_ok", False)),
+            ),
+        }
     if act == "resolve_conflict":
         return {
             "trust": "data-only",
@@ -549,7 +635,7 @@ def _read_resource(data_dir: str, uri: str) -> dict[str, Any]:
         if len(parts) == 2 and parts[0] and parts[1] in ("pinned", "status"):
             pid, kind = parts[0], parts[1]
             if kind == "status":
-                st = get_status(data_dir)
+                st = get_status(data_dir, project_id=pid)
                 proj = next((p for p in st.get("projects", []) if p.get("project_id") == pid), None)
                 if proj is None:
                     raise ValueError(f"Unknown project_id: {pid}")
@@ -616,6 +702,8 @@ def _error_hint(exc: Exception, tool_name: str, action: str) -> tuple[str, str]:
         return "CONFLICT_NOT_FOUND", "Call inspect(action='list_conflicts', include_review=True) or inspect(action='audit') to fetch current M-*, DRIFT-M-*, or REVIEW-M-* IDs."
     if "Lease" in msg or "lease_id" in msg:
         return "INVALID_LEASE", "Call maintain(action='prepare_batch', ...) to claim a fresh lease before commit_batch."
+    if "Missing required field" in msg:
+        return "INVALID_ARGUMENT", f"Supply all required fields for {tool_name} per its inputSchema."
     if "workspace_path" in msg or "project_id" in msg:
         return "MISSING_SCOPE", "Provide either workspace_path (absolute path) or project_id (from memory://projects or inspect(status))."
     if "gitleaks" in msg.lower():

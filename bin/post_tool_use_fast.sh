@@ -13,21 +13,45 @@ input=$(cat 2>/dev/null) || {
 
 if command -v jq >/dev/null 2>&1; then
 	if printf '%s' "$input" | jq -e '
-		(.error // "") == ""
-		and (.stderr // "") == ""
-		and ((.toolResult.stderr // "") == "")
-		and (.toolCall.name // "") == "run_command"
-		and ((.toolCall.args.CommandLine // "") | type == "string")
-		and (
-			(.toolCall.args.CommandLine | sub("^[[:space:]]*(/opt/homebrew/bin/)?rtk[[:space:]]+((bypass|proxy)[[:space:]]+)?"; "") | sub("^[[:space:]]+"; "")) as $cmd
-			| (
-				(
-					($cmd | test("^(ls|pwd|cat|head|tail|rg|fd|wc|grep|read|diff|json)([[:space:]]+[^|&;<>`$\n()]+)?[[:space:]]*$"))
-					and ($cmd | test("(^|[[:space:]])(--pre|--pre-glob|--exec|--exec-batch|-x|-X)([=[:space:]]|$)") | not)
-				)
-				or (
-					($cmd | test("^git([[:space:]]+-C[[:space:]]+[^[:space:]|&;<>`$\n()]+)?[[:space:]]+(status|diff|log|show|rev-parse)([[:space:]]+[^|&;<>`$\n()]+)?[[:space:]]*$"))
-					and ($cmd | test("(^|[[:space:]])(--output|--ext-diff)([=[:space:]]|$)") | not)
+		(
+			((.trajectorySource // "") | endswith("AGENT_API"))
+			or (((.lastUserInput // "") | sub("^[[:space:]]+"; "")) | startswith("[AG-MEMORY-GC]"))
+		)
+		or (
+			(.error // "") == ""
+			and (.stderr // "") == ""
+			and ((.toolResult.stderr // "") == "")
+			and (.toolCall.name // "") == "run_command"
+			and ((.toolCall.args.CommandLine // "") | type == "string")
+			and (
+				(.toolCall.args.CommandLine) as $raw
+				| (($raw | test("\\|\\||[&;<>`$\n()]")) | not)
+				and (
+					($raw | split("|")) as $stages
+					| ($stages | length >= 1)
+					and (
+						$stages | all(
+							(sub("^[[:space:]]*(/opt/homebrew/bin/)?rtk[[:space:]]+((bypass|proxy)[[:space:]]+)?"; "") | sub("^[[:space:]]+"; "") | sub("[[:space:]]+$"; "")) as $cmd
+							| ($cmd | length > 0)
+							and (
+								(
+									($cmd | test("^(ls|pwd|cat|head|tail|wc|grep|read|diff|json|uniq|cut|tr|jq)([[:space:]]+[^|&;<>`$\n()]+)?$"))
+								)
+								or (
+									($cmd | test("^(rg|fd)([[:space:]]+[^|&;<>`$\n()]+)?$"))
+									and ($cmd | test("(^|[[:space:]])(--pre|--pre-glob|--exec|--exec-batch|-[A-Za-z]*[xX])") | not)
+								)
+								or (
+									($cmd | test("^sort([[:space:]]+[^|&;<>`$\n()]+)?$"))
+									and ($cmd | test("(^|[[:space:]])(--output|--compress-program|-[A-Za-z]*o)") | not)
+								)
+								or (
+									($cmd | test("^git([[:space:]]+-C[[:space:]]+[^[:space:]|&;<>`$\n()]+)?[[:space:]]+(status|diff|log|show|rev-parse|ls-files)([[:space:]]+[^|&;<>`$\n()]+)?$"))
+									and ($cmd | test("(^|[[:space:]])(--output|--ext-diff)([=[:space:]]|$)") | not)
+								)
+							)
+						)
+					)
 				)
 			)
 		)

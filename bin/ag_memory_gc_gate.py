@@ -136,6 +136,9 @@ def _read_heartbeat(data_dir: str) -> dict[str, Any]:
         "next_retry_at": 0,
         "tier2_backlog": None,
         "tier2_backlog_at": 0,
+        "last_gc_complete_at": 0,
+        "last_gc_complete_iso": "",
+        "last_gc_project_id": "",
     }
     if not os.path.isfile(hb_path):
         return defaults
@@ -157,6 +160,9 @@ def _read_heartbeat(data_dir: str) -> dict[str, Any]:
             "next_retry_at": int(obj.get("next_retry_at") or 0),
             "tier2_backlog": t2_clean,
             "tier2_backlog_at": int(obj.get("tier2_backlog_at") or 0),
+            "last_gc_complete_at": int(obj.get("last_gc_complete_at") or 0),
+            "last_gc_complete_iso": str(obj.get("last_gc_complete_iso") or ""),
+            "last_gc_project_id": str(obj.get("last_gc_project_id") or ""),
         }
     except (OSError, ValueError, TypeError):
         return defaults
@@ -178,6 +184,9 @@ def _write_heartbeat(
     gate_reason: str,
     tier2_backlog: dict[str, int] | None = None,
     tier2_backlog_at: int = 0,
+    last_gc_complete_at: int = 0,
+    last_gc_complete_iso: str = "",
+    last_gc_project_id: str = "",
 ) -> None:
     hb_path = os.path.join(data_dir, "gc_heartbeat.json")
     payload: dict[str, Any] = {
@@ -199,6 +208,12 @@ def _write_heartbeat(
         payload["tier2_backlog"] = tier2_backlog
         if tier2_backlog_at > 0:
             payload["tier2_backlog_at"] = int(tier2_backlog_at)
+    if last_gc_complete_at > 0:
+        payload["last_gc_complete_at"] = int(last_gc_complete_at)
+        if last_gc_complete_iso:
+            payload["last_gc_complete_iso"] = last_gc_complete_iso
+        if last_gc_project_id:
+            payload["last_gc_project_id"] = last_gc_project_id
     write_file_atomic_secure(hb_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", 0o600)
 
 
@@ -412,16 +427,29 @@ def _evaluate_previous_spawn(
     last_eval = int(hb["last_evaluated_spawn_at"])
     failures = int(hb["consecutive_failures"])
     next_retry_at = int(hb["next_retry_at"])
+    last_gc_complete_at = int(hb.get("last_gc_complete_at") or 0)
 
     if last_spawn_at <= 0 or last_spawn_at <= last_eval:
+        if failures > 0:
+            ref_ts = max(last_eval, last_spawn_at)
+            if last_gc_complete_at > ref_ts:
+                return 0, 0, max(ref_ts, last_gc_complete_at)
+            late_row = reg.execute(
+                "SELECT MAX(committed_at) AS max_ca FROM gc_leases WHERE committed_at IS NOT NULL AND committed_at > 0 AND committed_at > ?",
+                (max(0, ref_ts - 2),),
+            ).fetchone()
+            max_ca = int(late_row["max_ca"] or 0) if late_row else 0
+            if max_ca > 0:
+                return 0, 0, max(ref_ts, max_ca)
         return failures, next_retry_at, last_eval
 
     rows = reg.execute(
         """
         SELECT committed_at, expires_at, claimed_at FROM gc_leases
         WHERE CASE WHEN claimed_at > 0 THEN claimed_at ELSE MAX(0, expires_at - ?) END >= ?
+           OR (committed_at IS NOT NULL AND committed_at >= ?)
         """,
-        (lease_ttl_sec, max(0, last_spawn_at - 2)),
+        (lease_ttl_sec, max(0, last_spawn_at - 2), max(0, last_spawn_at - 2)),
     ).fetchall()
     committed = 0
     aborted = 0
@@ -440,6 +468,8 @@ def _evaluate_previous_spawn(
 
     if committed > 0:
         return 0, 0, last_spawn_at
+    if aborted == 0 and last_gc_complete_at >= max(0, last_spawn_at - 2):
+        return 0, 0, max(last_spawn_at, last_gc_complete_at)
     if aborted > 0 and active == 0:
         failures += 1
         next_retry_at = now + _backoff_seconds(failures, backoff_minutes)
@@ -472,6 +502,14 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
     pruned = False
     tier2_backlog: dict[str, int] | None = hb.get("tier2_backlog")
     tier2_backlog_at = int(hb.get("tier2_backlog_at") or 0)
+    last_gc_complete_at = int(hb.get("last_gc_complete_at") or 0)
+    last_gc_complete_iso = str(hb.get("last_gc_complete_iso") or "")
+    last_gc_project_id = str(hb.get("last_gc_project_id") or "")
+    hb_extra = {
+        "last_gc_complete_at": last_gc_complete_at,
+        "last_gc_complete_iso": last_gc_complete_iso,
+        "last_gc_project_id": last_gc_project_id,
+    }
 
     if now - last_prune_at >= 86400:
         pr = gc_prune(data_dir)
@@ -633,6 +671,7 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
             gate_reason=gate_reason,
             tier2_backlog=tier2_backlog,
             tier2_backlog_at=tier2_backlog_at,
+            **hb_extra,
         )
         log_event(
             data_dir,
@@ -699,6 +738,7 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
             gate_reason="spawn_timeout",
             tier2_backlog=tier2_backlog,
             tier2_backlog_at=tier2_backlog_at,
+            **hb_extra,
         )
         log_event(
             data_dir,
@@ -730,6 +770,7 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
             gate_reason="spawn_error",
             tier2_backlog=tier2_backlog,
             tier2_backlog_at=tier2_backlog_at,
+            **hb_extra,
         )
         log_event(
             data_dir,
@@ -762,6 +803,7 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
             gate_reason="spawn_failed",
             tier2_backlog=tier2_backlog,
             tier2_backlog_at=tier2_backlog_at,
+            **hb_extra,
         )
         log_event(
             data_dir,

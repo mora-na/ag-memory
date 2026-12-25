@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import re
 import sqlite3
-from typing import Any
+from typing import Any, NamedTuple
 
 _CANON_STRIP_RE = re.compile(r"[\s\-_/.,:;!?()\[\]{}'\"`~|\\/，。！？、；：（）【】《》“”‘’]+")
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -125,6 +126,86 @@ def _safe_json_str_list(raw: Any) -> list[str]:
         return []
 
 
+class _DedupFeatures(NamedTuple):
+    canon_title: str
+    canon_summary: str
+    title_toks: frozenset[str]
+    comb_toks: frozenset[str]
+    nums: frozenset[str]
+    syms_lower: frozenset[str]
+
+
+def _extract_features(title: str, summary: str, symbols: list[str]) -> _DedupFeatures:
+    ct = canonical_text(title)
+    cs = canonical_text(summary)
+    comb = f"{title} {summary}"
+    return _DedupFeatures(
+        canon_title=ct,
+        canon_summary=cs,
+        title_toks=frozenset(dedup_tokens(title)),
+        comb_toks=frozenset(dedup_tokens(comb)),
+        nums=frozenset(numeric_signature(comb)),
+        syms_lower=frozenset(s.lower() for s in symbols if s),
+    )
+
+
+def _jaccard_frozensets(a: frozenset[str], b: frozenset[str]) -> float:
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    inter = len(a & b)
+    if inter == 0:
+        return 0.0
+    union = len(a) + len(b) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _pair_similarity_features(
+    fa: _DedupFeatures,
+    fb: _DedupFeatures,
+    *,
+    similarity_threshold: float,
+    title_threshold: float,
+    enforce_numeric_guard: bool = True,
+) -> tuple[bool, float, float]:
+    """Compare pre-extracted dedup features with numeric/version and symbol safety guards."""
+    if fa.canon_title and fa.canon_title == fb.canon_title and fa.canon_summary and fa.canon_summary == fb.canon_summary:
+        return True, 1.0, 1.0
+
+    len_a = len(fa.comb_toks)
+    len_b = len(fb.comb_toks)
+    if min(len_a, len_b) < 4:
+        return False, 0.0, 0.0
+
+    if enforce_numeric_guard and fa.nums != fb.nums and (fa.nums or fb.nums):
+        return False, 0.0, 0.0
+
+    # Upper-bound length pruning: max possible Jaccard is min(|A|,|B|)/max(|A|,|B|)
+    max_possible_comb = min(len_a, len_b) / max(len_a, len_b)
+    if max_possible_comb < 0.55 and fa.canon_title != fb.canon_title:
+        t_len_a = len(fa.title_toks)
+        t_len_b = len(fb.title_toks)
+        if not t_len_a or not t_len_b or (min(t_len_a, t_len_b) / max(t_len_a, t_len_b)) < title_threshold:
+            return False, 0.0, 0.0
+
+    comb_sim = _jaccard_frozensets(fa.comb_toks, fb.comb_toks)
+    if fa.canon_title and fa.canon_title == fb.canon_title:
+        title_sim = 1.0
+    else:
+        title_sim = _jaccard_frozensets(fa.title_toks, fb.title_toks)
+
+    if comb_sim < 0.55 and title_sim < title_threshold:
+        return False, comb_sim, title_sim
+
+    # Prevent merging distinct symbol gotchas sharing a templated title/summary
+    if fa.syms_lower and fb.syms_lower and not (fa.syms_lower & fb.syms_lower) and comb_sim < 0.88:
+        return False, comb_sim, title_sim
+
+    matched = comb_sim >= similarity_threshold or (title_sim >= title_threshold and comb_sim >= 0.62)
+    return matched, comb_sim, title_sim
+
+
 def _pair_similarity(
     title_a: str,
     summary_a: str,
@@ -138,38 +219,13 @@ def _pair_similarity(
     enforce_numeric_guard: bool = True,
 ) -> tuple[bool, float, float]:
     """Return (is_match, combined_sim, title_sim) with numeric/version and symbol safety guards."""
-    ca_t, cb_t = canonical_text(title_a), canonical_text(title_b)
-    ca_s, cb_s = canonical_text(summary_a), canonical_text(summary_b)
-    if ca_t and ca_t == cb_t and ca_s and ca_s == cb_s:
-        return True, 1.0, 1.0
-
-    comb_a = f"{title_a} {summary_a}"
-    comb_b = f"{title_b} {summary_b}"
-    toks_a = dedup_tokens(comb_a)
-    toks_b = dedup_tokens(comb_b)
-    if min(len(toks_a), len(toks_b)) < 4:
-        return False, 0.0, 0.0
-
-    if enforce_numeric_guard:
-        nums_a = numeric_signature(comb_a)
-        nums_b = numeric_signature(comb_b)
-        if nums_a != nums_b and (nums_a or nums_b):
-            return False, 0.0, 0.0
-
-    title_sim = text_similarity(title_a, title_b)
-    comb_sim = jaccard_similarity(toks_a, toks_b)
-    if comb_sim < 0.55 and title_sim < title_threshold:
-        return False, comb_sim, title_sim
-
-    # Prevent merging distinct symbol gotchas sharing a templated title/summary
-    if symbols_a and symbols_b:
-        sa = {s.lower() for s in symbols_a}
-        sb = {s.lower() for s in symbols_b}
-        if not (sa & sb) and comb_sim < 0.88:
-            return False, comb_sim, title_sim
-
-    matched = comb_sim >= similarity_threshold or (title_sim >= title_threshold and comb_sim >= 0.62)
-    return matched, comb_sim, title_sim
+    return _pair_similarity_features(
+        _extract_features(title_a, summary_a, symbols_a),
+        _extract_features(title_b, summary_b, symbols_b),
+        similarity_threshold=similarity_threshold,
+        title_threshold=title_threshold,
+        enforce_numeric_guard=enforce_numeric_guard,
+    )
 
 
 def find_best_near_duplicate(
@@ -184,15 +240,15 @@ def find_best_near_duplicate(
     similarity_threshold: float = 0.78,
     title_threshold: float = 0.85,
 ) -> dict[str, Any] | None:
-    """Find the strongest active non-pinned near-duplicate candidate in the same (project, scope_branch, kind)."""
+    """Find the strongest active near-duplicate candidate (including pinned=1) in (project, scope_branch, kind)."""
     rows = con.execute(
         """
         SELECT id, layer, kind, status, pinned, drift_status, drifted_since, importance, confidence,
                title, summary, why_context, body, paths_json, symbols_json, tags_json, content_hash
         FROM memories
-        WHERE project_id = ? AND scope_branch = ? AND kind = ? AND status = 'active' AND pinned = 0
-        ORDER BY updated_at DESC
-        LIMIT 80
+        WHERE project_id = ? AND scope_branch = ? AND kind = ? AND status = 'active'
+        ORDER BY pinned DESC, updated_at DESC
+        LIMIT 1000
         """,
         (project_id, scope_branch, kind),
     ).fetchall()
@@ -200,29 +256,31 @@ def find_best_near_duplicate(
         return None
 
     in_syms = [str(s).strip() for s in (symbols or []) if str(s).strip()]
+    feat_in = _extract_features(title, summary, in_syms)
     best: dict[str, Any] | None = None
-    best_score = -1.0
+    best_rank: tuple[int, float] = (-1, -1.0)
     for r in rows:
         old_syms = _safe_json_str_list(r["symbols_json"])
-        is_match, comb_sim, title_sim = _pair_similarity(
-            title,
-            summary,
-            in_syms,
-            str(r["title"]),
-            str(r["summary"]),
-            old_syms,
+        feat_old = _extract_features(str(r["title"]), str(r["summary"]), old_syms)
+        is_match, comb_sim, title_sim = _pair_similarity_features(
+            feat_in,
+            feat_old,
             similarity_threshold=similarity_threshold,
             title_threshold=title_threshold,
             enforce_numeric_guard=True,
         )
-        if is_match and comb_sim > best_score:
-            best_score = comb_sim
-            best = {
-                "row": r,
-                "id": str(r["id"]),
-                "similarity": round(comb_sim, 4),
-                "title_similarity": round(title_sim, 4),
-            }
+        if is_match:
+            # Prefer pinned redline match so duplicate non-pinned copies are never inserted alongside pinned rules
+            rank = (1 if int(r["pinned"]) == 1 else 0, comb_sim)
+            if rank > best_rank:
+                best_rank = rank
+                best = {
+                    "row": r,
+                    "id": str(r["id"]),
+                    "pinned": int(r["pinned"]),
+                    "similarity": round(comb_sim, 4),
+                    "title_similarity": round(title_sim, 4),
+                }
     return best
 
 
@@ -234,7 +292,7 @@ def find_near_duplicates_in_project(
     title_threshold: float = 0.80,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """Scan active memories in a project to surface near-duplicate pairs for Tier-2 audit."""
+    """Scan active memories in a project using O(N) feature precomputation + inverted token index."""
     rows = list(
         con.execute(
             """
@@ -242,48 +300,83 @@ def find_near_duplicates_in_project(
             FROM memories
             WHERE project_id = ? AND status = 'active'
             ORDER BY updated_at DESC
-            LIMIT 200
+            LIMIT 400
             """,
             (project_id,),
         ).fetchall()
     )
+    if len(rows) < 2:
+        return []
+
+    groups: dict[tuple[str, str], list[tuple[sqlite3.Row, _DedupFeatures]]] = collections.defaultdict(list)
+    for r in rows:
+        feat = _extract_features(str(r["title"]), str(r["summary"]), _safe_json_str_list(r["symbols_json"]))
+        groups[(str(r["scope_branch"]), str(r["kind"]))].append((r, feat))
+
     pairs: list[dict[str, Any]] = []
-    n = len(rows)
-    for i in range(n):
-        ra = rows[i]
-        syms_a = _safe_json_str_list(ra["symbols_json"])
-        for j in range(i + 1, n):
-            rb = rows[j]
-            if str(ra["scope_branch"]) != str(rb["scope_branch"]):
+    for (scope_branch, kind), items in groups.items():
+        if len(items) < 2:
+            continue
+        # Build token & canonical-title inverted index so disjoint pairs are never compared
+        postings: dict[str, list[int]] = collections.defaultdict(list)
+        canon_buckets: dict[str, list[int]] = collections.defaultdict(list)
+        for idx, (_r, feat) in enumerate(items):
+            if feat.canon_title:
+                canon_buckets[feat.canon_title].append(idx)
+            for tok in feat.comb_toks:
+                postings[tok].append(idx)
+
+        # Count shared tokens per candidate pair; require >= 2 shared tokens (or identical canonical title)
+        seen_pairs: set[tuple[int, int]] = set()
+        for bucket in canon_buckets.values():
+            if len(bucket) >= 2:
+                for p in range(len(bucket)):
+                    for q in range(p + 1, len(bucket)):
+                        i, j = bucket[p], bucket[q]
+                        seen_pairs.add((i, j) if i < j else (j, i))
+
+        overlap_counts: dict[tuple[int, int], int] = collections.defaultdict(int)
+        n_items = len(items)
+        # In large groups (>80 items), ultra-common boilerplate tokens (>60% df) create O(N^2) pair noise.
+        # Skip those boilerplate postings while preserving full accuracy via remaining distinctive tokens + canon_buckets.
+        freq_cap = max(80, int(n_items * 0.6)) if n_items > 80 else n_items
+        for idxs in postings.values():
+            m = len(idxs)
+            if m < 2 or m > freq_cap:
                 continue
-            if str(ra["kind"]) != str(rb["kind"]):
-                continue
-            syms_b = _safe_json_str_list(rb["symbols_json"])
-            is_match, comb_sim, title_sim = _pair_similarity(
-                str(ra["title"]),
-                str(ra["summary"]),
-                syms_a,
-                str(rb["title"]),
-                str(rb["summary"]),
-                syms_b,
+            for p in range(m):
+                i = idxs[p]
+                for q in range(p + 1, m):
+                    j = idxs[q]
+                    key = (i, j) if i < j else (j, i)
+                    overlap_counts[key] += 1
+
+        for key, shared in overlap_counts.items():
+            if shared >= 2:
+                seen_pairs.add(key)
+
+        for i, j in seen_pairs:
+            ra, fa = items[i]
+            rb, fb = items[j]
+            is_match, comb_sim, title_sim = _pair_similarity_features(
+                fa,
+                fb,
                 similarity_threshold=similarity_threshold,
                 title_threshold=title_threshold,
                 enforce_numeric_guard=False,
             )
             if is_match:
-                nums_a = numeric_signature(f"{ra['title']} {ra['summary']}")
-                nums_b = numeric_signature(f"{rb['title']} {rb['summary']}")
                 pairs.append(
                     {
                         "id_a": str(ra["id"]),
                         "id_b": str(rb["id"]),
-                        "kind": str(ra["kind"]),
-                        "scope_branch": str(ra["scope_branch"]),
+                        "kind": kind,
+                        "scope_branch": scope_branch,
                         "title_a": str(ra["title"]),
                         "title_b": str(rb["title"]),
                         "similarity": round(comb_sim, 4),
                         "title_similarity": round(title_sim, 4),
-                        "numeric_diff": nums_a != nums_b,
+                        "numeric_diff": fa.nums != fb.nums,
                     }
                 )
     pairs.sort(key=lambda x: x["similarity"], reverse=True)

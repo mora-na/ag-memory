@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -9,6 +11,7 @@ import re
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
 from typing import Any
 
 from .hook_recall import (
@@ -17,6 +20,45 @@ from .hook_recall import (
     _conv_hash,
     _workspace_list,
 )
+
+
+@contextlib.contextmanager
+def _try_project_lock(data_dir: str, project_id: str, timeout_sec: float = 0.25) -> Iterator[bool]:
+    """Bounded non-stalling advisory lock for hook-side pending stats sync to avoid racing GC."""
+    from ag_memory.config import ensure_dir_secure, open_file_secure
+
+    locks_dir = ensure_dir_secure(os.path.join(data_dir, "locks"), 0o700)
+    safe_pid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(project_id or "default"))[:80] or "default"
+    lock_path = os.path.join(locks_dir, f"{safe_pid}.lock")
+    fd = open_file_secure(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    raise
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.015)
+        yield acquired
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _sync_stats_locked(data_dir: str, con: sqlite3.Connection, project_id: str, now: int) -> None:
+    from ag_memory.db import sync_project_pending_stats
+
+    with _try_project_lock(data_dir, project_id, timeout_sec=0.25):
+        sync_project_pending_stats(data_dir, con, project_id, last_seen_at=now)
 
 
 def _subagent_has_file_edits(data_dir: str, project_id: str, conv_id: str) -> bool:
@@ -53,7 +95,6 @@ def _append_wal(
         open_registry_rw,
         project_db_path,
         recompute_wal_episode,
-        sync_project_pending_stats,
     )
     from ag_memory.git_ctx import compute_verified_binding, register_or_resolve_project
     from ag_memory.scrub import clip_text, redact_with_gitleaks
@@ -154,7 +195,7 @@ def _append_wal(
             mark_stop_synced=(event_type == "turn_stop"),
         )
         con.execute("COMMIT;")
-        sync_project_pending_stats(data_dir, con, ctx.project_id, last_seen_at=now)
+        _sync_stats_locked(data_dir, con, ctx.project_id, now)
     except BaseException:
         try:
             con.execute("ROLLBACK;")
@@ -495,7 +536,6 @@ def _append_or_dedup_file_edit(
         open_registry_rw,
         project_db_path,
         recompute_wal_episode,
-        sync_project_pending_stats,
     )
     from ag_memory.git_ctx import register_or_resolve_project
     from ag_memory.scrub import (
@@ -581,7 +621,7 @@ def _append_or_dedup_file_edit(
             )
         recompute_wal_episode(con, ctx.project_id, conv_id, bump_edit_seq=True)
         con.execute("COMMIT;")
-        sync_project_pending_stats(data_dir, con, ctx.project_id, last_seen_at=now)
+        _sync_stats_locked(data_dir, con, ctx.project_id, now)
     except BaseException:
         try:
             con.execute("ROLLBACK;")
@@ -786,7 +826,6 @@ def _upsert_turn_stop(data_dir: str, ctx: Any, conv_id: str, touched_paths: list
         open_registry_rw,
         project_db_path,
         recompute_wal_episode,
-        sync_project_pending_stats,
     )
     from ag_memory.git_ctx import compute_verified_binding, register_or_resolve_project
     from ag_memory.scrub import clip_text, gitleaks_clean, scrub_text
@@ -894,7 +933,7 @@ def _upsert_turn_stop(data_dir: str, ctx: Any, conv_id: str, touched_paths: list
             )
         recompute_wal_episode(con, ctx.project_id, conv_id, bump_edit_seq=False, mark_stop_synced=True)
         con.execute("COMMIT;")
-        sync_project_pending_stats(data_dir, con, ctx.project_id, last_seen_at=now)
+        _sync_stats_locked(data_dir, con, ctx.project_id, now)
     except BaseException:
         try:
             con.execute("ROLLBACK;")
@@ -911,6 +950,10 @@ def _handle_stop(payload: dict[str, Any], data_dir: str) -> dict[str, Any]:
         sys.stdout.write('{"decision":"allow"}\n')
         return {"outcome": "isolated", "skip_log": True}
 
+    conv_id = str(payload.get("conversationId") or "unknown")
+    chash = _conv_hash(conv_id)
+    _reconcile_pending_cmds(data_dir, conv_id, chash, str(payload.get("transcriptPath") or ""))
+
     term_reason = str(payload.get("terminationReason") or "").upper()
     if term_reason in ("USER_CANCELED", "ERROR") or bool(payload.get("continuationActive", False)):
         sys.stdout.write('{"decision":"allow"}\n')
@@ -922,9 +965,6 @@ def _handle_stop(payload: dict[str, Any], data_dir: str) -> dict[str, Any]:
     from ag_memory.db import find_project_db_by_id, open_proj_ro, open_registry_ro
     from ag_memory.git_ctx import register_or_resolve_project, resolve_workspace
 
-    conv_id = str(payload.get("conversationId") or "unknown")
-    chash = _conv_hash(conv_id)
-    _reconcile_pending_cmds(data_dir, conv_id, chash, str(payload.get("transcriptPath") or ""))
     ws_list = _workspace_list(payload)
     seen_pids: set[str] = set()
     emitted = 0

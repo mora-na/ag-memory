@@ -331,8 +331,23 @@ class TestV51Optimizations(unittest.TestCase):
                 con_ro.close()
             self.assertTrue(any({d["id_a"], d["id_b"]} == {rv4["id"], rv5["id"]} and d["numeric_diff"] for d in dups))
 
-            # 3. Pinned memory is NEVER mutated by near-duplicate write
+            # 3. Pinned memory is NEVER mutated and NEVER duplicated by near-duplicate write (P0-3 contract)
             cli_set_pinned(dbp, str(r1["id"]), 1, project_id=ctx.project_id)
+            con_cnt = open_proj_ro(dbp)
+            assert con_cnt is not None
+            try:
+                cnt_before = int(
+                    con_cnt.execute(
+                        "SELECT COUNT(*) FROM memories WHERE project_id = ? AND status = 'active'",
+                        (ctx.project_id,),
+                    ).fetchone()[0]
+                )
+                pin_before = con_cnt.execute(
+                    "SELECT title, summary, body FROM memories WHERE id = ?",
+                    (r1["id"],),
+                ).fetchone()
+            finally:
+                con_cnt.close()
             r3 = record_memory(
                 data_dir,
                 repo,
@@ -341,7 +356,26 @@ class TestV51Optimizations(unittest.TestCase):
                 summary="并发写入场景下需要使用 BEGIN IMMEDIATE 并设置 busy_timeout 避免 SQLITE_BUSY 写入超时错误",
                 why_context="New note",
             )
-            self.assertNotEqual(r3["id"], r1["id"])
+            self.assertEqual(r3["id"], r1["id"])
+            self.assertEqual(r3["status"], "pinned_preserved")
+            self.assertTrue(r3.get("dedup_pinned_match"))
+            con_cnt2 = open_proj_ro(dbp)
+            assert con_cnt2 is not None
+            try:
+                cnt_after = int(
+                    con_cnt2.execute(
+                        "SELECT COUNT(*) FROM memories WHERE project_id = ? AND status = 'active'",
+                        (ctx.project_id,),
+                    ).fetchone()[0]
+                )
+                pin_after = con_cnt2.execute(
+                    "SELECT title, summary, body FROM memories WHERE id = ?",
+                    (r1["id"],),
+                ).fetchone()
+            finally:
+                con_cnt2.close()
+            self.assertEqual(cnt_after, cnt_before)
+            self.assertEqual(tuple(pin_after), tuple(pin_before))
 
             # 4. Disabling dedup in config stops auto-merge
             set_config_value(data_dir, "dedup.enabled", "false")
@@ -539,7 +573,7 @@ class TestV51Optimizations(unittest.TestCase):
                 ],
             )
             self.assertEqual(com["committed_ids"], [rec["id"]])
-            self.assertEqual(__version__, "5.1.0")
+            self.assertEqual(__version__, "5.2.0")
 
     def test_v5_1_adversarial_edge_cases(self) -> None:
         """Regression suite for Bugs 1-6 found during independent review."""

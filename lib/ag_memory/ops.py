@@ -11,6 +11,8 @@ from .gc_ops import (
     prepare_batch,
     project_lock,
     reclaim_expired_leases,
+    release_lease,
+    renew_lease,
     resolve_conflict,
 )
 from .memory_crud import (
@@ -26,6 +28,7 @@ from .memory_crud import (
     reindex_project_vectors,
     resolve_project_for_op,
     set_pin_state,
+    update_memory,
 )
 
 __all__ = [
@@ -47,8 +50,11 @@ __all__ = [
     "record_memory",
     "reindex_fts",
     "reindex_project_vectors",
+    "release_lease",
+    "renew_lease",
     "resolve_conflict",
     "resolve_project_for_op",
     "set_pin_state",
     "tier0_sweep",
+    "update_memory",
 ]

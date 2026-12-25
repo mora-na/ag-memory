@@ -7,14 +7,18 @@ import json
 import math
 import os
 import re
+import threading
+import uuid
 from typing import Any
 
+CONFIG_VERSION = 2
 _IMMUTABLE_SECURITY_KEYS = frozenset({"security.scrubbing_enabled", "security.pinned_immutable"})
 _MCP_FORBIDDEN_CONFIG_KEYS = frozenset({"recall.semantic.allow_remote", "recall.semantic.api_key_env"})
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _IANA_TZ_RE = re.compile(r"^[A-Za-z0-9_./+-]+$")
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "config_version": CONFIG_VERSION,
     "plugin_lib_dir": "",
     "gc": {
         "cron": "0 */2 * * *",
@@ -189,10 +193,11 @@ def write_file_atomic_secure(dst: str, content: str, mode: int = 0o600) -> str:
     parent = os.path.dirname(dst)
     if parent:
         ensure_dir_secure(parent, 0o700)
-    tmp = f"{dst}.tmp.{os.getpid()}"
+    tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
     fd = open_file_secure(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, mode)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(content)
+        fh.flush()
     os.replace(tmp, dst)
     return dst
 
@@ -334,16 +339,45 @@ def _normalize_section(prefix: str, src: dict[str, Any], dst: dict[str, Any]) ->
             dst[key] = list(dict.fromkeys(words))
 
 
+def _migrate_raw_config(raw: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade legacy default values across config_version bumps without clobbering user customizations."""
+    cur_ver_raw = raw.get("config_version", 0)
+    try:
+        cur_ver = int(cur_ver_raw) if not isinstance(cur_ver_raw, bool) else 0
+    except (TypeError, ValueError):
+        cur_ver = 0
+    if cur_ver >= CONFIG_VERSION:
+        return raw
+
+    migrated = copy.deepcopy(raw)
+    if cur_ver < 2:
+        recall = migrated.get("recall")
+        if isinstance(recall, dict):
+            # v5.0 shipped default dampen_min_surfaced=8; v5.1+ raised default to 15
+            if recall.get("dampen_min_surfaced") == 8:
+                recall["dampen_min_surfaced"] = 15
+            sem = recall.get("semantic")
+            if isinstance(sem, dict):
+                ep = str(sem.get("endpoint") or "").strip()
+                if ep.endswith("/api/embeddings"):
+                    sem["endpoint"] = ep[: -len("/api/embeddings")] + "/api/embed"
+    migrated["config_version"] = CONFIG_VERSION
+    return migrated
+
+
 def _normalize_config(raw: Any) -> dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     if not isinstance(raw, dict):
         return cfg
+
+    raw = _migrate_raw_config(raw)
 
     # Preserve unknown top-level keys
     for k, v in raw.items():
         if k not in cfg:
             cfg[k] = copy.deepcopy(v)
 
+    cfg["config_version"] = CONFIG_VERSION
     if isinstance(raw.get("plugin_lib_dir"), str):
         cfg["plugin_lib_dir"] = raw["plugin_lib_dir"].strip()
 

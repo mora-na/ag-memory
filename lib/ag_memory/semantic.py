@@ -25,6 +25,7 @@ _CB_LOCK = threading.Lock()
 _CB_STATE: dict[tuple[str, str, str], tuple[int, float]] = {}
 _CB_FAIL_THRESHOLD = 3
 _CB_COOLDOWN_SEC = 120.0
+_CB_FILE_NAME = "semantic_cb.json"
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -32,10 +33,64 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.URLError(f"redirect_blocked:{code}")
 
 
-def reset_circuit_breaker() -> None:
-    """Clear semantic embedding circuit-breaker state (primarily for tests)."""
+def _cb_file_path(data_dir: str) -> str:
+    return os.path.join(data_dir, _CB_FILE_NAME) if data_dir else ""
+
+
+def _cb_key_str(cb_key: tuple[str, str, str]) -> str:
+    return "|".join(cb_key)
+
+
+def _read_cb_disk(data_dir: str) -> dict[str, dict[str, Any]]:
+    path = _cb_file_path(data_dir)
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _write_cb_disk(data_dir: str, cb_key: tuple[str, str, str], fails: int, open_until_epoch: float) -> None:
+    path = _cb_file_path(data_dir)
+    if not path:
+        return
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        from .config import write_file_atomic_secure
+
+        data = _read_cb_disk(data_dir)
+        kstr = _cb_key_str(cb_key)
+        now_e = time.time()
+        # Prune stale expired entries to keep file tiny
+        cleaned = {
+            k: v
+            for k, v in data.items()
+            if isinstance(v, dict)
+            and (float(v.get("open_until_epoch") or 0.0) > now_e or (now_e - float(v.get("updated_at") or 0.0)) < 600.0)
+        }
+        if fails <= 0 and open_until_epoch <= 0.0:
+            cleaned.pop(kstr, None)
+        else:
+            cleaned[kstr] = {
+                "fails": int(fails),
+                "open_until_epoch": float(open_until_epoch),
+                "updated_at": now_e,
+            }
+        write_file_atomic_secure(path, json.dumps(cleaned, ensure_ascii=False) + "\n", 0o600)
+
+
+def reset_circuit_breaker(data_dir: str = "") -> None:
+    """Clear semantic embedding circuit-breaker state (in-memory and optional disk cache)."""
     with _CB_LOCK:
         _CB_STATE.clear()
+    path = _cb_file_path(data_dir)
+    if path and os.path.isfile(path):
+        with contextlib.suppress(OSError):
+            from .config import write_file_atomic_secure
+
+            write_file_atomic_secure(path, "{}\n", 0o600)
 
 
 def _unwrap_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -187,8 +242,22 @@ def fetch_embedding(
 
     cb_key = (provider, endpoint, model)
     now_m = time.monotonic()
+    now_e = time.time()
     with _CB_LOCK:
         fails, open_until = _CB_STATE.get(cb_key, (0, 0.0))
+        if open_until <= now_m and data_dir:
+            disk_entry = _read_cb_disk(data_dir).get(_cb_key_str(cb_key))
+            if isinstance(disk_entry, dict):
+                disk_fails = int(disk_entry.get("fails") or 0)
+                disk_open_e = float(disk_entry.get("open_until_epoch") or 0.0)
+                rem = disk_open_e - now_e
+                if rem > 0.0:
+                    fails = max(fails, disk_fails)
+                    open_until = now_m + rem
+                    _CB_STATE[cb_key] = (fails, open_until)
+                elif disk_fails > fails and (now_e - float(disk_entry.get("updated_at") or 0.0)) < _CB_COOLDOWN_SEC:
+                    fails = disk_fails
+                    _CB_STATE[cb_key] = (fails, open_until)
         if open_until > now_m:
             return None
 
@@ -256,14 +325,20 @@ def fetch_embedding(
         if isinstance(emb, list) and emb and all(isinstance(v, (int, float)) for v in emb):
             with _CB_LOCK:
                 _CB_STATE.pop(cb_key, None)
+                if data_dir:
+                    _write_cb_disk(data_dir, cb_key, 0, 0.0)
             return [float(v) for v in emb]
         _log_semantic_warn(data_dir, "invalid_response", "missing_embedding_vector", provider, model)
         return None
     except (OSError, ValueError, TypeError, urllib.error.URLError, TimeoutError) as exc:
         with _CB_LOCK:
-            new_fails = fails + 1
+            cur_fails = _CB_STATE.get(cb_key, (0, 0.0))[0]
+            new_fails = max(fails, cur_fails) + 1
             new_open = (time.monotonic() + _CB_COOLDOWN_SEC) if new_fails >= _CB_FAIL_THRESHOLD else 0.0
             _CB_STATE[cb_key] = (new_fails, new_open)
+            if data_dir:
+                open_epoch = (time.time() + _CB_COOLDOWN_SEC) if new_fails >= _CB_FAIL_THRESHOLD else 0.0
+                _write_cb_disk(data_dir, cb_key, new_fails, open_epoch)
         _log_semantic_warn(data_dir, "error", f"{type(exc).__name__}: {exc}", provider, model)
         return None
 

@@ -11,6 +11,13 @@ from typing import Any
 from .git_ctx import normalize_rel_path
 from .semantic import cosine_similarity, fetch_embedding, load_candidate_vectors
 from .tokenizer import (
+    _CJK_STOP_CHARS,
+    _GENERIC_CJK_BIGRAMS,
+    _GENERIC_IDENT,
+    _STOP_IDENT,
+    GENERIC_CJK_WEIGHT,
+    GENERIC_IDENT_WEIGHT,
+    SPECIFIC_CJK_WEIGHT,
     add_weight,
     build_fts_tokens,
     build_split_fts_tokens,
@@ -26,6 +33,42 @@ __all__ = [
     "search_recent_staging",
     "tokenize_dual",
 ]
+
+
+def _weights_from_stored_tokens(
+    tok_str: str,
+    extra_stop_words: list[str] | None = None,
+) -> dict[str, float]:
+    """Reconstruct token weights directly from pre-indexed core_tokens/detail_tokens without regex re-tokenization."""
+    weights: dict[str, float] = {}
+    if not tok_str:
+        return weights
+    extra_set = {str(w).strip().lower() for w in (extra_stop_words or []) if str(w).strip()} if extra_stop_words else None
+    for tok in tok_str.split():
+        if not tok or tok.startswith("p_"):
+            continue
+        if tok.startswith("u_"):
+            weights[tok] = 0.8
+            continue
+        c0 = tok[0]
+        if "\u4e00" <= c0 <= "\u9fff":
+            if tok in _GENERIC_CJK_BIGRAMS or (extra_set is not None and tok in extra_set):
+                w = GENERIC_CJK_WEIGHT
+            elif len(tok) >= 2 and (tok[0] in _CJK_STOP_CHARS or tok[1] in _CJK_STOP_CHARS):
+                w = 0.30
+            else:
+                w = SPECIFIC_CJK_WEIGHT
+            weights[tok] = w
+        else:
+            if tok in _STOP_IDENT or (extra_set is not None and tok in extra_set):
+                continue
+            if tok in _GENERIC_IDENT:
+                weights[tok] = GENERIC_IDENT_WEIGHT
+            elif tok.startswith("v_") or "_" in tok or any(ch.isdigit() for ch in tok):
+                weights[tok] = 2.0
+            else:
+                weights[tok] = 1.5
+    return weights
 
 
 def _core_tokens_of_row(row: sqlite3.Row, extra_stop_words: list[str] | None = None) -> tuple[dict[str, float], dict[str, float]]:
@@ -453,8 +496,13 @@ def search_memories(
             m_all = dict(m_core)
             for t, w in m_paths.items():
                 add_weight(m_all, t, w)
-            body_text = f"{row['summary']} {row['why_context']} {row['body'][:4000]}"
-            for t, w in tokenize_dual(body_text, for_index=True, extra_stop_words=extra_stop_words).items():
+            stored_detail = str(row["detail_tokens"] or "")
+            if stored_detail:
+                detail_weights = _weights_from_stored_tokens(stored_detail, extra_stop_words=extra_stop_words)
+            else:
+                body_text = f"{row['summary']} {row['why_context']} {row['body'][:4000]}"
+                detail_weights = tokenize_dual(body_text, for_index=True, extra_stop_words=extra_stop_words)
+            for t, w in detail_weights.items():
                 add_weight(m_all, t, w)
             cov_star = _compute_cov_star(q_weights, m_core, m_all, idf_map=idf_map, m_paths=m_paths)
             s_bm25 = _norm_bm25(raw_bm25)

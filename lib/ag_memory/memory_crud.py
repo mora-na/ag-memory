@@ -77,6 +77,8 @@ def normalize_scope_branch(raw_branch: str | None, default_branch: str) -> str:
 def _json_list(val: list[str] | None, max_items: int = 24) -> list[str]:
     if not val:
         return []
+    if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple)):
+        raise TypeError("Expected a list of strings")
     out: list[str] = []
     for item in val[:max_items]:
         s = scrub_text(str(item), max_len=240)
@@ -90,6 +92,8 @@ def _clean_paths(val: list[str] | None, root_path: str = "", max_items: int = 24
 
     if not val:
         return []
+    if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple)):
+        raise TypeError("paths must be a list of relative file path strings")
     out: list[str] = []
     for item in val[:max_items]:
         s = normalize_rel_path(scrub_text(str(item), max_len=240), root_path)
@@ -198,7 +202,7 @@ def _upsert_conflict_alert(
             return str(prev["id"]), False
         if int(prev["pinned"]) == 0 and str(prev["status"]) != "active":
             prev_id = str(prev["id"])
-            core_tok, detail_tok, fts_tok = _split_tokens(
+            core_tok, detail_tok, _fts_tok = _split_tokens(
                 project_id, title, summary, paths, symbols, tags, "", why_context=why_context, mem_id=prev_id
             )
             con.execute(
@@ -207,7 +211,7 @@ def _upsert_conflict_alert(
                 SET status = 'conflict', title = ?, summary = ?, why_context = ?,
                     paths_json = ?, symbols_json = ?, tags_json = ?,
                     supersedes_id = COALESCE(?, supersedes_id),
-                    core_tokens = ?, detail_tokens = ?, fts_tokens = ?, updated_at = ?
+                    core_tokens = ?, detail_tokens = ?, fts_tokens = '', updated_at = ?
                 WHERE id = ? AND pinned = 0
                 """,
                 (
@@ -220,7 +224,6 @@ def _upsert_conflict_alert(
                     target_id,
                     core_tok,
                     detail_tok,
-                    fts_tok,
                     now,
                     prev_id,
                 ),
@@ -229,7 +232,7 @@ def _upsert_conflict_alert(
         c_hash = _content_hash("decision", f"CONFLICT:{tgt_key}:{uuid.uuid4().hex[:8]}:{title}", summary)
 
     new_id = make_memory_id()
-    core_tok, detail_tok, fts_tok = _split_tokens(
+    core_tok, detail_tok, _fts_tok = _split_tokens(
         project_id, title, summary, paths, symbols, tags, "", why_context=why_context, mem_id=new_id
     )
     con.execute(
@@ -241,7 +244,7 @@ def _upsert_conflict_alert(
             supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
             created_at, updated_at, verified_at
         ) VALUES (?, ?, ?, 'L2_SEMANTIC', 'decision', 'conflict', 0, 'ok', 4, 0.9,
-                  ?, ?, ?, '', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+                  ?, ?, ?, '', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, '', ?, ?, ?)
         """,
         (
             new_id,
@@ -257,13 +260,48 @@ def _upsert_conflict_alert(
             c_hash,
             core_tok,
             detail_tok,
-            fts_tok,
             now,
             now,
             now,
         ),
     )
     return new_id, True
+
+
+_REDACT_MARKERS = ("[REDACTED]", "[REDACTED_TOKEN]", "[REDACTED_PEM_KEY]", "[TAG-ESCAPED]")
+
+
+def _text_was_redacted(raw: str, cleaned: str) -> bool:
+    if not raw or not cleaned:
+        return False
+    for marker in _REDACT_MARKERS:
+        if cleaned.count(marker) > raw.count(marker):
+            return True
+    return False
+
+
+def _merge_rich_text(old_text: str, new_text: str, max_len: int) -> str:
+    """Merge existing and incoming body/why_context without letting short text silently clobber richer content."""
+    from .dedup import canonical_text
+
+    old_s = (old_text or "").strip()
+    new_s = (new_text or "").strip()
+    if not new_s:
+        return clip_text(old_s, max_len)
+    if not old_s:
+        return clip_text(new_s, max_len)
+    if new_s in old_s:
+        return clip_text(old_s, max_len)
+    if old_s in new_s:
+        return clip_text(new_s, max_len)
+    if canonical_text(new_s) == canonical_text(old_s):
+        return clip_text(old_s if len(old_s) >= len(new_s) else new_s, max_len)
+    merged = f"{old_s}\n\n{new_s}"
+    if len(merged) <= max_len:
+        return merged
+    if len(old_s) >= len(new_s):
+        return clip_text(merged, max_len)
+    return clip_text(f"{new_s}\n\n{old_s}", max_len)
 
 
 def _merge_str_lists(existing_json: Any, incoming: list[str], max_items: int = 24) -> list[str]:
@@ -318,7 +356,8 @@ def upsert_memory_tx(
 
     c_hash = _content_hash(kind, title, summary)
     existing = con.execute(
-        "SELECT id, pinned, status, supersedes_id, layer, importance, confidence, why_context, body, paths_json, symbols_json, tags_json "
+        "SELECT id, pinned, status, drift_status, drifted_since, supersedes_id, layer, importance, confidence, "
+        "why_context, body, paths_json, symbols_json, tags_json "
         "FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
         (project_id, scope_branch, c_hash),
     ).fetchone()
@@ -386,9 +425,30 @@ def upsert_memory_tx(
             return {"id": str(existing["id"]), "project_id": project_id, "status": "superseded", "upserted": False}
         mem_id = str(existing["id"])
         safe_sup = None if (supersedes_id and str(supersedes_id) == mem_id) else supersedes_id
-        eff_why = why_context or str(existing["why_context"] or "")
-        eff_body = body or str(existing["body"] or "")
-        eff_paths = paths if paths else _merge_str_lists(existing["paths_json"], [])
+        old_paths = _merge_str_lists(existing["paths_json"], [])
+        old_drift = str(existing["drift_status"] or "ok")
+        old_drifted_since = int(existing["drifted_since"] or 0)
+        eff_why = _merge_rich_text(str(existing["why_context"] or ""), why_context, 1200)
+        eff_body = _merge_rich_text(str(existing["body"] or ""), body, 4000)
+        if paths:
+            eff_paths = list(paths)
+            eff_drift = "ok"
+            eff_drifted_since = 0
+            update_sha_sql = "base_sha = ?, verified_sha = ?,"
+            sha_params: tuple[Any, ...] = (base_sha, verified_sha)
+        elif old_paths:
+            # Pathless re-record must not wipe verified_sha or falsely clear drift on existing tracked paths
+            eff_paths = old_paths
+            eff_drift = old_drift
+            eff_drifted_since = old_drifted_since
+            update_sha_sql = ""
+            sha_params = ()
+        else:
+            eff_paths = []
+            eff_drift = "ok"
+            eff_drifted_since = 0
+            update_sha_sql = "base_sha = ?, verified_sha = ?,"
+            sha_params = (base_sha, verified_sha)
         eff_syms = symbols if symbols else _merge_str_lists(existing["symbols_json"], [])
         eff_tags = tags if tags else _merge_str_lists(existing["tags_json"], [])
         core_tok, detail_tok, _fts_tok = _split_tokens(
@@ -403,17 +463,20 @@ def upsert_memory_tx(
             mem_id=mem_id,
         )
         con.execute(
-            """
+            f"""
             UPDATE memories SET
-                layer = ?, status = 'active', drift_status = 'ok', drifted_since = 0,
+                layer = ?, status = 'active', drift_status = ?, drifted_since = ?,
                 importance = ?, confidence = ?,
                 why_context = ?, body = ?, paths_json = ?, symbols_json = ?, tags_json = ?,
-                base_sha = ?, verified_sha = ?, supersedes_id = COALESCE(?, supersedes_id),
+                {update_sha_sql}
+                supersedes_id = COALESCE(?, supersedes_id),
                 core_tokens = ?, detail_tokens = ?, fts_tokens = '', updated_at = ?, verified_at = ?
             WHERE id = ? AND pinned = 0
             """,
             (
                 layer,
+                eff_drift,
+                eff_drifted_since,
                 importance,
                 confidence,
                 eff_why,
@@ -421,8 +484,7 @@ def upsert_memory_tx(
                 json.dumps(eff_paths, ensure_ascii=False),
                 json.dumps(eff_syms, ensure_ascii=False),
                 json.dumps(eff_tags, ensure_ascii=False),
-                base_sha,
-                verified_sha,
+                *sha_params,
                 safe_sup,
                 core_tok,
                 detail_tok,
@@ -457,21 +519,33 @@ def upsert_memory_tx(
         if near is not None:
             old_row = near["row"]
             mem_id = str(old_row["id"])
+            if int(old_row["pinned"]) == 1:
+                return {
+                    "id": mem_id,
+                    "project_id": project_id,
+                    "status": "pinned_preserved",
+                    "scope_branch": scope_branch,
+                    "upserted": False,
+                    "dedup_merged": False,
+                    "dedup_pinned_match": True,
+                    "dedup_similarity": near["similarity"],
+                }
             old_drift = str(old_row["drift_status"] or "ok")
             old_drifted_since = int(old_row["drifted_since"] or 0)
             old_paths = _merge_str_lists(old_row["paths_json"], [])
             eff_layer = "L2_SEMANTIC" if ("L2_SEMANTIC" in (layer, str(old_row["layer"]))) else layer
             eff_imp = max(int(old_row["importance"] or 3), int(importance))
             eff_conf = max(float(old_row["confidence"] or 0.8), float(confidence))
-            eff_why = why_context or str(old_row["why_context"] or "")
-            eff_body = body or str(old_row["body"] or "")
-            # Never drag dead paths/symbols from a drifted memory into a fresh replacement that supplies new ones
+            eff_why = _merge_rich_text(str(old_row["why_context"] or ""), why_context, 1200)
+            eff_body = _merge_rich_text(str(old_row["body"] or ""), body, 4000)
+            # Never drag dead paths/symbols from a drifted memory into a fresh replacement that supplies new ones,
+            # and never let a pathless merge clear file_modified/path_missing/symbol_missing or overwrite verified_sha.
             if old_drift in ("path_missing", "symbol_missing") and paths:
                 eff_paths = list(paths)
                 eff_syms = list(symbols) if symbols else []
                 eff_drift = "ok"
                 eff_drifted_since = 0
-            elif old_drift in ("path_missing", "symbol_missing"):
+            elif (not paths) and old_paths:
                 eff_paths = old_paths
                 eff_syms = _merge_str_lists(old_row["symbols_json"], symbols)
                 eff_drift = old_drift
@@ -483,6 +557,8 @@ def upsert_memory_tx(
                 eff_drifted_since = 0
             eff_tags = _merge_str_lists(old_row["tags_json"], tags)
             paths_changed = set(eff_paths) != set(old_paths)
+            preserve_existing_sha = (not paths) and bool(old_paths)
+            needs_sha_rebind = bool(paths and eff_paths and set(eff_paths) != set(paths))
             # Only adopt new content_hash if no other row holds it
             clash = con.execute(
                 "SELECT id FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ? AND id != ?",
@@ -500,10 +576,15 @@ def upsert_memory_tx(
                 why_context=eff_why,
                 mem_id=mem_id,
             )
-            if paths_changed:
+            if preserve_existing_sha:
+                sha_sql = ""
+                sha_vals: tuple[Any, ...] = ()
+            elif paths_changed:
                 sha_sql = "base_sha = ?, verified_sha = ?,"
+                sha_vals = (base_sha, verified_sha)
             else:
                 sha_sql = "base_sha = COALESCE(?, base_sha), verified_sha = COALESCE(?, verified_sha),"
+                sha_vals = (base_sha, verified_sha)
             con.execute(
                 f"""
                 UPDATE memories SET
@@ -529,8 +610,7 @@ def upsert_memory_tx(
                     json.dumps(eff_paths, ensure_ascii=False),
                     json.dumps(eff_syms, ensure_ascii=False),
                     json.dumps(eff_tags, ensure_ascii=False),
-                    base_sha,
-                    verified_sha,
+                    *sha_vals,
                     eff_hash,
                     core_tok,
                     detail_tok,
@@ -549,6 +629,8 @@ def upsert_memory_tx(
                 "upserted": True,
                 "dedup_merged": True,
                 "dedup_similarity": near["similarity"],
+                "_eff_paths": eff_paths,
+                "_needs_sha_rebind": needs_sha_rebind,
             }
 
     mem_id = make_memory_id()
@@ -653,6 +735,25 @@ def record_memory(
     clean_symbols = _json_list(symbols)
     clean_tags = _json_list(tags)
 
+    redacted_fields: list[str] = []
+    if _text_was_redacted(title, clean_title):
+        redacted_fields.append("title")
+    if _text_was_redacted(summary, clean_summary):
+        redacted_fields.append("summary")
+    if _text_was_redacted(why_context, clean_why):
+        redacted_fields.append("why_context")
+    if _text_was_redacted(body, clean_body):
+        redacted_fields.append("body")
+    if paths:
+        from .scrub import is_secret_path
+
+        if any(is_secret_path(str(p), root_path=ctx.root_path) for p in paths if p):
+            redacted_fields.append("paths")
+    if symbols and any(_text_was_redacted(str(s), scrub_text(str(s), 240)) for s in symbols):
+        redacted_fields.append("symbols")
+    if tags and any(_text_was_redacted(str(t), scrub_text(str(t), 240)) for t in tags):
+        redacted_fields.append("tags")
+
     raw_branch = scope_branch or ("*" if ctx.branch == ctx.default_branch else ctx.branch)
     branch_val = normalize_scope_branch(raw_branch, ctx.default_branch)
 
@@ -675,6 +776,7 @@ def record_memory(
     imp = max(1, min(5, int(importance)))
     conf = max(0.0, min(1.0, float(confidence)))
 
+    eff_paths_rebind: list[str] = []
     con = open_proj_rw(dbp)
     try:
         con.execute("BEGIN IMMEDIATE;")
@@ -706,24 +808,10 @@ def record_memory(
             dedup_title_threshold=float(dedup_cfg.get("title_threshold", 0.85)),
         )
         con.execute("COMMIT;")
-        outcome = "upserted" if res.get("upserted") else str(res.get("status") or "active")
-        if res.get("status") == "active":
-            log_event(
-                data_dir,
-                "ops",
-                "record_memory",
-                project_id=ctx.project_id,
-                slug=ctx.slug,
-                outcome=outcome,
-                details={
-                    "id": res["id"],
-                    "kind": kind,
-                    "layer": layer,
-                    "scope_branch": branch_val,
-                    "upserted": bool(res.get("upserted", False)),
-                },
-            )
-        return res
+        if res.pop("_needs_sha_rebind", False):
+            eff_paths_rebind = list(res.pop("_eff_paths", []) or [])
+        else:
+            res.pop("_eff_paths", None)
     except BaseException:
         try:
             con.execute("ROLLBACK;")
@@ -732,6 +820,279 @@ def record_memory(
         raise
     finally:
         con.close()
+
+    # Rebind verified_sha over merged eff_paths strictly OUTSIDE any SQLite write transaction
+    if eff_paths_rebind and res.get("status") == "active":
+        eff_base, eff_ver = compute_verified_binding(ctx.root_path, ctx.default_branch, eff_paths_rebind, ctx.is_git)
+        con_rb = open_proj_rw(dbp)
+        try:
+            con_rb.execute("BEGIN IMMEDIATE;")
+            con_rb.execute(
+                "UPDATE memories SET base_sha = COALESCE(?, base_sha), verified_sha = ? WHERE id = ? AND pinned = 0",
+                (eff_base, eff_ver, str(res["id"])),
+            )
+            con_rb.execute("COMMIT;")
+        except BaseException:
+            try:
+                con_rb.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            con_rb.close()
+
+    res["redacted"] = bool(redacted_fields)
+    if redacted_fields:
+        res["redacted_fields"] = redacted_fields
+
+    outcome = "upserted" if res.get("upserted") else str(res.get("status") or "active")
+    if res.get("status") == "active":
+        log_event(
+            data_dir,
+            "ops",
+            "record_memory",
+            project_id=ctx.project_id,
+            slug=ctx.slug,
+            outcome=outcome,
+            details={
+                "id": res["id"],
+                "kind": kind,
+                "layer": layer,
+                "scope_branch": branch_val,
+                "upserted": bool(res.get("upserted", False)),
+                "redacted": bool(redacted_fields),
+            },
+        )
+    return res
+
+
+def update_memory(
+    data_dir: str,
+    workspace_path: str | None,
+    mem_id: str,
+    *,
+    project_id: str | None = None,
+    title: str | None = None,
+    summary: str | None = None,
+    why_context: str | None = None,
+    body: str | None = None,
+    append_body: str | None = None,
+    paths: list[str] | None = None,
+    symbols: list[str] | None = None,
+    tags: list[str] | None = None,
+    importance: int | None = None,
+    verify_ok: bool = False,
+) -> dict[str, Any]:
+    """Incrementally patch a non-pinned active M-* memory (supports append_body and verify_ok SHA rebinding)."""
+    if not mem_id or not str(mem_id).strip().startswith("M-"):
+        raise ValueError(f"Valid M-* memory_id is required: {mem_id}")
+    if body is not None and append_body is not None:
+        raise ValueError("Cannot specify both body and append_body in update_memory")
+    has_any_change = any(
+        v is not None for v in (title, summary, why_context, body, append_body, paths, symbols, tags, importance)
+    ) or bool(verify_ok)
+    if not has_any_change:
+        raise ValueError("At least one patch field or verify_ok=True is required for update")
+    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=False)
+    if resolved is None:
+        raise ValueError("Unable to resolve project")
+    ctx, dbp = resolved
+    if not os.path.exists(dbp):
+        raise ValueError("Project DB missing")
+
+    from .gc_ops import project_lock
+    from .semantic import upsert_memory_vector
+
+    with project_lock(data_dir, ctx.project_id):
+        con_ro = open_proj_ro(dbp)
+        if con_ro is None:
+            raise ValueError("Unable to open project DB read-only")
+        try:
+            row0 = con_ro.execute(
+                "SELECT * FROM memories WHERE id = ? AND project_id = ?",
+                (str(mem_id).strip(), ctx.project_id),
+            ).fetchone()
+        finally:
+            con_ro.close()
+        if row0 is None:
+            raise ValueError(f"Memory not found: {mem_id}")
+        if int(row0["pinned"]) == 1:
+            raise ValueError(f"Cannot update pinned=1 memory {mem_id}; unpin in terminal or emit conflict")
+        if str(row0["status"]) != "active":
+            raise ValueError(f"Cannot update non-active memory {mem_id} (status={row0['status']})")
+
+        redacted_fields: list[str] = []
+        new_title = str(row0["title"])
+        if title is not None:
+            new_title = scrub_text(str(title), 140)
+            if _text_was_redacted(str(title), new_title):
+                redacted_fields.append("title")
+        new_summary = str(row0["summary"])
+        if summary is not None:
+            new_summary = scrub_text(str(summary), 360)
+            if _text_was_redacted(str(summary), new_summary):
+                redacted_fields.append("summary")
+        if not new_title or not new_summary:
+            raise ValueError("title and summary cannot be empty after sanitization")
+
+        new_why = str(row0["why_context"] or "")
+        if why_context is not None:
+            new_why = scrub_text(str(why_context), 1200)
+            if _text_was_redacted(str(why_context), new_why):
+                redacted_fields.append("why_context")
+
+        old_body = str(row0["body"] or "")
+        if body is not None:
+            new_body = scrub_text(str(body), 4000)
+            if _text_was_redacted(str(body), new_body):
+                redacted_fields.append("body")
+        elif append_body is not None:
+            clean_app = scrub_text(str(append_body), 4000)
+            if _text_was_redacted(str(append_body), clean_app):
+                redacted_fields.append("append_body")
+            new_body = _merge_rich_text(old_body, clean_app, 4000)
+        else:
+            new_body = old_body
+
+        old_paths = json.loads(row0["paths_json"] or "[]")
+        if paths is not None:
+            from .scrub import is_secret_path
+
+            new_paths = _clean_paths(paths, ctx.root_path)
+            if any(is_secret_path(str(p), root_path=ctx.root_path) for p in paths if p):
+                redacted_fields.append("paths")
+        else:
+            new_paths = list(old_paths)
+
+        old_syms = json.loads(row0["symbols_json"] or "[]")
+        if symbols is not None:
+            new_syms = _json_list(symbols)
+            if any(_text_was_redacted(str(s), scrub_text(str(s), 240)) for s in symbols):
+                redacted_fields.append("symbols")
+        else:
+            new_syms = list(old_syms)
+
+        old_tags = json.loads(row0["tags_json"] or "[]")
+        if tags is not None:
+            new_tags = _json_list(tags)
+            if any(_text_was_redacted(str(t), scrub_text(str(t), 240)) for t in tags):
+                redacted_fields.append("tags")
+        else:
+            new_tags = list(old_tags)
+        new_imp = max(1, min(5, int(importance))) if importance is not None else int(row0["importance"])
+
+        combined = "\n".join([new_title, new_summary, new_why, new_body, *new_paths, *new_syms, *new_tags])
+        ok, reason = gitleaks_clean(combined)
+        if not ok:
+            raise ValueError(reason)
+
+        rebind_needed = bool(verify_ok or (paths is not None and set(new_paths) != set(old_paths)))
+        base_sha = row0["base_sha"]
+        verified_sha = row0["verified_sha"]
+        if rebind_needed:
+            base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, new_paths, ctx.is_git)
+
+        sem_cfg = load_config(data_dir).get("recall", {}).get("semantic")
+        sem_model = str(sem_cfg.get("model") or "") if (isinstance(sem_cfg, dict) and sem_cfg.get("enabled")) else ""
+        sem_vec: list[float] | None = None
+        if sem_model and (title is not None or summary is not None):
+            from .semantic import fetch_embedding
+
+            sem_vec = fetch_embedding(f"{new_title}\n{new_summary}", sem_cfg, data_dir=data_dir)
+
+        mid = str(row0["id"])
+        now = int(time.time())
+        c_hash = _content_hash(str(row0["kind"]), new_title, new_summary)
+        core_tok, detail_tok, _fts_tok = _split_tokens(
+            ctx.project_id,
+            new_title,
+            new_summary,
+            new_paths,
+            new_syms,
+            new_tags,
+            new_body,
+            why_context=new_why,
+            mem_id=mid,
+        )
+
+        con = open_proj_rw(dbp)
+        try:
+            con.execute("BEGIN IMMEDIATE;")
+            clash = con.execute(
+                "SELECT id FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ? AND id != ?",
+                (ctx.project_id, str(row0["scope_branch"]), c_hash, mid),
+            ).fetchone()
+            eff_hash = str(row0["content_hash"]) if clash is not None else c_hash
+            eff_drift = "ok" if rebind_needed else str(row0["drift_status"])
+            eff_drifted_since = 0 if rebind_needed else int(row0["drifted_since"] or 0)
+            cur = con.execute(
+                """
+                UPDATE memories SET
+                    title = ?, summary = ?, why_context = ?, body = ?,
+                    paths_json = ?, symbols_json = ?, tags_json = ?,
+                    importance = ?, drift_status = ?, drifted_since = ?,
+                    base_sha = ?, verified_sha = ?, content_hash = ?,
+                    core_tokens = ?, detail_tokens = ?, fts_tokens = '',
+                    updated_at = ?, verified_at = ?
+                WHERE id = ? AND project_id = ? AND pinned = 0 AND status = 'active'
+                """,
+                (
+                    new_title,
+                    new_summary,
+                    new_why,
+                    new_body,
+                    json.dumps(new_paths, ensure_ascii=False),
+                    json.dumps(new_syms, ensure_ascii=False),
+                    json.dumps(new_tags, ensure_ascii=False),
+                    new_imp,
+                    eff_drift,
+                    eff_drifted_since,
+                    base_sha,
+                    verified_sha,
+                    eff_hash,
+                    core_tok,
+                    detail_tok,
+                    now,
+                    now if rebind_needed else int(row0["verified_at"] or now),
+                    mid,
+                    ctx.project_id,
+                ),
+            )
+            if (cur.rowcount or 0) == 0:
+                con.execute("ROLLBACK;")
+                raise ValueError(f"Memory update blocked (pinned or inactive): {mid}")
+            if sem_vec and sem_model:
+                upsert_memory_vector(con, mid, sem_model, eff_hash, sem_vec)
+            con.execute("COMMIT;")
+        except BaseException:
+            try:
+                con.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            con.close()
+
+    log_event(
+        data_dir,
+        "ops",
+        "update_memory",
+        project_id=ctx.project_id,
+        slug=ctx.slug,
+        outcome="updated",
+        details={"id": mid, "verify_ok": bool(verify_ok), "redacted": bool(redacted_fields)},
+    )
+    out: dict[str, Any] = {
+        "status": "updated",
+        "project_id": ctx.project_id,
+        "id": mid,
+        "drift_status": "ok" if rebind_needed else str(row0["drift_status"]),
+        "verified_sha": verified_sha,
+        "redacted": bool(redacted_fields),
+    }
+    if redacted_fields:
+        out["redacted_fields"] = redacted_fields
+    return out
 
 
 def _select_wal_window(rows: list[sqlite3.Row], target_wal_id: int, max_rows: int = 8) -> list[sqlite3.Row]:
@@ -773,6 +1134,7 @@ def get_memories_and_wal(
     ids: list[str],
     *,
     project_id: str | None = None,
+    conversation_id: str | None = None,
 ) -> dict[str, Any]:
     """Fetch full M-* memories (with live drift + hit recording) and WAL-* episodes with scrubbed sibling events."""
     from .drift import check_memory_drift
@@ -980,17 +1342,25 @@ def get_memories_and_wal(
     finally:
         con.close()
 
-    # Classify M-* hits as recall (surfaced in recent session_seen) vs search
+    # Classify M-* hits as recall (surfaced in session_seen) vs search; prefer exact conversation_id when supplied
     recall_ids: set[str] = set()
     if hit_ids:
         reg_ro = open_registry_ro(data_dir)
         if reg_ro is not None:
             try:
-                cutoff_seen = int(time.time()) - 86400
-                for srow in reg_ro.execute(
-                    "SELECT surfaced_ids_json FROM session_seen WHERE project_id = ? AND updated_at >= ? ORDER BY updated_at DESC LIMIT 20",
-                    (ctx.project_id, cutoff_seen),
-                ).fetchall():
+                if conversation_id and str(conversation_id).strip():
+                    chash = hashlib.sha256(str(conversation_id).strip().encode("utf-8")).hexdigest()[:16]
+                    srows = reg_ro.execute(
+                        "SELECT surfaced_ids_json FROM session_seen WHERE conv_hash = ?",
+                        (chash,),
+                    ).fetchall()
+                else:
+                    cutoff_seen = int(time.time()) - 86400
+                    srows = reg_ro.execute(
+                        "SELECT surfaced_ids_json FROM session_seen WHERE project_id = ? AND updated_at >= ? ORDER BY updated_at DESC LIMIT 20",
+                        (ctx.project_id, cutoff_seen),
+                    ).fetchall()
+                for srow in srows:
                     try:
                         sids = json.loads(str(srow["surfaced_ids_json"] or "[]"))
                         if isinstance(sids, list):

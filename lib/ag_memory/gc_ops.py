@@ -374,7 +374,7 @@ def prepare_batch(
             con = open_proj_rw(dbp_c)
             lease_inserted = False
             try:
-                con.execute("BEGIN IMMEDIATE;")
+                # Phase 1: Read candidate pending WAL rows WITHOUT holding a project.db write txn
                 cand_wal = list(
                     con.execute(
                         """
@@ -386,7 +386,6 @@ def prepare_batch(
                     ).fetchall()
                 )
                 if not cand_wal:
-                    con.execute("COMMIT;")
                     sync_project_pending_stats(data_dir, con, c_pid)
                     continue
 
@@ -411,7 +410,7 @@ def prepare_batch(
                 ev_ids = [int(r["id"]) for r in cand_wal]
                 max_wal_id = max(ev_ids)
 
-                # Register lease ONLY after confirming non-empty pending WAL (zero fake aborted leases on NO_WORK)
+                # Phase 2: Register lease in registry.db strictly OUTSIDE any project.db write txn
                 reg_ins = open_registry_rw(data_dir)
                 try:
                     reg_ins.execute("BEGIN IMMEDIATE;")
@@ -427,12 +426,51 @@ def prepare_batch(
                 finally:
                     reg_ins.close()
 
+                # Phase 3: Lease the pending rows in project.db atomically (zero cross-DB write lock nesting)
+                orig_ev_count = len(ev_ids)
                 placeholders = ",".join("?" for _ in ev_ids)
-                con.execute(
-                    f"UPDATE wal_events SET processed_state = 'leased', lease_id = ? WHERE id IN ({placeholders})",
+                con.execute("BEGIN IMMEDIATE;")
+                cur_lease = con.execute(
+                    f"UPDATE wal_events SET processed_state = 'leased', lease_id = ? "
+                    f"WHERE id IN ({placeholders}) AND processed_state = 'pending'",
                     [lease_id, *ev_ids],
                 )
+                leased_count = cur_lease.rowcount or 0
+                if leased_count == 0:
+                    con.execute("COMMIT;")
+                    _abort_lease(data_dir, lease_id)
+                    lease_inserted = False
+                    sync_project_pending_stats(data_dir, con, c_pid)
+                    continue
+                if leased_count < orig_ev_count:
+                    actual_ids = [
+                        int(r[0])
+                        for r in con.execute(
+                            "SELECT id FROM wal_events WHERE lease_id = ? AND processed_state = 'leased' ORDER BY id ASC",
+                            (lease_id,),
+                        ).fetchall()
+                    ]
+                    if not actual_ids:
+                        con.execute("COMMIT;")
+                        _abort_lease(data_dir, lease_id)
+                        lease_inserted = False
+                        sync_project_pending_stats(data_dir, con, c_pid)
+                        continue
+                    actual_set = set(actual_ids)
+                    cand_wal = [r for r in cand_wal if int(r["id"]) in actual_set]
+                    ev_ids = actual_ids
                 con.execute("COMMIT;")
+                if leased_count < orig_ev_count:
+                    reg_fix = open_registry_rw(data_dir)
+                    try:
+                        reg_fix.execute("BEGIN IMMEDIATE;")
+                        reg_fix.execute(
+                            "UPDATE gc_leases SET event_ids_json = ?, max_wal_id = ? WHERE lease_id = ?",
+                            (json.dumps(ev_ids), max(ev_ids), lease_id),
+                        )
+                        reg_fix.execute("COMMIT;")
+                    finally:
+                        reg_fix.close()
                 sync_project_pending_stats(data_dir, con, c_pid)
                 wal_rows = cand_wal
                 selected_info = (c_pid, c_root, c_slug, c_branch, c_def_br, dbp_c)
@@ -498,6 +536,7 @@ def prepare_batch(
                 )
             uniq_paths = list(dict.fromkeys(str(p) for p in all_paths if str(p).strip()))[:8]
             rel_query = " ".join([*uniq_paths, *text_hints])[:400]
+            rcfg = cfg.get("recall") or {}
             related_l2 = search_memories(
                 con_ro,
                 target_pid,
@@ -508,6 +547,12 @@ def prepare_batch(
                 layer="L2_SEMANTIC",
                 limit=20,
                 strict_paths=False,
+                dampen_min_surfaced=int(rcfg.get("dampen_min_surfaced", 15)),
+                dampen_factor=float(rcfg.get("dampen_factor", 0.90)),
+                dampen_decay_base=float(rcfg.get("dampen_decay_base", rcfg.get("dampen_factor", 0.90))),
+                extra_stop_words=list(rcfg.get("extra_stop_words") or []),
+                semantic_config=rcfg.get("semantic"),
+                data_dir=data_dir,
             )
         finally:
             con_ro.close()
@@ -537,6 +582,126 @@ def prepare_batch(
         "pinned_redlines": pinned_redlines,
         "related_l2": related_l2,
     }
+
+
+def renew_lease(
+    data_dir: str,
+    lease_id: str,
+    *,
+    extend_sec: int | None = None,
+) -> dict[str, Any]:
+    """Extend an active uncommitted GC lease TTL so long pauses or laptop sleep never orphan a live distillation."""
+    if not lease_id:
+        raise ValueError("lease_id is required")
+    cfg = load_config(data_dir)
+    default_ttl = int(cfg["gc"]["lease_ttl_sec"])
+    eff_ext = max(60, min(3600, int(extend_sec or default_ttl)))
+    now = int(time.time())
+    new_expires = now + eff_ext
+
+    reg = open_registry_rw(data_dir)
+    try:
+        reg.execute("BEGIN IMMEDIATE;")
+        lrow = reg.execute("SELECT project_id, expires_at, committed_at FROM gc_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+        if lrow is None:
+            reg.execute("ROLLBACK;")
+            raise ValueError("Unknown lease_id")
+        if lrow["committed_at"] is not None:
+            reg.execute("ROLLBACK;")
+            raise ValueError("Lease already committed or aborted")
+        if int(lrow["expires_at"]) < now:
+            reg.execute("ROLLBACK;")
+            raise ValueError("Lease already expired")
+        eff_expires = max(int(lrow["expires_at"]), new_expires)
+        reg.execute("UPDATE gc_leases SET expires_at = ? WHERE lease_id = ?", (eff_expires, lease_id))
+        reg.execute("COMMIT;")
+        pid = str(lrow["project_id"])
+    except BaseException:
+        try:
+            reg.execute("ROLLBACK;")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        reg.close()
+
+    log_event(
+        data_dir,
+        "gc",
+        "renew_lease",
+        project_id=pid,
+        outcome="renewed",
+        details={"lease_id": lease_id, "expires_at": eff_expires},
+    )
+    return {"status": "renewed", "lease_id": lease_id, "project_id": pid, "expires_at": eff_expires}
+
+
+def release_lease(
+    data_dir: str,
+    lease_id: str,
+) -> dict[str, Any]:
+    """Explicitly abort an active lease and immediately return its leased WAL rows to 'pending'."""
+    if not lease_id:
+        raise ValueError("lease_id is required")
+    reg_ro = open_registry_ro(data_dir)
+    if reg_ro is None:
+        raise ValueError("Registry unavailable")
+    try:
+        lrow = reg_ro.execute("SELECT project_id, committed_at FROM gc_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+    finally:
+        reg_ro.close()
+    if lrow is None:
+        raise ValueError("Unknown lease_id")
+    if lrow["committed_at"] is not None:
+        raise ValueError("Lease already committed or aborted")
+    pid = str(lrow["project_id"])
+    dbp = find_project_db_by_id(data_dir, pid)
+    released_wal = 0
+
+    with project_lock(data_dir, pid):
+        if dbp and os.path.exists(dbp):
+            con = open_proj_rw(dbp)
+            try:
+                con.execute("BEGIN IMMEDIATE;")
+                conv_rows = con.execute(
+                    "SELECT DISTINCT conversation_id FROM wal_events WHERE project_id = ? AND lease_id = ? AND processed_state = 'leased'",
+                    (pid, lease_id),
+                ).fetchall()
+                cur = con.execute(
+                    "UPDATE wal_events SET processed_state = 'pending', lease_id = NULL "
+                    "WHERE project_id = ? AND lease_id = ? AND processed_state = 'leased'",
+                    (pid, lease_id),
+                )
+                released_wal = cur.rowcount or 0
+                for cr in conv_rows:
+                    recompute_wal_episode(
+                        con,
+                        pid,
+                        str(cr["conversation_id"]),
+                        bump_edit_seq=False,
+                        mark_stop_synced=False,
+                    )
+                con.execute("COMMIT;")
+                sync_project_pending_stats(data_dir, con, pid)
+            except BaseException:
+                try:
+                    con.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                con.close()
+        _abort_lease(data_dir, lease_id)
+
+    log_event(
+        data_dir,
+        "gc",
+        "release_lease",
+        project_id=pid,
+        outcome="released",
+        details={"lease_id": lease_id, "released_wal": released_wal},
+    )
+    return {"status": "released", "lease_id": lease_id, "project_id": pid, "released_wal": released_wal}
 
 
 def _prepare_commit_upserts(
@@ -642,6 +807,7 @@ def commit_batch(
     prepared = _prepare_commit_upserts(upserts or [], root_path, default_branch, is_git, sem_cfg=sem_cfg, data_dir=data_dir)
 
     committed_ids: list[str] = []
+    rebind_targets: list[tuple[str, list[str]]] = []
     archived_count = 0
     ev_ids: list[int] = []
     still_pending = 0
@@ -720,6 +886,10 @@ def commit_batch(
                     dedup_title_threshold=float(dedup_cfg.get("title_threshold", 0.85)),
                 )
                 committed_ids.append(str(res_u["id"]))
+                if res_u.get("_needs_sha_rebind") and res_u.get("status") == "active":
+                    eff_p = list(res_u.get("_eff_paths") or [])
+                    if eff_p:
+                        rebind_targets.append((str(res_u["id"]), eff_p))
 
             if ev_ids:
                 final_state = "distilled" if (prepared or arch_list) else "discarded"
@@ -794,6 +964,30 @@ def commit_batch(
                 )
         finally:
             con.close()
+
+        # Rebind merged eff_paths verified_sha strictly OUTSIDE any SQLite write transaction
+        if rebind_targets:
+            computed_rebinds: list[tuple[str, str | None, str | None]] = []
+            for mid_rb, eff_p in rebind_targets:
+                eb, ev = compute_verified_binding(root_path, default_branch, eff_p, is_git)
+                computed_rebinds.append((mid_rb, eb, ev))
+            con_rb = open_proj_rw(dbp)
+            try:
+                con_rb.execute("BEGIN IMMEDIATE;")
+                for mid_rb, eb, ev in computed_rebinds:
+                    con_rb.execute(
+                        "UPDATE memories SET base_sha = COALESCE(?, base_sha), verified_sha = ? WHERE id = ? AND pinned = 0",
+                        (eb, ev, mid_rb),
+                    )
+                con_rb.execute("COMMIT;")
+            except BaseException:
+                try:
+                    con_rb.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                con_rb.close()
 
     log_event(
         data_dir,
@@ -1304,6 +1498,30 @@ def list_open_conflicts_with_slices(
                         "code_slices": "",
                     }
                 )
+            fm_rows = con.execute(
+                """
+                SELECT * FROM memories
+                WHERE project_id = ? AND status = 'active' AND pinned = 0 AND layer = 'L2_SEMANTIC'
+                  AND drift_status = 'file_modified'
+                  AND MAX(verified_at, updated_at) < ?
+                ORDER BY MAX(verified_at, updated_at) ASC LIMIT 10
+                """,
+                (project_id, pathless_cutoff),
+            ).fetchall()
+            for r in fm_rows:
+                ps = json.loads(r["paths_json"] or "[]")
+                syms = json.loads(r["symbols_json"] or "[]")
+                out.append(
+                    {
+                        "conflict_id": f"DRIFT-{r['id']}",
+                        "target_id": str(r["id"]),
+                        "title": f"[file_modified_review] {r['title']}",
+                        "summary": str(r["summary"]),
+                        "kind": "file_modified_review",
+                        "last_verified_at": max(int(r["verified_at"] or 0), int(r["updated_at"] or 0)),
+                        "code_slices": read_code_slices(ctx.root_path, ps, syms),
+                    }
+                )
     finally:
         con.close()
     return out
@@ -1360,6 +1578,7 @@ def audit_project_memories(
                   SUM(CASE WHEN length(trim(body)) = 0 THEN 1 ELSE 0 END) AS empty_body_cnt,
                   SUM(CASE WHEN paths_json = '[]' THEN 1 ELSE 0 END) AS pathless_cnt,
                   SUM(CASE WHEN drift_status IN ('path_missing', 'symbol_missing') THEN 1 ELSE 0 END) AS drifted_cnt,
+                  SUM(CASE WHEN drift_status = 'file_modified' THEN 1 ELSE 0 END) AS file_modified_cnt,
                   SUM(CASE WHEN drift_status IN ('path_missing', 'symbol_missing') AND drifted_since = 0 THEN 1 ELSE 0 END) AS drifted_zero_cnt
                 FROM memories WHERE project_id = ? AND status = 'active'
                 """,
@@ -1417,6 +1636,27 @@ def audit_project_memories(
                     (pid, pathless_cutoff),
                 ).fetchall()
             ]
+            file_modified_review = [
+                {
+                    "conflict_id": f"DRIFT-{r['id']}",
+                    "target_id": str(r["id"]),
+                    "kind": str(r["kind"]),
+                    "layer": str(r["layer"]),
+                    "title": str(r["title"]),
+                    "paths": json.loads(r["paths_json"] or "[]"),
+                    "last_verified_at": max(int(r["verified_at"] or 0), int(r["updated_at"] or 0)),
+                }
+                for r in con.execute(
+                    """
+                    SELECT id, kind, layer, title, paths_json, verified_at, updated_at
+                    FROM memories
+                    WHERE project_id = ? AND status = 'active' AND pinned = 0
+                      AND drift_status = 'file_modified'
+                    ORDER BY MAX(verified_at, updated_at) ASC LIMIT 20
+                    """,
+                    (pid,),
+                ).fetchall()
+            ]
             near_dups = find_near_duplicates_in_project(con, pid, limit=20)
         finally:
             con.close()
@@ -1437,6 +1677,7 @@ def audit_project_memories(
                     "empty_body_count": int(agg["empty_body_cnt"] or 0) if agg else 0,
                     "pathless_count": int(agg["pathless_cnt"] or 0) if agg else 0,
                     "drifted_count": int(agg["drifted_cnt"] or 0) if agg else 0,
+                    "file_modified_count": int(agg["file_modified_cnt"] or 0) if agg else 0,
                     "drifted_since_zero_count": int(agg["drifted_zero_cnt"] or 0) if agg else 0,
                     "open_conflicts_count": len(explicit_conflicts),
                     "stale_drift_count": len(stale_drift),
@@ -1449,6 +1690,7 @@ def audit_project_memories(
                 "conflicts": explicit_conflicts,
                 "stale_drift": stale_drift,
                 "active_drift": active_drift,
+                "file_modified_review": file_modified_review,
                 "pathless_review": pathless_review,
                 "near_duplicates": near_dups,
             }

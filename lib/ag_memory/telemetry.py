@@ -381,6 +381,7 @@ def collect_stats(
     finally:
         reg.close()
 
+    lease_ttl_fallback = int(load_config(data_dir).get("gc", {}).get("lease_ttl_sec", 600))
     durs: list[float] = []
     for lr in lrows:
         lease_stats["total_batches"] += 1
@@ -399,7 +400,8 @@ def collect_stats(
         else:
             lease_stats["committed"] += 1
             lease_stats["total_wal_distilled"] += len(ev_ids)
-            started = int(lr["expires_at"]) - 600
+            claimed_at = _row_int(lr, "claimed_at", 0)
+            started = claimed_at if claimed_at > 0 else (int(lr["expires_at"]) - lease_ttl_fallback)
             if int(ca) >= started:
                 durs.append(float(int(ca) - started))
     if durs:

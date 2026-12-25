@@ -9,7 +9,7 @@ import subprocess
 import time
 from typing import Any
 
-from .config import load_config
+from .config import load_config, write_file_atomic_secure
 from .db import open_proj_ro, open_proj_rw, open_registry_rw
 from .git_ctx import (
     is_branch_memory_merged,
@@ -59,6 +59,7 @@ def check_memory_drift(
     file_cache: dict[str, str | None] | None = None,
     sha_diff_cache: dict[str, set[str] | None] | None = None,
     dirty_paths_cache: dict[str, set[str] | None] | None = None,
+    sha_cum_cache: dict[str, frozenset[str]] | None = None,
 ) -> str | None:
     """Safely check path & symbol drift with secret exclusion, per-sweep caching & timeout isolation."""
     from .scrub import is_secret_path
@@ -132,30 +133,38 @@ def check_memory_drift(
                     return "symbol_missing"
 
     if is_git and verified_sha and clean_paths:
-        if sha_diff_cache is not None:
-            if verified_sha not in sha_diff_cache:
-                t_diff = _rem_timeout(deadline, 1.0)
+        skip_committed_diff = bool(
+            sha_cum_cache is not None
+            and verified_sha in sha_cum_cache
+            and not _paths_intersect_dirty(clean_paths, root_path, sha_cum_cache[verified_sha])
+        )
+        if not skip_committed_diff:
+            if sha_diff_cache is not None:
+                if verified_sha not in sha_diff_cache:
+                    t_diff = _rem_timeout(deadline, 1.0)
+                    if t_diff is None:
+                        return None
+                    diff_n = run_git_ro(root_path, ["diff", "--name-only", verified_sha, "HEAD"], timeout=t_diff)
+                    if diff_n.returncode != 0:
+                        sha_diff_cache[verified_sha] = None
+                    else:
+                        sha_diff_cache[verified_sha] = _parse_name_only_paths(diff_n.stdout, root_path)
+                changed_committed = sha_diff_cache.get(verified_sha)
+                if changed_committed is None:
+                    return None
+                if _paths_intersect_dirty(clean_paths, root_path, changed_committed):
+                    return "file_modified"
+            else:
+                t_diff = _rem_timeout(deadline, 0.8)
                 if t_diff is None:
                     return None
-                diff_n = run_git_ro(root_path, ["diff", "--name-only", verified_sha, "HEAD"], timeout=t_diff)
-                if diff_n.returncode != 0:
-                    sha_diff_cache[verified_sha] = None
-                else:
-                    sha_diff_cache[verified_sha] = _parse_name_only_paths(diff_n.stdout, root_path)
-            changed_committed = sha_diff_cache.get(verified_sha)
-            if changed_committed is None:
-                return None
-            if _paths_intersect_dirty(clean_paths, root_path, changed_committed):
-                return "file_modified"
-        else:
-            t_diff = _rem_timeout(deadline, 0.8)
-            if t_diff is None:
-                return None
-            diff_q = run_git_ro(root_path, ["diff", "--quiet", verified_sha, "HEAD", "--", *clean_paths], timeout=t_diff)
-            if diff_q.returncode == 1:
-                return "file_modified"
-            if diff_q.returncode != 0:
-                return None
+                diff_q = run_git_ro(
+                    root_path, ["diff", "--quiet", verified_sha, "HEAD", "--", *clean_paths], timeout=t_diff
+                )
+                if diff_q.returncode == 1:
+                    return "file_modified"
+                if diff_q.returncode != 0:
+                    return None
 
         # Also detect uncommitted dirty modifications on cited paths (cached per sweep when available)
         if dirty_paths_cache is not None:
@@ -200,7 +209,7 @@ def _collect_dirty_paths(root_path: str) -> tuple[set[str], bool]:
     return dirty, True
 
 
-def _paths_intersect_dirty(mem_paths: list[str], root_path: str, dirty_paths: set[str]) -> bool:
+def _paths_intersect_dirty(mem_paths: list[str], root_path: str, dirty_paths: set[str] | frozenset[str]) -> bool:
     if not mem_paths or not dirty_paths:
         return False
     for mp in mem_paths:
@@ -212,6 +221,85 @@ def _paths_intersect_dirty(mem_paths: list[str], root_path: str, dirty_paths: se
         if any(dp.startswith(norm + "/") or norm.startswith(dp + "/") for dp in dirty_paths):
             return True
     return False
+
+
+def _build_sha_cumulative_cache(
+    root_path: str,
+    target_shas: set[str],
+    deadline: float | None,
+) -> dict[str, frozenset[str]]:
+    """Build cumulative changed-file sets along first-parent history in one git log call."""
+    if len(target_shas) < 3:
+        return {}
+    t_log = _rem_timeout(deadline, 0.6)
+    if t_log is None:
+        return {}
+    res = run_git_ro(
+        root_path,
+        [
+            "log",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "--no-renames",
+            "--name-only",
+            "-n",
+            "200",
+            "--format=@@SHA:%H",
+        ],
+        timeout=t_log,
+    )
+    if res.returncode != 0:
+        return {}
+    cum: dict[str, frozenset[str]] = {}
+    acc: set[str] = set()
+    for line in res.stdout.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        if raw.startswith("@@SHA:"):
+            sha = raw[6:].strip()
+            if sha in target_shas and sha not in cum:
+                cum[sha] = frozenset(acc)
+                if len(cum) == len(target_shas):
+                    break
+            continue
+        norm = normalize_rel_path(raw.strip('"'), root_path)
+        if norm:
+            acc.add(norm)
+    return cum
+
+
+def _record_gc_complete_heartbeat(data_dir: str, project_id: str, now: int) -> None:
+    """Update gc_heartbeat.json with GC completion timestamp and clear stale backoff counters."""
+    hb_path = os.path.join(data_dir, "gc_heartbeat.json")
+    payload: dict[str, Any] = {}
+    if os.path.isfile(hb_path):
+        try:
+            with open(hb_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                payload = loaded
+        except (OSError, ValueError, TypeError):
+            payload = {}
+    iso_now = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
+    payload["last_gc_complete_at"] = int(now)
+    payload["last_gc_complete_iso"] = iso_now
+    payload["last_gc_project_id"] = str(project_id)
+    if not payload.get("checked_at"):
+        payload["checked_at"] = int(now)
+        payload["checked_iso"] = iso_now
+    if int(payload.get("consecutive_failures") or 0) > 0:
+        payload["consecutive_failures"] = 0
+        payload["next_retry_at"] = 0
+        payload["last_evaluated_spawn_at"] = max(
+            int(payload.get("last_evaluated_spawn_at") or 0),
+            int(payload.get("last_spawn_at") or 0),
+            int(now),
+        )
+    try:
+        write_file_atomic_secure(hb_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", 0o600)
+    except OSError:
+        pass
 
 
 def _mark_sweep_registry(
@@ -293,31 +381,64 @@ def tier0_sweep(
     if not os.path.isdir(ctx.root_path):
         return {"status": "skipped", "reason": "unreachable_root"}
 
-    same_sha = bool((not force) and ctx.is_git and ctx.head_sha and prow and prow["last_sweep_sha"] == ctx.head_sha)
+    raw_sweep_sha = str(prow["last_sweep_sha"] or "") if prow else ""
+    was_dirty_sweep = raw_sweep_sha.endswith(":dirty")
+    prev_sweep_sha = raw_sweep_sha[: -len(":dirty")] if was_dirty_sweep else raw_sweep_sha
+    same_sha = bool((not force) and ctx.is_git and ctx.head_sha and prev_sweep_sha == ctx.head_sha)
     dirty_paths: set[str] = set()
     status_ok = False
+    recheck_ids: set[str] = set()
     if (not force) and ctx.is_git:
         dirty_paths, status_ok = _collect_dirty_paths(ctx.root_path)
-        if same_sha and (not status_ok or not dirty_paths):
-            has_unhealed_zero = False
+        if same_sha:
             con_chk = open_proj_ro(dbp)
             if con_chk is not None:
                 try:
-                    has_unhealed_zero = (
-                        con_chk.execute(
-                            "SELECT 1 FROM memories WHERE project_id = ? AND status = 'active' AND pinned = 0 "
-                            "AND drift_status IN ('path_missing', 'symbol_missing') AND drifted_since = 0 LIMIT 1",
-                            (ctx.project_id,),
-                        ).fetchone()
-                        is not None
+                    fm_clause = (
+                        "(pinned = 0 AND drift_status = 'file_modified')"
+                        if was_dirty_sweep
+                        else "(pinned = 0 AND drift_status = 'file_modified' AND verified_sha = ?)"
                     )
+                    recheck_params: tuple[Any, ...] = (
+                        (ctx.project_id, ctx.project_id)
+                        if was_dirty_sweep
+                        else (ctx.project_id, ctx.head_sha or "", ctx.project_id)
+                    )
+                    recheck_rows = con_chk.execute(
+                        f"""
+                        SELECT id FROM memories
+                        WHERE project_id = ? AND status = 'active'
+                          AND (
+                            (pinned = 0 AND drift_status IN ('path_missing', 'symbol_missing'))
+                            OR {fm_clause}
+                            OR (pinned = 1 AND id IN (
+                                SELECT supersedes_id FROM memories
+                                WHERE project_id = ? AND status = 'conflict'
+                                  AND tags_json LIKE '%"drift-alert"%'
+                                  AND why_context LIKE 'tier0_sweep detected %'
+                                  AND supersedes_id IS NOT NULL
+                            ))
+                          )
+                        """,
+                        recheck_params,
+                    ).fetchall()
+                    recheck_ids = {str(r["id"]) for r in recheck_rows}
                 finally:
                     con_chk.close()
-            if not has_unhealed_zero:
-                if mark_gc_complete:
-                    _mark_sweep_registry(data_dir, ctx.project_id, last_gc_at=int(time.time()))
-                return {"status": "cached", "project_id": ctx.project_id, "head_sha": ctx.head_sha}
-            same_sha = False
+        if same_sha and (not status_ok or not dirty_paths) and not recheck_ids:
+            now_c = int(time.time())
+            if was_dirty_sweep and status_ok and not dirty_paths and ctx.head_sha:
+                _mark_sweep_registry(
+                    data_dir,
+                    ctx.project_id,
+                    last_sweep_sha=ctx.head_sha,
+                    last_gc_at=now_c if mark_gc_complete else None,
+                )
+            elif mark_gc_complete:
+                _mark_sweep_registry(data_dir, ctx.project_id, last_gc_at=now_c)
+            if mark_gc_complete:
+                _record_gc_complete_heartbeat(data_dir, ctx.project_id, now_c)
+            return {"status": "cached", "project_id": ctx.project_id, "head_sha": ctx.head_sha}
 
     if ctx.is_git:
         chk_t = _rem_timeout(deadline, 0.8)
@@ -343,7 +464,7 @@ def tier0_sweep(
     now = int(time.time())
     on_default = (not ctx.is_git) or (ctx.branch == ctx.default_branch)
     allow_fallback = bool(force or mark_gc_complete)
-    dirty_only = bool(same_sha and dirty_paths)
+    dirty_only = bool(same_sha and (dirty_paths or recheck_ids))
     promotions_plan: list[tuple[str, str]] = []
     drift_plan: list[tuple[str, str]] = []
     pinned_alert_plan: list[tuple[str, str, str, list[str], list[str], str]] = []
@@ -354,6 +475,16 @@ def tier0_sweep(
     file_cache: dict[str, str | None] = {}
     sha_diff_cache: dict[str, set[str] | None] = {ctx.head_sha: set()} if (ctx.head_sha and not force) else {}
     dirty_paths_cache: dict[str, set[str] | None] = {"wt": dirty_paths} if status_ok else {}
+    distinct_shas = {
+        str(r["verified_sha"])
+        for r in rows
+        if r["verified_sha"] and str(r["verified_sha"]) != (ctx.head_sha or "")
+    }
+    sha_cum_cache: dict[str, frozenset[str]] = (
+        _build_sha_cumulative_cache(ctx.root_path, distinct_shas, deadline)
+        if (ctx.is_git and not dirty_only and len(distinct_shas) >= 3)
+        else {}
+    )
 
     for r in rows:
         mem_id = str(r["id"])
@@ -363,7 +494,7 @@ def tier0_sweep(
         r_branch = str(r["scope_branch"])
         eff_branch = r_branch
 
-        if dirty_only and not _paths_intersect_dirty(paths, ctx.root_path, dirty_paths):
+        if dirty_only and (mem_id not in recheck_ids) and not _paths_intersect_dirty(paths, ctx.root_path, dirty_paths):
             continue
 
         if deadline is not None and time.monotonic() >= deadline:
@@ -405,6 +536,7 @@ def tier0_sweep(
                     file_cache=file_cache,
                     sha_diff_cache=sha_diff_cache,
                     dirty_paths_cache=dirty_paths_cache,
+                    sha_cum_cache=sha_cum_cache,
                 )
                 if drift is None:
                     skipped_timeout += 1
@@ -422,9 +554,9 @@ def tier0_sweep(
                     or (drift == "ok" and cur_drifted_since != 0)
                 ):
                     drift_plan.append((mem_id, drift))
-                elif paths or symbols:
-                    # Only refresh verified_at when actual paths or symbols were verified;
-                    # pathless/symbol-less memories must keep aging into pathless_review (REVIEW-M-*).
+                elif drift == "ok" and (paths or symbols):
+                    # Only refresh verified_at when actual paths or symbols are verified ok;
+                    # pathless/symbol-less and drifted/file_modified memories must keep aging into review queues.
                     ok_checked_ids.append(mem_id)
         except (OSError, subprocess.SubprocessError):
             skipped_timeout += 1
@@ -521,13 +653,15 @@ def tier0_sweep(
         finally:
             con.close()
 
-    # Do not poison last_sweep_sha on feature branches or DETACHED HEAD where default-branch/'*' memories were skipped
+    # Do not poison last_sweep_sha on feature branches or DETACHED HEAD where default-branch/'*' memories were skipped.
+    # Tag ':dirty' when the working tree had uncommitted changes so a subsequent git checkout heals file_modified rows
+    # even when their verified_sha != HEAD, while clean repos still return instant cached.
     is_detached = bool(ctx.is_git and ctx.branch.startswith("DETACHED:"))
-    sweep_sha_update = (
-        ctx.head_sha
-        if (ctx.is_git and ctx.head_sha and on_default and skipped_timeout == 0 and not is_detached)
-        else None
-    )
+    has_dirty_wt = bool(ctx.is_git and status_ok and dirty_paths)
+    if ctx.is_git and ctx.head_sha and on_default and skipped_timeout == 0 and not is_detached:
+        sweep_sha_update: str | None = f"{ctx.head_sha}:dirty" if has_dirty_wt else ctx.head_sha
+    else:
+        sweep_sha_update = None
     sweep_at_update = now if (sweep_sha_update is not None or (not ctx.is_git and skipped_timeout == 0)) else None
     seen_update = None if mark_gc_complete else (now if sweep_sha_update is not None else None)
     gc_update = now if mark_gc_complete else None
@@ -539,6 +673,8 @@ def tier0_sweep(
         last_seen_at=seen_update,
         last_gc_at=gc_update,
     )
+    if mark_gc_complete:
+        _record_gc_complete_heartbeat(data_dir, ctx.project_id, now)
 
     dur_ms = (time.monotonic() - t0) * 1000.0
     res = {

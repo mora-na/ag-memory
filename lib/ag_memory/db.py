@@ -788,7 +788,7 @@ HIT_BUFFER = HitBuffer(flush_threshold=1, flush_interval_sec=30.0)
 
 
 def record_surfaced_nonblocking(db_path: str, mem_ids: list[str]) -> bool:
-    """Increment memory_hits.surfaced_count with busy_timeout=0; safe on locked or unmigrated DBs."""
+    """Increment memory_hits.surfaced_count with a short 50ms busy_timeout; safe on locked or unmigrated DBs."""
     if not db_path or not mem_ids or not os.path.exists(db_path):
         return False
     uniq_ids = list(dict.fromkeys(mid for mid in mem_ids if mid))
@@ -797,8 +797,8 @@ def record_surfaced_nonblocking(db_path: str, mem_ids: list[str]) -> bool:
     now = int(time.time())
     con: sqlite3.Connection | None = None
     try:
-        con = sqlite3.connect(db_path, timeout=0.0, isolation_level=None)
-        con.execute("PRAGMA busy_timeout = 0;")
+        con = sqlite3.connect(db_path, timeout=0.05, isolation_level=None)
+        con.execute("PRAGMA busy_timeout = 50;")
         uv_row = con.execute("PRAGMA user_version;").fetchone()
         if uv_row and int(uv_row[0]) > SCHEMA_VERSION:
             return False
