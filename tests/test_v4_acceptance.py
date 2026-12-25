@@ -565,12 +565,12 @@ class TestV4Acceptance(unittest.TestCase):
             res = migrate_all(tmp)
             self.assertEqual(res["target_version"], SCHEMA_VERSION)
             bdir = str(res["backup_dir"])
-            self.assertTrue(os.path.basename(bdir).startswith("pre-migrate-v5-"))
+            self.assertTrue(os.path.basename(bdir).startswith(f"pre-migrate-v{SCHEMA_VERSION}-"))
 
             p2 = sqlite3.connect(proj_path)
             p2.row_factory = sqlite3.Row
             try:
-                self.assertEqual(p2.execute("PRAGMA user_version").fetchone()[0], 5)
+                self.assertEqual(p2.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
                 m = p2.execute("SELECT supersedes_id, drifted_since FROM memories WHERE id='M-self'").fetchone()
                 self.assertIsNone(m["supersedes_id"])
                 self.assertEqual(m["drifted_since"], 0)

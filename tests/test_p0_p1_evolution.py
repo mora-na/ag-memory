@@ -435,7 +435,11 @@ class TestP0P1Evolution(unittest.TestCase):
         for tname in ("search", "get", "record"):
             self.assertEqual(
                 tools[tname]["inputSchema"].get("anyOf"),
-                [{"required": ["workspace_path"]}, {"required": ["project_id"]}],
+                [
+                    {"required": ["workspace_path"]},
+                    {"required": ["project_id"]},
+                    {"properties": {"scope": {"const": "global"}}, "required": ["scope"]},
+                ],
             )
         self.assertFalse(tools["record"]["annotations"]["idempotentHint"])
 

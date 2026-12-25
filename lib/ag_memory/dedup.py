@@ -13,7 +13,12 @@ _ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _CAMEL_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _HEX_ID_STRIP_RE = re.compile(r"\b(?:M-[0-9a-f]{8,}|[0-9a-f]{12,64})\b", re.IGNORECASE)
-_NUM_VER_RE = re.compile(r"(?<![0-9.])\d+(?:\.\d+)*(?![0-9.])")
+_ISO_DATE_STRIP_RE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
+_PAREN_COUNT_STRIP_RE = re.compile(
+    r"[（(]\s*\d+\s*(?:条|个|次|项|文件|行|篇|items?|rows?|files?|lines?|entries|records?)\s*[）)]",
+    re.IGNORECASE,
+)
+_NUM_VER_RE = re.compile(r"(?<![0-9.])(?:0[ox][0-9a-f]+|v?\d+(?:\.\d+)*)(?![0-9.])", re.IGNORECASE)
 
 _DEDUP_STOP_WORDS = frozenset(
     {
@@ -61,11 +66,15 @@ def canonical_text(text: str) -> str:
 
 
 def numeric_signature(text: str) -> set[str]:
-    """Extract normalized version and numeric literals (including CJK/unit-attached forms) so distinct versions/codes never auto-merge."""
+    """Extract version, threshold, port, mode, and status numbers while ignoring ISO dates and parenthetical prose counts."""
     cleaned = _HEX_ID_STRIP_RE.sub(" ", text or "")
+    cleaned = _ISO_DATE_STRIP_RE.sub(" ", cleaned)
+    cleaned = _PAREN_COUNT_STRIP_RE.sub(" ", cleaned)
     out: set[str] = set()
     for m in _NUM_VER_RE.finditer(cleaned):
-        raw = m.group(0).strip()
+        raw = m.group(0).strip().lower()
+        if raw.startswith("v") and len(raw) > 1 and raw[1].isdigit():
+            raw = raw[1:]
         if raw:
             out.add(raw)
     return out
@@ -244,7 +253,7 @@ def find_best_near_duplicate(
     rows = con.execute(
         """
         SELECT id, layer, kind, status, pinned, drift_status, drifted_since, importance, confidence,
-               title, summary, why_context, body, paths_json, symbols_json, tags_json, content_hash
+               title, summary, why_context, body, paths_json, symbols_json, tags_json, search_aliases, content_hash
         FROM memories
         WHERE project_id = ? AND scope_branch = ? AND kind = ? AND status = 'active'
         ORDER BY pinned DESC, updated_at DESC
@@ -290,6 +299,8 @@ def find_near_duplicates_in_project(
     *,
     similarity_threshold: float = 0.68,
     title_threshold: float = 0.80,
+    cross_kind: bool = True,
+    cross_kind_threshold: float = 0.84,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
     """Scan active memories in a project using O(N) feature precomputation + inverted token index."""
@@ -308,16 +319,15 @@ def find_near_duplicates_in_project(
     if len(rows) < 2:
         return []
 
-    groups: dict[tuple[str, str], list[tuple[sqlite3.Row, _DedupFeatures]]] = collections.defaultdict(list)
-    for r in rows:
-        feat = _extract_features(str(r["title"]), str(r["summary"]), _safe_json_str_list(r["symbols_json"]))
-        groups[(str(r["scope_branch"]), str(r["kind"]))].append((r, feat))
-
-    pairs: list[dict[str, Any]] = []
-    for (scope_branch, kind), items in groups.items():
+    def _scan_items(
+        items: list[tuple[sqlite3.Row, _DedupFeatures]],
+        *,
+        sim_th: float,
+        title_th: float,
+        only_cross_kind: bool,
+    ) -> list[dict[str, Any]]:
         if len(items) < 2:
-            continue
-        # Build token & canonical-title inverted index so disjoint pairs are never compared
+            return []
         postings: dict[str, list[int]] = collections.defaultdict(list)
         canon_buckets: dict[str, list[int]] = collections.defaultdict(list)
         for idx, (_r, feat) in enumerate(items):
@@ -326,7 +336,6 @@ def find_near_duplicates_in_project(
             for tok in feat.comb_toks:
                 postings[tok].append(idx)
 
-        # Count shared tokens per candidate pair; require >= 2 shared tokens (or identical canonical title)
         seen_pairs: set[tuple[int, int]] = set()
         for bucket in canon_buckets.values():
             if len(bucket) >= 2:
@@ -337,8 +346,6 @@ def find_near_duplicates_in_project(
 
         overlap_counts: dict[tuple[int, int], int] = collections.defaultdict(int)
         n_items = len(items)
-        # In large groups (>80 items), ultra-common boilerplate tokens (>60% df) create O(N^2) pair noise.
-        # Skip those boilerplate postings while preserving full accuracy via remaining distinctive tokens + canon_buckets.
         freq_cap = max(80, int(n_items * 0.6)) if n_items > 80 else n_items
         for idxs in postings.values():
             m = len(idxs)
@@ -355,29 +362,61 @@ def find_near_duplicates_in_project(
             if shared >= 2:
                 seen_pairs.add(key)
 
+        out_pairs: list[dict[str, Any]] = []
         for i, j in seen_pairs:
             ra, fa = items[i]
             rb, fb = items[j]
+            ka = str(ra["kind"])
+            kb = str(rb["kind"])
+            if only_cross_kind and ka == kb:
+                continue
             is_match, comb_sim, title_sim = _pair_similarity_features(
                 fa,
                 fb,
-                similarity_threshold=similarity_threshold,
-                title_threshold=title_threshold,
+                similarity_threshold=sim_th,
+                title_threshold=title_th,
                 enforce_numeric_guard=False,
             )
             if is_match:
-                pairs.append(
-                    {
-                        "id_a": str(ra["id"]),
-                        "id_b": str(rb["id"]),
-                        "kind": kind,
-                        "scope_branch": scope_branch,
-                        "title_a": str(ra["title"]),
-                        "title_b": str(rb["title"]),
-                        "similarity": round(comb_sim, 4),
-                        "title_similarity": round(title_sim, 4),
-                        "numeric_diff": fa.nums != fb.nums,
-                    }
+                entry: dict[str, Any] = {
+                    "id_a": str(ra["id"]),
+                    "id_b": str(rb["id"]),
+                    "kind": ka if ka == kb else f"{ka}|{kb}",
+                    "scope_branch": str(ra["scope_branch"]),
+                    "title_a": str(ra["title"]),
+                    "title_b": str(rb["title"]),
+                    "similarity": round(comb_sim, 4),
+                    "title_similarity": round(title_sim, 4),
+                    "numeric_diff": fa.nums != fb.nums,
+                }
+                if only_cross_kind:
+                    entry["cross_kind"] = True
+                    entry["kind_a"] = ka
+                    entry["kind_b"] = kb
+                out_pairs.append(entry)
+        return out_pairs
+
+    by_branch_kind: dict[tuple[str, str], list[tuple[sqlite3.Row, _DedupFeatures]]] = collections.defaultdict(list)
+    by_branch: dict[str, list[tuple[sqlite3.Row, _DedupFeatures]]] = collections.defaultdict(list)
+    for r in rows:
+        feat = _extract_features(str(r["title"]), str(r["summary"]), _safe_json_str_list(r["symbols_json"]))
+        br = str(r["scope_branch"])
+        by_branch_kind[(br, str(r["kind"]))].append((r, feat))
+        if cross_kind:
+            by_branch[br].append((r, feat))
+
+    pairs: list[dict[str, Any]] = []
+    for items in by_branch_kind.values():
+        pairs.extend(_scan_items(items, sim_th=similarity_threshold, title_th=title_threshold, only_cross_kind=False))
+    if cross_kind:
+        for items in by_branch.values():
+            pairs.extend(
+                _scan_items(
+                    items,
+                    sim_th=cross_kind_threshold,
+                    title_th=max(title_threshold, cross_kind_threshold),
+                    only_cross_kind=True,
                 )
+            )
     pairs.sort(key=lambda x: x["similarity"], reverse=True)
     return pairs[: max(1, int(limit or 20))]

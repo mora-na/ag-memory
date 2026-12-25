@@ -620,6 +620,8 @@ def _append_or_dedup_file_edit(
                 ),
             )
         recompute_wal_episode(con, ctx.project_id, conv_id, bump_edit_seq=True)
+        # Best-effort implicit adoption: if editing a file cited by a recently surfaced memory (<=600s), credit it once per session
+        _record_implicit_adoption_tx(data_dir, con, ctx.project_id, conv_id, rel_path, now)
         con.execute("COMMIT;")
         _sync_stats_locked(data_dir, con, ctx.project_id, now)
     except BaseException:
@@ -631,6 +633,102 @@ def _append_or_dedup_file_edit(
     finally:
         con.close()
     return outcome
+
+
+def _record_implicit_adoption_tx(
+    data_dir: str,
+    con: sqlite3.Connection,
+    project_id: str,
+    conv_id: str,
+    rel_path: str,
+    now: int,
+) -> None:
+    """Increment memory_feedback.implicit_adopt_count once per (session, memory) when editing a recently surfaced file."""
+    if not rel_path or not conv_id or conv_id == "unknown":
+        return
+    from ag_memory.config import ensure_dir_secure, write_file_atomic_secure
+    from ag_memory.db import open_registry_ro
+    from ag_memory.git_ctx import normalize_rel_path
+
+    has_fb = (
+        con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_feedback'").fetchone()
+        is not None
+    )
+    if not has_fb:
+        return
+
+    chash = _conv_hash(conv_id)
+    reg_ro = open_registry_ro(data_dir)
+    if reg_ro is None:
+        return
+    try:
+        srow = reg_ro.execute(
+            "SELECT surfaced_ids_json, updated_at FROM session_seen WHERE conv_hash = ?",
+            (chash,),
+        ).fetchone()
+    finally:
+        reg_ro.close()
+    if srow is None or (now - int(srow["updated_at"] or 0)) > 600:
+        return
+    try:
+        sids = [str(x) for x in json.loads(str(srow["surfaced_ids_json"] or "[]")) if str(x).startswith("M-")]
+    except (ValueError, TypeError):
+        return
+    if not sids:
+        return
+
+    norm_edit = normalize_rel_path(rel_path)
+    if not norm_edit:
+        return
+
+    stamp_path = os.path.join(ensure_dir_secure(os.path.join(data_dir, "locks"), 0o700), f"adopt_{chash}.json")
+    already: set[str] = set()
+    if os.path.isfile(stamp_path):
+        try:
+            with open(stamp_path, "r", encoding="utf-8") as fh:
+                loaded = json.loads(fh.read())
+            if isinstance(loaded, list):
+                already = {str(x) for x in loaded}
+        except (OSError, ValueError, TypeError):
+            already = set()
+    cand_ids = [mid for mid in sids if mid not in already]
+    if not cand_ids:
+        return
+
+    placeholders = ",".join("?" for _ in cand_ids)
+    rows = con.execute(
+        f"SELECT id, paths_json FROM memories WHERE project_id = ? AND status = 'active' AND id IN ({placeholders})",
+        [project_id, *cand_ids],
+    ).fetchall()
+    matched: list[str] = []
+    for r in rows:
+        try:
+            mpaths = json.loads(str(r["paths_json"] or "[]"))
+        except (ValueError, TypeError):
+            continue
+        for mp in mpaths:
+            mpn = normalize_rel_path(str(mp))
+            if mpn and (mpn == "." or mpn == norm_edit or norm_edit.startswith(mpn + "/") or mpn.startswith(norm_edit + "/")):
+                matched.append(str(r["id"]))
+                break
+    if not matched:
+        return
+    for mid in matched:
+        con.execute(
+            """
+            INSERT INTO memory_feedback(memory_id, useful_count, dismissed_count, implicit_adopt_count, last_feedback_at)
+            VALUES (?, 0, 0, 1, ?)
+            ON CONFLICT(memory_id) DO UPDATE SET
+                implicit_adopt_count = memory_feedback.implicit_adopt_count + 1,
+                last_feedback_at = excluded.last_feedback_at
+            """,
+            (mid, now),
+        )
+        already.add(mid)
+    try:
+        write_file_atomic_secure(stamp_path, json.dumps(sorted(already)[-40:]) + "\n", 0o600)
+    except OSError:
+        pass
 
 
 def _handle_post_tool_use(payload: dict[str, Any], data_dir: str) -> dict[str, Any]:

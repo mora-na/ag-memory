@@ -184,17 +184,25 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
                     finally:
                         reg_sw.close()
             if should_sweep:
-                rem_budget = max(0.1, 1.0 - (time.monotonic() - t_start))
-                try:
-                    tier0_sweep(
-                        data_dir,
-                        ctx.root_path,
-                        force=False,
-                        deadline_sec=min(sweep_deadline_sec, rem_budget),
-                        mark_gc_complete=False,
-                    )
-                except (OSError, sqlite3.Error, ValueError):
-                    pass
+                if str(dcfg.get("session_sweep_mode") or "sync").strip().lower() == "async":
+                    try:
+                        from ag_memory.drift import spawn_detached_sweep
+
+                        spawn_detached_sweep(data_dir, ctx.root_path, ctx.project_id)
+                    except (OSError, ValueError):
+                        pass
+                else:
+                    rem_budget = max(0.1, 1.0 - (time.monotonic() - t_start))
+                    try:
+                        tier0_sweep(
+                            data_dir,
+                            ctx.root_path,
+                            force=False,
+                            deadline_sec=min(sweep_deadline_sec, rem_budget),
+                            mark_gc_complete=False,
+                        )
+                    except (OSError, sqlite3.Error, ValueError):
+                        pass
 
         con = open_proj_ro(dbp)
         if con is None:
@@ -222,11 +230,14 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
             now_m = int(time.time())
             stale_cut = now_m - int(dcfg_m.get("auto_archive_days", 30)) * 86400
             pathless_cut = now_m - int(dcfg_m.get("pathless_review_days", 30)) * 86400
+            mcols = {str(r[1]) for r in con.execute("PRAGMA table_info(memories);").fetchall()}
+            pp_expr = "SUM(CASE WHEN pin_proposed_at > 0 THEN 1 ELSE 0 END) AS pp_cnt" if "pin_proposed_at" in mcols else "0 AS pp_cnt"
             maint_row = con.execute(
-                """
+                f"""
                 SELECT
                   SUM(CASE WHEN drift_status IN ('path_missing', 'symbol_missing') AND drifted_since > 0 AND drifted_since < ? THEN 1 ELSE 0 END) AS sd_cnt,
-                  SUM(CASE WHEN paths_json = '[]' AND MAX(verified_at, updated_at) < ? THEN 1 ELSE 0 END) AS pr_cnt
+                  SUM(CASE WHEN paths_json = '[]' AND MAX(verified_at, updated_at) < ? THEN 1 ELSE 0 END) AS pr_cnt,
+                  {pp_expr}
                 FROM memories
                 WHERE project_id = ? AND status = 'active' AND pinned = 0 AND layer = 'L2_SEMANTIC'
                 """,
@@ -234,7 +245,8 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
             ).fetchone()
             sd_cnt = int(maint_row["sd_cnt"] or 0) if maint_row else 0
             pr_cnt = int(maint_row["pr_cnt"] or 0) if maint_row else 0
-            if pins or conflicts or sd_cnt > 0 or pr_cnt > 0:
+            pp_cnt = int(maint_row["pp_cnt"] or 0) if maint_row else 0
+            if pins or conflicts or sd_cnt > 0 or pr_cnt > 0 or pp_cnt > 0:
                 matched_meta.append((ctx.slug, ctx.branch))
                 for p in pins:
                     pid_s = escape_card_field(str(p["id"]), 32)
@@ -246,16 +258,19 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
                     sup_s = escape_card_field(str(cf["supersedes_id"] or ""), 32)
                     ctitle_s = escape_card_field(str(cf["title"]), 140)
                     raw_items.append((ctx.slug, f"[DRIFT-ALERT|{cid_s}->{sup_s}] {ctitle_s}"))
-                if sd_cnt > 0 or pr_cnt > 0:
+                if sd_cnt > 0 or pr_cnt > 0 or pp_cnt > 0:
                     parts_m: list[str] = []
                     if sd_cnt > 0:
                         parts_m.append(f"stale_drift={sd_cnt}")
                     if pr_cnt > 0:
                         parts_m.append(f"pathless_review={pr_cnt}")
+                    if pp_cnt > 0:
+                        parts_m.append(f"pin_proposals={pp_cnt}")
+                    hint_cmd = "review-pins" if (pp_cnt > 0 and sd_cnt == 0 and pr_cnt == 0) else "inspect(action='audit')"
                     maint_items.append(
                         (
                             ctx.slug,
-                            f"[MAINT-DUE|{','.join(parts_m)}] inspect(action='audit')",
+                            f"[MAINT-DUE|{','.join(parts_m)}] {hint_cmd}",
                         )
                     )
         finally:
@@ -359,8 +374,11 @@ def _format_recall_cards(
         hkind = escape_card_field(str(h["kind"]), 20)
         hbranch = escape_card_field(str(h["scope_branch"]), 32)
         htitle = escape_card_field(str(h["title"]), 120)
-        slug_pfx = f"[{escape_card_field(str(h.get('_slug') or ''), 20)}] " if (multi_root and h.get("_slug")) else ""
-        formal_bases.append(f"- {slug_pfx}[{hid} | {hkind} | {hbranch} | {dt}] {htitle}")
+        if str(h.get("scope") or "") == "global":
+            formal_bases.append(f"- [GLOBAL | {hid} | {hkind} | {dt}] {htitle}")
+        else:
+            slug_pfx = f"[{escape_card_field(str(h.get('_slug') or ''), 20)}] " if (multi_root and h.get("_slug")) else ""
+            formal_bases.append(f"- {slug_pfx}[{hid} | {hkind} | {hbranch} | {dt}] {htitle}")
         formal_summaries.append(escape_card_field(str(h.get("summary") or ""), 90))
 
     staging_lines: list[str] = []
@@ -396,11 +414,18 @@ def _format_recall_cards(
     return cards
 
 
-def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, Any]:
-    if int(payload.get("invocationNum") or 0) != 0:
-        sys.stdout.write("{}\n")
-        return {"outcome": "skipped_followup", "skip_log": True}
+def _write_qhash_cache(data_dir: str, chash: str, q_hash: str) -> None:
+    from ag_memory.config import ensure_dir_secure, write_file_atomic_secure
 
+    try:
+        ldir = ensure_dir_secure(os.path.join(data_dir, "locks"), 0o700)
+        write_file_atomic_secure(os.path.join(ldir, f"qhash_{chash}"), q_hash + "\n", 0o600)
+    except OSError:
+        pass
+
+
+def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, Any]:
+    inv_num = int(payload.get("invocationNum") or 0)
     is_gc, is_structural_gate, is_subagent = _classify_isolation(payload)
     conv_id = str(payload.get("conversationId") or "unknown")
     chash = _conv_hash(conv_id)
@@ -410,13 +435,19 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
     from ag_memory.config import load_config
     from ag_memory.db import (
         find_project_db_by_id,
+        global_db_path,
         open_proj_ro,
         open_registry_ro,
         open_registry_rw,
         record_surfaced_nonblocking,
     )
     from ag_memory.git_ctx import register_or_resolve_project, resolve_workspace
-    from ag_memory.recall import search_memories, search_recent_staging
+    from ag_memory.recall import (
+        search_global_memories,
+        search_memories,
+        search_recent_staging,
+        tokenize_dual,
+    )
     from ag_memory.scrub import (
         clip_escaped_safe,
         escape_card_field,
@@ -424,6 +455,13 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
         might_contain_secret,
         scrub_text,
     )
+
+    cfg = load_config(data_dir)
+    rcfg = cfg["recall"]
+    multi_turn_on = bool(rcfg.get("multi_turn_enabled", True))
+    if inv_num != 0 and not multi_turn_on:
+        sys.stdout.write("{}\n")
+        return {"outcome": "skipped_followup", "skip_log": True}
 
     reg_ro = open_registry_ro(data_dir)
     if reg_ro is None:
@@ -458,8 +496,6 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
             "details": {"formal": 0, "staging": 0, "isolated": True},
         }
 
-    cfg = load_config(data_dir)
-    rcfg = cfg["recall"]
     min_cov_star = float(rcfg["min_cov_star"])
     min_score = float(rcfg["min_score"])
     max_cards = int(rcfg["max_cards"])
@@ -468,6 +504,52 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
     dampen_min_surfaced = int(rcfg["dampen_min_surfaced"])
     dampen_factor = float(rcfg["dampen_factor"])
     extra_sw = rcfg.get("extra_stop_words") or None
+
+    cur_q_hash = hashlib.sha256(last_in.strip().encode("utf-8")).hexdigest()[:24]
+    cur_q_tokens = sorted(tokenize_dual(last_in, for_index=False, extra_stop_words=extra_sw).keys())[:120]
+    cur_tok_set = set(cur_q_tokens)
+    s_keys = set(srow.keys()) if srow is not None else set()
+    prev_inj_count = int(srow["recall_inject_count"]) if (srow is not None and "recall_inject_count" in s_keys) else 0
+    prev_recall_inv = int(srow["last_recall_inv"]) if (srow is not None and "last_recall_inv" in s_keys) else -1
+
+    if inv_num > 0:
+        prev_q_hash = str(srow["last_query_hash"]) if (srow is not None and "last_query_hash" in s_keys) else ""
+        if srow is not None and prev_q_hash == cur_q_hash:
+            _write_qhash_cache(data_dir, chash, cur_q_hash)
+            sys.stdout.write("{}\n")
+            return {"outcome": "skipped_followup", "conv_hash": chash, "skip_log": True}
+        if prev_inj_count >= int(rcfg.get("multi_turn_max_injections", 6)):
+            _write_qhash_cache(data_dir, chash, cur_q_hash)
+            sys.stdout.write("{}\n")
+            return {"outcome": "skipped_max_injections", "conv_hash": chash, "skip_log": True}
+        cooldown_turns = int(rcfg.get("multi_turn_cooldown_turns", 2))
+        if prev_recall_inv >= 0 and (inv_num - prev_recall_inv) < cooldown_turns:
+            _write_qhash_cache(data_dir, chash, cur_q_hash)
+            sys.stdout.write("{}\n")
+            return {"outcome": "skipped_cooldown", "conv_hash": chash, "skip_log": True}
+        prev_tok_set: set[str] = set()
+        if srow is not None and "last_query_tokens" in s_keys and srow["last_query_tokens"]:
+            try:
+                prev_tok_set = set(json.loads(str(srow["last_query_tokens"])))
+            except (ValueError, TypeError):
+                prev_tok_set = set()
+        if prev_tok_set and cur_tok_set:
+            union_sz = len(prev_tok_set | cur_tok_set)
+            jaccard = (len(prev_tok_set & cur_tok_set) / union_sz) if union_sz > 0 else 1.0
+            if jaccard >= float(rcfg.get("multi_turn_jaccard_max", 0.25)):
+                _write_qhash_cache(data_dir, chash, cur_q_hash)
+                reg_st = open_registry_rw(data_dir)
+                try:
+                    reg_st.execute("BEGIN IMMEDIATE;")
+                    reg_st.execute(
+                        "UPDATE session_seen SET last_query_hash = ?, updated_at = ? WHERE conv_hash = ?",
+                        (cur_q_hash, now, chash),
+                    )
+                    reg_st.execute("COMMIT;")
+                finally:
+                    reg_st.close()
+                sys.stdout.write("{}\n")
+                return {"outcome": "skipped_same_topic", "conv_hash": chash, "skip_log": True}
 
     surfaced_ids: list[str] = []
     if srow is not None:
@@ -551,6 +633,29 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
         finally:
             con.close()
 
+    # Merge at most 1 strong global toolchain hit (never leaks cross-project DBs)
+    global_hits = search_global_memories(
+        data_dir,
+        query=last_in,
+        limit=2,
+        dampen_min_surfaced=dampen_min_surfaced,
+        dampen_factor=dampen_factor,
+        dampen_decay_base=float(cfg["recall"].get("dampen_decay_base", dampen_factor)),
+        extra_stop_words=extra_sw,
+        semantic_config=cfg["recall"].get("semantic"),
+    )
+    gdbp = global_db_path(data_dir)
+    best_global: dict[str, Any] | None = None
+    for gh in global_hits:
+        g_lex_ok = gh["cov_star"] >= min_cov_star and gh["score"] >= (min_score + 0.05)
+        g_sem_ok = float(gh.get("semantic_score") or 0.0) >= 0.65 and gh["score"] >= (min_score + 0.05)
+        if (g_lex_ok or g_sem_ok) and gh["id"] not in surfaced_ids:
+            gh["_slug"] = "global"
+            gh["_dbp"] = gdbp
+            gh["scope"] = "global"
+            best_global = gh
+            break
+
     all_formal.sort(key=lambda x: (x["score"], x["updated_at"]), reverse=True)
     dedup_formal: list[dict[str, Any]] = []
     seen_card_ids: set[str] = set()
@@ -567,13 +672,17 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
             seen_card_ids.add(sid)
             dedup_staging.append(st)
 
-    if reserve_staging and len(dedup_formal) >= max_cards and len(dedup_staging) >= 1 and max_cards >= 2:
-        chosen_formal = dedup_formal[: max_cards - 1]
+    global_slot = 1 if (best_global is not None and max_cards >= 1) else 0
+    proj_budget = max(0, max_cards - global_slot)
+    if reserve_staging and len(dedup_formal) >= proj_budget and len(dedup_staging) >= 1 and proj_budget >= 2:
+        chosen_formal = dedup_formal[: proj_budget - 1]
         chosen_staging = dedup_staging[:1]
     else:
-        chosen_formal = dedup_formal[:max_cards]
-        staging_slots = min(2, max(0, max_cards - len(chosen_formal)))
+        chosen_formal = dedup_formal[:proj_budget]
+        staging_slots = min(2, max(0, proj_budget - len(chosen_formal)))
         chosen_staging = dedup_staging[:staging_slots]
+    if best_global is not None:
+        chosen_formal.append(best_global)
 
     new_ids: list[str] = []
     formal_by_db: dict[str, list[str]] = {}
@@ -581,7 +690,8 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
     for h in chosen_formal:
         new_ids.append(str(h["id"]))
         formal_by_db.setdefault(str(h["_dbp"]), []).append(str(h["id"]))
-        matched_pid = str(h["project_id"])
+        if str(h.get("scope") or "") != "global":
+            matched_pid = str(h["project_id"])
     for st in chosen_staging:
         new_ids.append(str(st["_sid"]))
         if not matched_pid:
@@ -596,25 +706,54 @@ def _handle_pre_invocation(payload: dict[str, Any], data_dir: str) -> dict[str, 
         if not ok_why:
             user_why = ""
     merged_ids = (surfaced_ids + new_ids)[-40:]
+    did_inject = bool(chosen_formal or chosen_staging)
+    new_inj_count = prev_inj_count + (1 if did_inject else 0)
+    new_last_recall_inv = inv_num if did_inject else prev_recall_inv
+    prev_stored_tokens = str(srow["last_query_tokens"]) if (srow is not None and "last_query_tokens" in s_keys and srow["last_query_tokens"]) else ""
+    eff_tokens_json = (
+        json.dumps(cur_q_tokens, ensure_ascii=False)
+        if (did_inject or not prev_stored_tokens)
+        else prev_stored_tokens
+    )
     reg_rw = open_registry_rw(data_dir)
     try:
         reg_rw.execute("BEGIN IMMEDIATE;")
         reg_rw.execute(
             """
-            INSERT INTO session_seen(conv_hash, project_id, is_isolated_gate, surfaced_ids_json, user_why, user_why_flushed, last_failed_cat, updated_at)
-            VALUES (?, ?, 0, ?, ?, 0, '', ?)
+            INSERT INTO session_seen(
+                conv_hash, project_id, is_isolated_gate, surfaced_ids_json,
+                user_why, user_why_flushed, last_failed_cat,
+                last_query_hash, last_query_tokens, last_recall_inv, recall_inject_count,
+                updated_at
+            )
+            VALUES (?, ?, 0, ?, ?, 0, '', ?, ?, ?, ?, ?)
             ON CONFLICT(conv_hash) DO UPDATE SET
                 project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE session_seen.project_id END,
                 surfaced_ids_json = excluded.surfaced_ids_json,
                 user_why = CASE WHEN excluded.user_why != '' AND excluded.user_why != session_seen.user_why THEN excluded.user_why ELSE session_seen.user_why END,
                 user_why_flushed = CASE WHEN excluded.user_why != '' AND excluded.user_why != session_seen.user_why THEN 0 ELSE session_seen.user_why_flushed END,
+                last_query_hash = excluded.last_query_hash,
+                last_query_tokens = excluded.last_query_tokens,
+                last_recall_inv = excluded.last_recall_inv,
+                recall_inject_count = excluded.recall_inject_count,
                 updated_at = excluded.updated_at
             """,
-            (chash, matched_pid, json.dumps(merged_ids), user_why, now),
+            (
+                chash,
+                matched_pid,
+                json.dumps(merged_ids),
+                user_why,
+                cur_q_hash,
+                eff_tokens_json,
+                new_last_recall_inv,
+                new_inj_count,
+                now,
+            ),
         )
         reg_rw.execute("COMMIT;")
     finally:
         reg_rw.close()
+    _write_qhash_cache(data_dir, chash, cur_q_hash)
 
     if not (chosen_formal or chosen_staging):
         sys.stdout.write("{}\n")

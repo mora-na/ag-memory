@@ -735,7 +735,8 @@ def _prepare_commit_upserts(
         ps = _clean_paths(item.get("paths"), root_path)
         syms = _json_list(item.get("symbols"))
         tgs = _json_list(item.get("tags"))
-        ok, reason = gitleaks_clean("\n".join([t, s, w, b, sb, *ps, *syms, *tgs]))
+        aliases = scrub_text(str(item.get("search_aliases") or ""), 400)
+        ok, reason = gitleaks_clean("\n".join([t, s, w, b, aliases, sb, *ps, *syms, *tgs]))
         if not ok:
             raise ValueError(reason)
         base_sha, verified_sha = compute_verified_binding(root_path, default_branch, ps, is_git)
@@ -749,6 +750,7 @@ def _prepare_commit_upserts(
                 "summary": s,
                 "why_context": w,
                 "body": b,
+                "search_aliases": aliases,
                 "paths": ps,
                 "symbols": syms,
                 "tags": tgs,
@@ -884,6 +886,7 @@ def commit_batch(
                     dedup_enabled=bool(dedup_cfg.get("enabled", True)),
                     dedup_similarity_threshold=float(dedup_cfg.get("similarity_threshold", 0.78)),
                     dedup_title_threshold=float(dedup_cfg.get("title_threshold", 0.85)),
+                    search_aliases=str(u.get("search_aliases") or ""),
                 )
                 committed_ids.append(str(res_u["id"]))
                 if res_u.get("_needs_sha_rebind") and res_u.get("status") == "active":
@@ -1119,6 +1122,8 @@ def resolve_conflict(
         clean_summary = scrub_text(str(res.get("summary") or src["summary"]), 360)
         clean_why = scrub_text(str(res.get("why_context") or src["why_context"]), 1200)
         clean_body = scrub_text(str(res.get("body") or src["body"]), 4000)
+        src_aliases = str(src["search_aliases"]) if "search_aliases" in set(src.keys()) and src["search_aliases"] else ""
+        clean_aliases = scrub_text(str(res["search_aliases"]) if "search_aliases" in res else src_aliases, 400)
         if not clean_title or not clean_summary:
             raise ValueError("Supersede replacement requires non-empty title and summary")
         clean_paths = _clean_paths(res.get("paths") or json.loads(src["paths_json"] or "[]"), ctx.root_path)
@@ -1127,7 +1132,17 @@ def resolve_conflict(
         branch_val = normalize_scope_branch(res.get("scope_branch") or src["scope_branch"] or "*", ctx.default_branch)
         ok, reason = gitleaks_clean(
             "\n".join(
-                [clean_title, clean_summary, clean_why, clean_body, branch_val, *clean_paths, *clean_syms, *clean_tags]
+                [
+                    clean_title,
+                    clean_summary,
+                    clean_why,
+                    clean_body,
+                    clean_aliases,
+                    branch_val,
+                    *clean_paths,
+                    *clean_syms,
+                    *clean_tags,
+                ]
             )
         )
         if not ok:
@@ -1295,6 +1310,7 @@ def resolve_conflict(
                     clean_body,
                     why_context=clean_why,
                     mem_id=reuse_id,
+                    search_aliases=clean_aliases,
                 )
                 con.execute(
                     """
@@ -1303,7 +1319,7 @@ def resolve_conflict(
                         importance = ?, confidence = 0.9,
                         title = ?, summary = ?, why_context = ?, body = ?,
                         paths_json = ?, symbols_json = ?, tags_json = ?, base_sha = ?, verified_sha = ?,
-                        supersedes_id = ?, core_tokens = ?, detail_tokens = ?, fts_tokens = '',
+                        supersedes_id = ?, core_tokens = ?, detail_tokens = ?, fts_tokens = '', search_aliases = ?,
                         updated_at = ?, verified_at = ?
                     WHERE id = ? AND pinned = 0
                     """,
@@ -1323,6 +1339,7 @@ def resolve_conflict(
                         target_id or conflict_id,
                         core_tok,
                         detail_tok,
+                        clean_aliases,
                         now,
                         now,
                         reuse_id,
@@ -1355,6 +1372,7 @@ def resolve_conflict(
                 clean_body,
                 why_context=clean_why,
                 mem_id=new_id,
+                search_aliases=clean_aliases,
             )
             con.execute(
                 """
@@ -1362,9 +1380,9 @@ def resolve_conflict(
                     id, project_id, scope_branch, layer, kind, status, pinned, drift_status, drifted_since,
                     importance, confidence, title, summary, why_context, body,
                     paths_json, symbols_json, tags_json, base_sha, verified_sha,
-                    supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
+                    supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens, search_aliases,
                     created_at, updated_at, verified_at
-                ) VALUES (?, ?, ?, ?, ?, 'active', 0, 'ok', 0, ?, 0.9, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 'active', 0, 'ok', 0, ?, 0.9, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
                 """,
                 (
                     new_id,
@@ -1386,6 +1404,7 @@ def resolve_conflict(
                     c_hash,
                     core_tok,
                     detail_tok,
+                    clean_aliases,
                     now,
                     now,
                     now,

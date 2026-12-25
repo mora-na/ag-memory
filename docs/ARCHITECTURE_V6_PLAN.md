@@ -1,7 +1,7 @@
 # ag-memory Architectural Evolution & v6.0 Upgrade Plan
 
 > **Scope**: System-wide architecture blueprint addressing all P0 reliability bugs, P1 Agent-ergonomics gaps, and systems-engineering bottlenecks identified in end-to-end production testing of `ag-memory v5.1.0`.
-> **Status**: Phase 1 (P0 fixes) & Phase 2 (v5.2 schema-compatible P1 upgrades) are **implemented in this workspace**; Phase 3 (v6.0 schema/protocol evolution) is specified below with design options, FMEA, migration/rollback strategy, and frozen acceptance criteria.
+> **Status**: Phase 1 (P0 fixes), Phase 2 (v5.2 schema-compatible P1 upgrades), Phase 3A (non-breaking runtime upgrades), and Phase 3B (v6.0.0 schema/protocol evolution) are **implemented in this workspace** (pending user approval to commit and run live v5 -> v6 DDL migration on `~/.local/share/ag-memory`).
 
 ---
 

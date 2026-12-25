@@ -1,4 +1,4 @@
-"""Per-project SQLite WAL+FTS5 v5 engine, version guards, hardware-locked authorizer, and hit buffer."""
+"""Dual-scope SQLite WAL+FTS5 v6 engine (per-project + global toolchain), version guards, authorizer, and hit buffer."""
 
 from __future__ import annotations
 
@@ -112,8 +112,15 @@ def ensure_data_layout(data_dir: str | None = None) -> str:
     return root
 
 
+GLOBAL_PROJECT_ID = "__global__"
+
+
 def project_db_path(data_dir: str, slug: str, project_id: str) -> str:
     return os.path.join(data_dir, "projects", f"{slug}-{project_id}.db")
+
+
+def global_db_path(data_dir: str) -> str:
+    return os.path.join(get_data_dir(data_dir), "global.db")
 
 
 def _ro_authorizer(
@@ -191,7 +198,7 @@ def _init_fresh_registry_schema(con: sqlite3.Connection) -> None:
             for stmt in REGISTRY_DDL_STATEMENTS:
                 con.execute(stmt)
             con.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v5', ?)",
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v6', ?)",
                 (SCHEMA_VERSION, now),
             )
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
@@ -214,7 +221,7 @@ def _init_fresh_project_schema(con: sqlite3.Connection) -> None:
                 con.execute(stmt)
             try_create_fts5vocab(con)
             con.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v5', ?)",
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v6', ?)",
                 (SCHEMA_VERSION, now),
             )
             con.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)};")
@@ -396,6 +403,20 @@ def open_proj_rw(
 
 def open_proj_ro(db_path: str, *, raise_on_busy: bool = False) -> sqlite3.Connection | None:
     return _open_sqlite_ro(db_path, raise_on_busy=raise_on_busy)
+
+
+def open_global_rw(
+    data_dir: str | None = None,
+    lock_ddl: bool = True,
+    *,
+    allow_migrate: bool = False,
+) -> sqlite3.Connection:
+    root = ensure_data_layout(data_dir)
+    return open_proj_rw(global_db_path(root), lock_ddl=lock_ddl, allow_migrate=allow_migrate, data_dir=root)
+
+
+def open_global_ro(data_dir: str | None = None, *, raise_on_busy: bool = False) -> sqlite3.Connection | None:
+    return _open_sqlite_ro(global_db_path(get_data_dir(data_dir)), raise_on_busy=raise_on_busy)
 
 
 def find_project_db_by_id(data_dir: str, project_id: str) -> str | None:
@@ -852,7 +873,7 @@ def cli_set_pinned(db_path: str, mem_id: str, pinned_val: int, *, project_id: st
             now = int(time.time())
             if pinned_val:
                 con.execute(
-                    "UPDATE memories SET pinned = 1, status = 'active', updated_at = ? WHERE id = ?",
+                    "UPDATE memories SET pinned = 1, status = 'active', pin_proposed_at = 0, pin_proposal_reason = '', updated_at = ? WHERE id = ?",
                     (now, mem_id),
                 )
             else:
@@ -889,7 +910,7 @@ def reindex_project_fts(db_path: str, project_id: str) -> int:
         drop_mem_au_trigger(con)
         try:
             rows = con.execute(
-                "SELECT id, title, summary, why_context, body, paths_json, symbols_json, tags_json FROM memories WHERE project_id = ?",
+                "SELECT id, title, summary, why_context, body, paths_json, symbols_json, tags_json, search_aliases FROM memories WHERE project_id = ?",
                 (project_id,),
             ).fetchall()
             for r in rows:
@@ -906,6 +927,7 @@ def reindex_project_fts(db_path: str, project_id: str) -> int:
                     body=str(r["body"]),
                     why_context=str(r["why_context"]),
                     mem_id=str(r["id"]),
+                    search_aliases=str(r["search_aliases"] or ""),
                 )
                 con.execute(
                     "UPDATE memories SET core_tokens = ?, detail_tokens = ?, fts_tokens = '' WHERE id = ?",

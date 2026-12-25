@@ -1,4 +1,4 @@
-"""Single-source-of-truth SQLite DDL definitions and trigger helpers for ag-memory v5."""
+"""Single-source-of-truth SQLite DDL definitions and trigger helpers for ag-memory v6."""
 
 from __future__ import annotations
 
@@ -53,14 +53,18 @@ GC_LEASES_INDEX_DDL = "CREATE INDEX IF NOT EXISTS idx_lease_proj ON gc_leases(pr
 
 SESSION_SEEN_TABLE_DDL = """
     CREATE TABLE IF NOT EXISTS session_seen (
-      conv_hash         TEXT PRIMARY KEY,
-      project_id        TEXT NOT NULL DEFAULT '',
-      is_isolated_gate  INTEGER NOT NULL DEFAULT 0 CHECK(is_isolated_gate IN (0, 1)),
-      surfaced_ids_json TEXT NOT NULL DEFAULT '[]',
-      user_why          TEXT NOT NULL DEFAULT '',
-      user_why_flushed  INTEGER NOT NULL DEFAULT 0 CHECK(user_why_flushed IN (0, 1)),
-      last_failed_cat   TEXT NOT NULL DEFAULT '',
-      updated_at        INTEGER NOT NULL
+      conv_hash           TEXT PRIMARY KEY,
+      project_id          TEXT NOT NULL DEFAULT '',
+      is_isolated_gate    INTEGER NOT NULL DEFAULT 0 CHECK(is_isolated_gate IN (0, 1)),
+      surfaced_ids_json   TEXT NOT NULL DEFAULT '[]',
+      user_why            TEXT NOT NULL DEFAULT '',
+      user_why_flushed    INTEGER NOT NULL DEFAULT 0 CHECK(user_why_flushed IN (0, 1)),
+      last_failed_cat     TEXT NOT NULL DEFAULT '',
+      last_query_hash     TEXT NOT NULL DEFAULT '',
+      last_query_tokens   TEXT NOT NULL DEFAULT '',
+      last_recall_inv     INTEGER NOT NULL DEFAULT -1,
+      recall_inject_count INTEGER NOT NULL DEFAULT 0,
+      updated_at          INTEGER NOT NULL
     )
 """
 SESSION_SEEN_INDEX_DDL = "CREATE INDEX IF NOT EXISTS idx_seen_updated ON session_seen(updated_at)"
@@ -182,16 +186,19 @@ MEMORIES_TABLE_DDL = """
       paths_json    TEXT NOT NULL DEFAULT '[]',
       symbols_json  TEXT NOT NULL DEFAULT '[]',
       tags_json     TEXT NOT NULL DEFAULT '[]',
-      base_sha      TEXT,
-      verified_sha  TEXT,
-      supersedes_id TEXT REFERENCES memories(id),
-      content_hash  TEXT NOT NULL,
-      core_tokens   TEXT NOT NULL DEFAULT '',
-      detail_tokens TEXT NOT NULL DEFAULT '',
-      fts_tokens    TEXT NOT NULL,
-      created_at    INTEGER NOT NULL,
-      updated_at    INTEGER NOT NULL,
-      verified_at   INTEGER NOT NULL DEFAULT 0,
+      base_sha            TEXT,
+      verified_sha        TEXT,
+      supersedes_id       TEXT REFERENCES memories(id),
+      content_hash        TEXT NOT NULL,
+      core_tokens         TEXT NOT NULL DEFAULT '',
+      detail_tokens       TEXT NOT NULL DEFAULT '',
+      fts_tokens          TEXT NOT NULL,
+      search_aliases      TEXT NOT NULL DEFAULT '' CHECK(length(search_aliases) <= 400),
+      pin_proposed_at     INTEGER NOT NULL DEFAULT 0,
+      pin_proposal_reason TEXT NOT NULL DEFAULT '' CHECK(length(pin_proposal_reason) <= 300),
+      created_at          INTEGER NOT NULL,
+      updated_at          INTEGER NOT NULL,
+      verified_at         INTEGER NOT NULL DEFAULT 0,
       UNIQUE(project_id, scope_branch, content_hash)
     )
 """
@@ -332,6 +339,24 @@ V5_PROJECT_STATEMENTS: tuple[str, ...] = (
     WAL_EVENTS_INDEX_CONV_STATE_DDL,
 )
 
+MEMORY_FEEDBACK_TABLE_DDL = """
+    CREATE TABLE IF NOT EXISTS memory_feedback (
+      memory_id            TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+      useful_count         INTEGER NOT NULL DEFAULT 0,
+      dismissed_count      INTEGER NOT NULL DEFAULT 0,
+      implicit_adopt_count INTEGER NOT NULL DEFAULT 0,
+      last_feedback_at     INTEGER NOT NULL DEFAULT 0
+    )
+"""
+MEMORIES_PIN_PROPOSED_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_mem_pin_proposed ON memories(project_id, status, pin_proposed_at DESC) WHERE pin_proposed_at > 0"
+)
+
+V6_PROJECT_STATEMENTS: tuple[str, ...] = (
+    MEMORY_FEEDBACK_TABLE_DDL,
+    MEMORIES_PIN_PROPOSED_INDEX_DDL,
+)
+
 PROJECT_DDL_STATEMENTS: tuple[str, ...] = (
     SCHEMA_MIGRATIONS_DDL,
     WAL_EVENTS_TABLE_DDL,
@@ -351,6 +376,7 @@ PROJECT_DDL_STATEMENTS: tuple[str, ...] = (
     PIN_DELETE_TRIGGER_DDL,
     *V4_PROJECT_STATEMENTS,
     *V5_PROJECT_STATEMENTS,
+    *V6_PROJECT_STATEMENTS,
 )
 
 
@@ -414,4 +440,9 @@ def apply_v4_project_objects(con: sqlite3.Connection) -> None:
 
 def apply_v5_project_objects(con: sqlite3.Connection) -> None:
     for stmt in V5_PROJECT_STATEMENTS:
+        con.execute(stmt)
+
+
+def apply_v6_project_objects(con: sqlite3.Connection) -> None:
+    for stmt in V6_PROJECT_STATEMENTS:
         con.execute(stmt)

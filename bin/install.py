@@ -9,7 +9,9 @@ import json
 import os
 import shutil
 import sys
+import threading
 from pathlib import Path
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -36,8 +38,69 @@ from ag_memory.telemetry import log_event
 ensure_fallback_path()
 
 
+_SYNC_INCLUDE = (
+    "bin",
+    "lib",
+    "rules",
+    "skills",
+    "templates",
+    "assets",
+    "docs",
+    "hooks.json",
+    "mcp_config.json",
+    "plugin.json",
+    "README.md",
+)
+_SYNC_SKIP_NAMES = {"__pycache__", ".DS_Store", ".git", "tests", ".ruff_cache", ".pytest_cache"}
+
+
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _copy_file_atomic(src: Path, dst: Path, mode: int) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    shutil.copy2(src, tmp)
+    os.chmod(tmp, mode)
+    os.replace(tmp, dst)
+
+
+def sync_plugin_from_repo(repo_dir: Path, plugin_dir: Path) -> dict[str, Any]:
+    """Atomically mirror tracked runtime files from repo_dir to plugin_dir and write MANIFEST.sha256."""
+    if not (repo_dir / "lib").is_dir() or not (repo_dir / "bin").is_dir():
+        raise FileNotFoundError(f"Source repo missing bin/ or lib/: {repo_dir}")
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    entries: list[str] = []
+    synced = 0
+    for item in _SYNC_INCLUDE:
+        sp = repo_dir / item
+        if not sp.exists():
+            continue
+        if sp.is_file():
+            dst = plugin_dir / item
+            _copy_file_atomic(sp, dst, 0o644)
+            entries.append(f"{_sha256_file(dst)}  {item}")
+            synced += 1
+        elif sp.is_dir():
+            for root, dirs, files in os.walk(sp):
+                dirs[:] = [d for d in sorted(dirs) if d not in _SYNC_SKIP_NAMES]
+                rpath = Path(root)
+                for fn in sorted(files):
+                    if fn in _SYNC_SKIP_NAMES or fn.endswith(".pyc"):
+                        continue
+                    fp = rpath / fn
+                    rel = fp.relative_to(repo_dir)
+                    rel_posix = rel.as_posix()
+                    mode = 0o755 if (rel.parts[0] == "bin" and fp.suffix in (".sh", ".py")) else 0o644
+                    dst = plugin_dir / rel
+                    _copy_file_atomic(fp, dst, mode)
+                    entries.append(f"{_sha256_file(dst)}  {rel_posix}")
+                    synced += 1
+    entries.sort(key=lambda ln: ln.split("  ", 1)[1])
+    manifest_path = plugin_dir / "MANIFEST.sha256"
+    write_file_atomic_secure(str(manifest_path), "\n".join(entries) + "\n", 0o644)
+    return {"synced_files": synced, "manifest_path": str(manifest_path), "manifest_entries": len(entries)}
 
 
 def _render_template(src: Path, mapping: dict[str, str]) -> str:
@@ -48,8 +111,9 @@ def _render_template(src: Path, mapping: dict[str, str]) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Portable ag-memory v5 installer (immutable plugin dir)")
+    parser = argparse.ArgumentParser(description="Portable ag-memory v6 installer (immutable plugin dir unless --sync-from is passed)")
     parser.add_argument("--plugin-dir", default=str(_DEFAULT_PLUGIN_DIR))
+    parser.add_argument("--sync-from", default=None, help="Source repository directory to mirror into --plugin-dir with MANIFEST.sha256")
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--install-sidecar", action="store_true")
     parser.add_argument("--sidecar-path", default=None)
@@ -61,6 +125,10 @@ def main() -> int:
     args = parser.parse_args()
 
     plugin_dir = Path(os.path.realpath(os.path.expanduser(args.plugin_dir)))
+    sync_info: dict[str, Any] | None = None
+    if args.sync_from and not args.dry_run:
+        repo_dir = Path(os.path.realpath(os.path.expanduser(args.sync_from)))
+        sync_info = sync_plugin_from_repo(repo_dir, plugin_dir)
     lib_dir = plugin_dir / "lib"
     bin_dir = plugin_dir / "bin"
     tmpl_dir = plugin_dir / "templates"
@@ -182,6 +250,7 @@ def main() -> int:
         "gate_script": str(gate_dst),
         "gate_sha256": gate_sha,
         "migrated": mig_res,
+        "synced": sync_info,
         "python": python_bin,
         "sidecar_cron": sidecar_cron if sidecar_target is not None else "",
         "warnings": warnings,

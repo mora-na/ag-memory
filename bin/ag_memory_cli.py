@@ -36,14 +36,17 @@ from ag_memory.config import (
 
 ensure_fallback_path()
 from ag_memory.db import (
+    GLOBAL_PROJECT_ID,
     ensure_data_layout,
     find_project_db_by_id,
     get_data_dir,
+    global_db_path,
+    open_global_ro,
     open_proj_ro,
     open_registry_ro,
 )
 from ag_memory.memory_crud import export_memories, get_memories_and_wal, import_memories
-from ag_memory.migrations import migrate_all
+from ag_memory.migrations import migrate_all, rollback_from_backup
 from ag_memory.ops import (
     archive_memory,
     audit_project_memories,
@@ -51,16 +54,24 @@ from ag_memory.ops import (
     gc_prune,
     get_status,
     list_open_conflicts_with_slices,
+    list_pin_proposals,
     prepare_batch,
     record_memory,
     reindex_fts,
     reindex_project_vectors,
     resolve_conflict,
     resolve_project_for_op,
+    review_pin_proposal,
     set_pin_state,
     tier0_sweep,
+    try_acquire_sweep_lock,
 )
-from ag_memory.recall import search_memories, search_recent_staging
+from ag_memory.recall import (
+    search_global_memories,
+    search_memories,
+    search_recent_staging,
+)
+from ag_memory.semantic import fetch_embedding
 from ag_memory.telemetry import collect_stats, query_logs
 
 
@@ -161,7 +172,19 @@ def _cmd_logs(args: argparse.Namespace) -> int:
 
 def _cmd_sweep(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
-    res = tier0_sweep(data_dir, args.workspace, force=bool(args.force))
+    if args.force:
+        res = tier0_sweep(data_dir, args.workspace, force=True)
+    else:
+        resolved = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
+        if resolved is None:
+            res = {"status": "skipped", "reason": "unrecognized_workspace"}
+        else:
+            ctx, _dbp = resolved
+            with try_acquire_sweep_lock(data_dir, ctx.project_id) as got:
+                if not got:
+                    res = {"status": "skipped", "reason": "sweep_locked", "project_id": ctx.project_id}
+                else:
+                    res = tier0_sweep(data_dir, args.workspace, force=False)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
@@ -199,14 +222,19 @@ def _cmd_gc_batch(args: argparse.Namespace) -> int:
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
-    res = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
-    if res is None:
-        print("Project not recognized", file=sys.stderr)
-        return 1
-    ctx, dbp = res
-    con = open_proj_ro(dbp)
+    if getattr(args, "global_scope", False):
+        con = open_global_ro(data_dir)
+        pid = GLOBAL_PROJECT_ID
+    else:
+        res = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
+        if res is None:
+            print("Project not recognized", file=sys.stderr)
+            return 1
+        ctx, dbp = res
+        pid = ctx.project_id
+        con = open_proj_ro(dbp)
     if con is None:
-        print(f"No memory DB yet for {ctx.project_id}")
+        print(f"No memory DB yet for {pid}")
         return 0
     try:
         cols = {str(r[1]) for r in con.execute("PRAGMA table_info(memory_hits)").fetchall()}
@@ -221,7 +249,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             ORDER BY m.pinned DESC, m.updated_at DESC
             LIMIT 50
             """,
-            (ctx.project_id,),
+            (pid,),
         ).fetchall()
         print(json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=2))
     finally:
@@ -231,8 +259,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 def _cmd_pin(args: argparse.Namespace, pinned_val: int) -> int:
     data_dir = get_data_dir(args.data_dir)
+    scope = "global" if getattr(args, "global_scope", False) else "project"
     try:
-        res = set_pin_state(data_dir, args.workspace, args.memory_id, bool(pinned_val))
+        res = set_pin_state(data_dir, args.workspace, args.memory_id, bool(pinned_val), scope=scope)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -269,8 +298,9 @@ def _cmd_add_pin(args: argparse.Namespace) -> int:
 
 def _cmd_archive(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
+    scope = "global" if getattr(args, "global_scope", False) else "project"
     try:
-        res = archive_memory(data_dir, workspace_path=args.workspace, mem_id=args.memory_id)
+        res = archive_memory(data_dir, workspace_path=args.workspace, mem_id=args.memory_id, scope=scope)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -280,14 +310,17 @@ def _cmd_archive(args: argparse.Namespace) -> int:
 
 def _cmd_record(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
+    scope = "global" if getattr(args, "global_scope", False) else "project"
     res = record_memory(
         data_dir=data_dir,
         workspace_path=args.workspace,
+        scope=scope,
         kind=args.kind,
         title=args.title,
         summary=args.summary,
         why_context=args.why,
         body=args.body or "",
+        search_aliases=getattr(args, "search_aliases", "") or "",
         paths=args.paths or [],
         symbols=args.symbols or [],
         tags=args.tags or [],
@@ -413,6 +446,9 @@ def _cmd_backup(args: argparse.Namespace) -> int:
         reg_src = os.path.join(data_dir, "registry.db")
         if os.path.exists(reg_src):
             _backup_sqlite_file(reg_src, os.path.join(tmp_dir, "registry.db"))
+        glob_src = global_db_path(data_dir)
+        if os.path.exists(glob_src):
+            _backup_sqlite_file(glob_src, os.path.join(tmp_dir, "global.db"))
         reg = open_registry_ro(data_dir)
         if reg is not None:
             try:
@@ -470,12 +506,29 @@ def _cmd_config(args: argparse.Namespace) -> int:
 
 def _cmd_search(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
+    rcfg = load_config(data_dir)["recall"]
+    if getattr(args, "global_scope", False):
+        gres = search_global_memories(
+            data_dir,
+            query=args.query or "",
+            kinds=args.kinds or None,
+            layer=args.layer,
+            since_days=args.since_days,
+            sort_by=args.sort_by,
+            limit=args.limit,
+            dampen_min_surfaced=int(rcfg["dampen_min_surfaced"]),
+            dampen_factor=float(rcfg["dampen_factor"]),
+            dampen_decay_base=float(rcfg.get("dampen_decay_base", rcfg["dampen_factor"])),
+            extra_stop_words=list(rcfg.get("extra_stop_words") or []),
+            semantic_config=rcfg.get("semantic"),
+        )
+        print(json.dumps({"project_id": GLOBAL_PROJECT_ID, "scope": "global", "slug": "global", "branch": "*", "results": gres, "staging_recent": []}, ensure_ascii=False, indent=2))
+        return 0
     resolved = resolve_project_for_op(data_dir, workspace_path=args.workspace, create=False)
     if resolved is None:
         print(json.dumps({"project_id": None, "results": [], "staging_recent": []}, ensure_ascii=False, indent=2))
         return 0
     ctx, dbp = resolved
-    rcfg = load_config(data_dir)["recall"]
     con = open_proj_ro(dbp)
     if con is None:
         print(json.dumps({"project_id": ctx.project_id, "results": [], "staging_recent": []}, ensure_ascii=False, indent=2))
@@ -520,8 +573,79 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
 def _cmd_get(args: argparse.Namespace) -> int:
     data_dir = get_data_dir(args.data_dir)
-    res = get_memories_and_wal(data_dir, ids=args.ids, workspace_path=args.workspace)
+    scope = "global" if getattr(args, "global_scope", False) else None
+    res = get_memories_and_wal(data_dir, ids=args.ids, workspace_path=args.workspace, scope=scope)
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_rollback(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    res = rollback_from_backup(data_dir, args.backup)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_review_pins(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    scope = "global" if getattr(args, "global_scope", False) else "project"
+    if args.approve:
+        res = review_pin_proposal(data_dir, args.approve, True, workspace_path=args.workspace, scope=scope)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.reject:
+        res = review_pin_proposal(data_dir, args.reject, False, workspace_path=args.workspace, scope=scope)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    props = list_pin_proposals(data_dir, workspace_path=args.workspace, scope=scope)
+    print(json.dumps({"scope": scope, "proposals": props}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_semantic_setup(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    provider = str(args.provider).strip().lower()
+    model = str(args.model).strip()
+    endpoint = str(args.endpoint or "").strip()
+    if not endpoint:
+        endpoint = (
+            "http://127.0.0.1:11434/api/embed"
+            if provider == "ollama"
+            else "http://127.0.0.1:8000/v1/embeddings"
+        )
+    test_cfg = {
+        "enabled": True,
+        "provider": provider,
+        "endpoint": endpoint,
+        "model": model,
+        "timeout_ms": 1500,
+        "blend_weight": 0.35,
+        "allow_remote": False,
+    }
+    t0 = time.monotonic()
+    vec = fetch_embedding("ag-memory semantic setup probe 中文探测", test_cfg, data_dir=data_dir)
+    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    out: dict[str, Any] = {
+        "provider": provider,
+        "endpoint": endpoint,
+        "model": model,
+        "ok": bool(vec),
+        "dims": len(vec) if vec else 0,
+        "latency_ms": latency_ms,
+        "applied": False,
+    }
+    if not vec:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 1
+    if args.apply:
+        set_config_value(data_dir, "recall.semantic.provider", provider)
+        set_config_value(data_dir, "recall.semantic.endpoint", endpoint)
+        set_config_value(data_dir, "recall.semantic.model", model)
+        set_config_value(data_dir, "recall.semantic.enabled", "true")
+        out["applied"] = True
+    if args.backfill and args.workspace:
+        out["backfill"] = reindex_project_vectors(data_dir, workspace_path=args.workspace, limit=200)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -742,6 +866,54 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     else:
         add_check("registry_schema", True, "not initialized yet", critical=False)
 
+    g_path = global_db_path(data_dir)
+    if os.path.isfile(g_path):
+        try:
+            gcon_ro, g_imm = _open_ro_checked(g_path)
+            try:
+                guv = int(gcon_ro.execute("PRAGMA user_version;").fetchone()[0])
+                gqchk = gcon_ro.execute("PRAGMA quick_check;").fetchone()
+                gqok = bool(gqchk and str(gqchk[0]).lower() == "ok")
+                gdetail = f"user_version={guv} quick_check={gqchk[0] if gqchk else 'none'}" + (" (ro-immutable)" if g_imm else "")
+                add_check("global_schema", guv == SCHEMA_VERSION and gqok, gdetail, critical=True)
+                gcon_ro.execute("SELECT count(*) FROM memories_fts;").fetchone()
+                add_check("global_fts", True, "read-only check ok", critical=True)
+            finally:
+                gcon_ro.close()
+        except sqlite3.Error as exc:
+            add_check("global_schema", False, str(exc), critical=True)
+
+    manifest_file = _PLUGIN_DIR / "MANIFEST.sha256"
+    if manifest_file.is_file():
+        mismatched: list[str] = []
+        missing_mf: list[str] = []
+        checked_mf = 0
+        try:
+            for ln in manifest_file.read_text(encoding="utf-8").splitlines():
+                raw = ln.strip()
+                if not raw:
+                    continue
+                parts = raw.split("  ", 1)
+                if len(parts) != 2:
+                    continue
+                exp_sha, rel_p = parts[0].strip(), parts[1].strip()
+                target_f = _PLUGIN_DIR / rel_p
+                checked_mf += 1
+                if not target_f.is_file():
+                    missing_mf.append(rel_p)
+                else:
+                    act_sha = hashlib.sha256(target_f.read_bytes()).hexdigest()
+                    if act_sha != exp_sha:
+                        mismatched.append(rel_p)
+            mf_ok = (not mismatched) and (not missing_mf)
+            if mf_ok:
+                mf_detail = f"{checked_mf} file(s) verified"
+            else:
+                mf_detail = f"mismatched={mismatched[:5]} missing={missing_mf[:5]}"
+            add_check("plugin_manifest", mf_ok, mf_detail, critical=True)
+        except OSError as exc:
+            add_check("plugin_manifest", False, str(exc), critical=True)
+
     for rel in (
         "bin/run_hook.sh",
         "bin/ag_memory_hook.py",
@@ -942,26 +1114,32 @@ def main() -> int:
 
     p_in = sub.add_parser("inspect")
     p_in.add_argument("--workspace", default=cwd_default)
+    p_in.add_argument("--global", dest="global_scope", action="store_true")
 
     p_pin = sub.add_parser("pin")
     p_pin.add_argument("--workspace", default=cwd_default)
+    p_pin.add_argument("--global", dest="global_scope", action="store_true")
     p_pin.add_argument("memory_id")
 
     p_unpin = sub.add_parser("unpin")
     p_unpin.add_argument("--workspace", default=cwd_default)
+    p_unpin.add_argument("--global", dest="global_scope", action="store_true")
     p_unpin.add_argument("memory_id")
 
     p_arch = sub.add_parser("archive")
     p_arch.add_argument("--workspace", default=cwd_default)
+    p_arch.add_argument("--global", dest="global_scope", action="store_true")
     p_arch.add_argument("memory_id")
 
     p_rec = sub.add_parser("record")
     p_rec.add_argument("--workspace", default=cwd_default)
+    p_rec.add_argument("--global", dest="global_scope", action="store_true")
     p_rec.add_argument("--kind", required=True, choices=["decision", "gotcha", "architecture", "convention", "runbook", "episode"])
     p_rec.add_argument("--title", required=True)
     p_rec.add_argument("--summary", required=True)
     p_rec.add_argument("--why", required=True)
     p_rec.add_argument("--body", default="")
+    p_rec.add_argument("--search-aliases", dest="search_aliases", default="")
     p_rec.add_argument("--layer", choices=["L1_EPISODIC", "L2_SEMANTIC"], default="L2_SEMANTIC")
     p_rec.add_argument("--importance", type=int, default=3)
     p_rec.add_argument("--supersedes-id", default=None)
@@ -999,6 +1177,7 @@ def main() -> int:
 
     p_srch = sub.add_parser("search")
     p_srch.add_argument("--workspace", default=cwd_default)
+    p_srch.add_argument("--global", dest="global_scope", action="store_true")
     p_srch.add_argument("--query", default="")
     p_srch.add_argument("--paths", nargs="*", default=[])
     p_srch.add_argument("--kinds", nargs="*", default=[])
@@ -1010,7 +1189,25 @@ def main() -> int:
 
     p_get = sub.add_parser("get")
     p_get.add_argument("--workspace", default=cwd_default)
+    p_get.add_argument("--global", dest="global_scope", action="store_true")
     p_get.add_argument("ids", nargs="+")
+
+    p_rb = sub.add_parser("rollback")
+    p_rb.add_argument("--backup", required=True, help="Pre-migration backup directory to restore from")
+
+    p_rp = sub.add_parser("review-pins")
+    p_rp.add_argument("--workspace", default=cwd_default)
+    p_rp.add_argument("--global", dest="global_scope", action="store_true")
+    p_rp.add_argument("--approve", default=None)
+    p_rp.add_argument("--reject", default=None)
+
+    p_ss = sub.add_parser("semantic-setup")
+    p_ss.add_argument("--provider", required=True, choices=["ollama", "openai_compat"])
+    p_ss.add_argument("--model", required=True)
+    p_ss.add_argument("--endpoint", default="")
+    p_ss.add_argument("--workspace", default=None)
+    p_ss.add_argument("--apply", action="store_true")
+    p_ss.add_argument("--backfill", action="store_true")
 
     p_conf = sub.add_parser("conflicts")
     p_conf.add_argument("--workspace", default=cwd_default)
@@ -1071,6 +1268,9 @@ def main() -> int:
         "reindex": _cmd_reindex,
         "reindex-vectors": _cmd_reindex_vectors,
         "migrate": _cmd_migrate,
+        "rollback": _cmd_rollback,
+        "review-pins": _cmd_review_pins,
+        "semantic-setup": _cmd_semantic_setup,
         "export": _cmd_export,
         "import": _cmd_import,
     }

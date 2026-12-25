@@ -241,10 +241,11 @@ def build_split_fts_tokens(
     body: str = "",
     why_context: str = "",
     mem_id: str = "",
+    search_aliases: str = "",
 ) -> tuple[str, str, str]:
     """Build (core_tokens, detail_tokens, fts_tokens) for 4-column FTS5 and rollback safety."""
     pt = project_token(project_id)
-    core_text = " ".join([mem_id, title, *paths, *symbols, *tags])
+    core_text = " ".join([mem_id, title, search_aliases, *paths, *symbols, *tags])
     detail_text = " ".join([summary, why_context, body[:4000]])
     core_toks = tokenize_dual(core_text, for_index=True)
     detail_toks = tokenize_dual(detail_text, for_index=True)

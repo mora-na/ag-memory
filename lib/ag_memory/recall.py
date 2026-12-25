@@ -29,6 +29,7 @@ __all__ = [
     "build_fts_tokens",
     "build_split_fts_tokens",
     "project_token",
+    "search_global_memories",
     "search_memories",
     "search_recent_staging",
     "tokenize_dual",
@@ -88,6 +89,12 @@ def _core_tokens_of_row(row: sqlite3.Row, extra_stop_words: list[str] | None = N
     except (ValueError, TypeError):
         pass
     m_core = tokenize_dual(" ".join(core_parts), for_index=True, extra_stop_words=extra_stop_words)
+    # Index search_aliases (bilingual synonyms kept out of visible recall cards) with weight boost 1.6
+    aliases = str(row["search_aliases"]) if "search_aliases" in set(row.keys()) and row["search_aliases"] else ""
+    if aliases:
+        alias_toks = tokenize_dual(aliases, for_index=True, extra_stop_words=extra_stop_words)
+        for t, w in alias_toks.items():
+            add_weight(m_core, t, max(w, 1.6 if not t.startswith("u_") else w))
     m_paths = tokenize_dual(" ".join(path_parts), for_index=True, extra_stop_words=extra_stop_words) if path_parts else {}
     return m_core, m_paths
 
@@ -438,15 +445,28 @@ def search_memories(
     idf_map = _load_query_idf(con, project_id, q_weights) if q_weights else {}
 
     rows_with_bm25: list[tuple[sqlite3.Row, float]] = []
+    has_feedback_tbl = (
+        con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_feedback'").fetchone()
+        is not None
+    )
+    fb_select = (
+        "coalesce(fb.useful_count, 0) AS useful_count, coalesce(fb.dismissed_count, 0) AS dismissed_count, coalesce(fb.implicit_adopt_count, 0) AS implicit_adopt_count"
+        if has_feedback_tbl
+        else "0 AS useful_count, 0 AS dismissed_count, 0 AS implicit_adopt_count"
+    )
+    fb_join = "LEFT JOIN memory_feedback fb ON fb.memory_id = m.id" if has_feedback_tbl else ""
+
     if q_weights:
         match_expr = _build_fts_match_expr(q_weights, idf_map)
         sql = f"""
         SELECT m.*, coalesce(h.hit_count, 0) AS hit_count,
                coalesce(h.surfaced_count, 0) AS surfaced_count,
+               {fb_select},
                bm25(memories_fts, 3.0, 1.2, 1.0, 0.5) AS raw_bm25
         FROM memories_fts
         JOIN memories m ON m.seq = memories_fts.rowid
         LEFT JOIN memory_hits h ON h.memory_id = m.id
+        {fb_join}
         WHERE memories_fts MATCH ?
           AND m.project_id = ?
           AND m.status = 'active'
@@ -463,9 +483,11 @@ def search_memories(
         sql = f"""
         SELECT m.*, coalesce(h.hit_count, 0) AS hit_count,
                coalesce(h.surfaced_count, 0) AS surfaced_count,
+               {fb_select},
                0.0 AS raw_bm25
         FROM memories m
         LEFT JOIN memory_hits h ON h.memory_id = m.id
+        {fb_join}
         WHERE m.project_id = ?
           AND m.status = 'active'
           {branch_clause}
@@ -513,9 +535,15 @@ def search_memories(
         pinned = int(row["pinned"])
         hit_count = int(row["hit_count"])
         surfaced_count = int(row["surfaced_count"])
+        r_keys = set(row.keys())
+        useful_count = int(row["useful_count"]) if "useful_count" in r_keys else 0
+        dismissed_count = int(row["dismissed_count"]) if "dismissed_count" in r_keys else 0
+        implicit_adopt_count = int(row["implicit_adopt_count"]) if "implicit_adopt_count" in r_keys else 0
+        pos_fb = useful_count + implicit_adopt_count
+
         b_bonus = (0.12 if path_hit else 0.0) + (0.05 if row["scope_branch"] == cur_branch else 0.0)
         age_days = max(0.0, (now - int(row["updated_at"])) / 86400.0)
-        d_time = _time_decay(str(row["layer"]), pinned, age_days, hit_count)
+        d_time = _time_decay(str(row["layer"]), pinned, age_days, hit_count + pos_fb)
         p_drift = 0.65 if row["drift_status"] in ("symbol_missing", "path_missing") else 1.0
         conf = float(row["confidence"])
         imp = int(row["importance"])
@@ -523,7 +551,11 @@ def search_memories(
         base_rel = 0.72 * cov_star + 0.28 * s_bm25 + b_bonus
         q_mod = (0.82 + 0.18 * conf) * (0.88 + 0.03 * imp) * (0.80 + 0.20 * d_time) * p_drift
         score = base_rel * q_mod
-        if pinned == 0 and surfaced_count >= int(dampen_min_surfaced) and hit_count == 0:
+        if pinned == 0 and dismissed_count > 0:
+            score *= max(0.35, 0.60**dismissed_count)
+        if pos_fb > 0:
+            score *= min(1.15, 1.0 + 0.04 * pos_fb)
+        elif pinned == 0 and surfaced_count >= int(dampen_min_surfaced) and hit_count == 0:
             excess = max(1, surfaced_count - int(dampen_min_surfaced) + 1)
             score *= max(0.75, decay_base**excess)
 
@@ -531,6 +563,7 @@ def search_memories(
             {
                 "id": str(row["id"]),
                 "project_id": str(row["project_id"]),
+                "scope": "global" if str(row["project_id"]) == "__global__" else "project",
                 "scope_branch": str(row["scope_branch"]),
                 "layer": str(row["layer"]),
                 "kind": str(row["kind"]),
@@ -545,6 +578,9 @@ def search_memories(
                 "updated_at": int(row["updated_at"]),
                 "hit_count": hit_count,
                 "surfaced_count": surfaced_count,
+                "useful_count": useful_count,
+                "dismissed_count": dismissed_count,
+                "implicit_adopt_count": implicit_adopt_count,
                 "cov_star": round(cov_star, 4),
                 "score": round(score, 4),
             }
@@ -712,3 +748,57 @@ def search_recent_staging(
 
     hits.sort(key=lambda x: (x["score"], x["created_at"]), reverse=True)
     return hits[: max(1, int(limit or 2))]
+
+
+def search_global_memories(
+    data_dir: str,
+    *,
+    query: str = "",
+    kinds: list[str] | None = None,
+    layer: str | None = None,
+    since_days: int | None = None,
+    since_ts: int | None = None,
+    before_ts: int | None = None,
+    sort_by: str = "relevance",
+    limit: int = 3,
+    dampen_min_surfaced: int = 15,
+    dampen_factor: float = 0.90,
+    dampen_decay_base: float | None = None,
+    extra_stop_words: list[str] | None = None,
+    semantic_config: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Search global toolchain memories in ${DATA_DIR}/global.db (never touches project DBs)."""
+    from .db import GLOBAL_PROJECT_ID, open_global_ro
+
+    con = open_global_ro(data_dir)
+    if con is None:
+        return []
+    try:
+        hits = search_memories(
+            con,
+            GLOBAL_PROJECT_ID,
+            cur_branch="*",
+            default_branch="*",
+            query=query,
+            paths=None,
+            kinds=kinds,
+            layer=layer,
+            since_days=since_days,
+            since_ts=since_ts,
+            before_ts=before_ts,
+            sort_by=sort_by,
+            include_cross_branch=True,
+            limit=limit,
+            strict_paths=False,
+            dampen_min_surfaced=dampen_min_surfaced,
+            dampen_factor=dampen_factor,
+            dampen_decay_base=dampen_decay_base,
+            extra_stop_words=extra_stop_words,
+            semantic_config=semantic_config,
+            data_dir=data_dir,
+        )
+        for h in hits:
+            h["scope"] = "global"
+        return hits
+    finally:
+        con.close()

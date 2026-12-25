@@ -573,7 +573,7 @@ class TestV51Optimizations(unittest.TestCase):
                 ],
             )
             self.assertEqual(com["committed_ids"], [rec["id"]])
-            self.assertEqual(__version__, "5.2.0")
+            self.assertEqual(__version__, "6.0.0")
 
     def test_v5_1_adversarial_edge_cases(self) -> None:
         """Regression suite for Bugs 1-6 found during independent review."""

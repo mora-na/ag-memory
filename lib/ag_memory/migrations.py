@@ -1,4 +1,4 @@
-"""Transactional PRAGMA user_version schema migration engine (v0/v2 -> v3 -> v4 -> v5) with backups & in-txn integrity checks."""
+"""Transactional PRAGMA user_version schema migration engine (v0/v2 -> v3 -> v4 -> v5 -> v6) with backups, rollback & in-txn integrity checks."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from .schema import (
     apply_v3_fts_and_staging_objects,
     apply_v4_project_objects,
     apply_v5_project_objects,
+    apply_v6_project_objects,
     drop_all_mem_and_wal_triggers,
     drop_mem_au_trigger,
     drop_pin_triggers,
@@ -161,6 +162,24 @@ def _apply_registry_v4_to_v5(con: sqlite3.Connection, now: int) -> None:
     )
 
 
+def _apply_registry_v5_to_v6(con: sqlite3.Connection, now: int) -> None:
+    con.execute(SCHEMA_MIGRATIONS_DDL)
+    scols = _table_columns(con, "session_seen")
+    if scols:
+        for col, spec in (
+            ("last_query_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("last_query_tokens", "TEXT NOT NULL DEFAULT ''"),
+            ("last_recall_inv", "INTEGER NOT NULL DEFAULT -1"),
+            ("recall_inject_count", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in scols:
+                con.execute(f"ALTER TABLE session_seen ADD COLUMN {col} {spec};")
+    con.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (6, 'v5_to_v6_registry', ?)",
+        (now,),
+    )
+
+
 def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | None = None) -> dict[str, Any]:
     if not os.path.exists(db_path):
         return {"db": db_path, "from_version": 0, "to_version": SCHEMA_VERSION, "status": "missing"}
@@ -201,7 +220,7 @@ def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | No
                 for stmt in REGISTRY_DDL_STATEMENTS:
                     con.execute(stmt)
                 con.execute(
-                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v5', ?)",
+                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v6', ?)",
                     (SCHEMA_VERSION, now),
                 )
             else:
@@ -211,6 +230,8 @@ def _migrate_registry_unlocked(data_dir: str, db_path: str, backup_dir: str | No
                     _apply_registry_v3_to_v4(con, now)
                 if uv_cur < 5:
                     _apply_registry_v4_to_v5(con, now)
+                if uv_cur < 6:
+                    _apply_registry_v5_to_v6(con, now)
 
             chk = con.execute("PRAGMA integrity_check;").fetchone()
             if not chk or str(chk[0]).lower() != "ok":
@@ -428,6 +449,27 @@ def _apply_project_v4_to_v5(con: sqlite3.Connection, now: int) -> tuple[int, int
     return reindexed, episodes_built
 
 
+def _apply_project_v5_to_v6(con: sqlite3.Connection, now: int) -> None:
+    con.execute(SCHEMA_MIGRATIONS_DDL)
+    drop_pin_triggers(con)
+    try:
+        mcols = _table_columns(con, "memories")
+        for col, spec in (
+            ("search_aliases", "TEXT NOT NULL DEFAULT '' CHECK(length(search_aliases) <= 400)"),
+            ("pin_proposed_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("pin_proposal_reason", "TEXT NOT NULL DEFAULT '' CHECK(length(pin_proposal_reason) <= 300)"),
+        ):
+            if col not in mcols:
+                con.execute(f"ALTER TABLE memories ADD COLUMN {col} {spec};")
+        apply_v6_project_objects(con)
+    finally:
+        restore_pin_triggers(con)
+    con.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (6, 'v5_to_v6_project', ?)",
+        (now,),
+    )
+
+
 def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | None = None) -> dict[str, Any]:
     if not os.path.exists(db_path):
         return {"db": db_path, "from_version": 0, "to_version": SCHEMA_VERSION, "status": "missing"}
@@ -471,7 +513,7 @@ def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | Non
                     con.execute(stmt)
                 try_create_fts5vocab(con)
                 con.execute(
-                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v5', ?)",
+                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) VALUES (?, 'init_v6', ?)",
                     (SCHEMA_VERSION, now),
                 )
             else:
@@ -483,6 +525,8 @@ def _migrate_project_unlocked(data_dir: str, db_path: str, backup_dir: str | Non
                     ri5, ep5 = _apply_project_v4_to_v5(con, now)
                     reindexed = ri5 or reindexed
                     episodes_built = ep5 or episodes_built
+                if uv_cur < 6:
+                    _apply_project_v5_to_v6(con, now)
 
             chk = con.execute("PRAGMA integrity_check;").fetchone()
             if not chk or str(chk[0]).lower() != "ok":
@@ -586,6 +630,22 @@ def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
                 plan.append(entry)
             finally:
                 pcon.close()
+        gpath = os.path.join(root, "global.db")
+        if os.path.exists(gpath):
+            gcon = _open_sqlite_ro_safe(gpath)
+            try:
+                guv = _read_user_version(gcon)
+                plan.append(
+                    {
+                        "db": gpath,
+                        "scope": "global",
+                        "current_version": guv,
+                        "target_version": SCHEMA_VERSION,
+                        "action": "migrate" if guv < SCHEMA_VERSION else ("incompatible" if guv > SCHEMA_VERSION else "noop"),
+                    }
+                )
+            finally:
+                gcon.close()
         return {"dry_run": True, "target_version": SCHEMA_VERSION, "plan": plan}
 
     root = ensure_data_layout(data_dir)
@@ -623,6 +683,14 @@ def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
                 finally:
                     pcon.close()
 
+        gpath = os.path.join(root, "global.db")
+        if os.path.exists(gpath):
+            gres = _migrate_project_unlocked(root, gpath, backup_dir=bdir)
+            if gres.get("backup_dir"):
+                bdir = str(gres["backup_dir"])
+            gres["scope"] = "global"
+            results.append(gres)
+
         return {
             "dry_run": False,
             "target_version": SCHEMA_VERSION,
@@ -630,3 +698,48 @@ def migrate_all(data_dir: str, *, dry_run: bool = False) -> dict[str, Any]:
             "results": results,
             "pending_synced": pending_synced,
         }
+
+
+def rollback_from_backup(data_dir: str, backup_dir: str) -> dict[str, Any]:
+    """Losslessly restore registry.db, global.db, and projects/*.db from a pre-migrate backup directory."""
+    root = ensure_data_layout(data_dir)
+    bdir = os.path.realpath(os.path.expanduser(backup_dir))
+    if not os.path.isdir(bdir):
+        raise FileNotFoundError(f"Backup directory not found: {bdir}")
+    db_files = sorted(fn for fn in os.listdir(bdir) if fn.endswith(".db") and os.path.isfile(os.path.join(bdir, fn)))
+    if not db_files:
+        raise ValueError(f"No .db files found in backup directory: {bdir}")
+
+    restored: list[dict[str, Any]] = []
+    with _migrate_lock(root):
+        for fn in db_files:
+            src = os.path.join(bdir, fn)
+            if fn in ("registry.db", "global.db"):
+                dst = os.path.join(root, fn)
+            else:
+                dst = os.path.join(root, "projects", fn)
+            ensure_dir_secure(os.path.dirname(dst), 0o700)
+            scon = _open_sqlite_ro_safe(src)
+            dcon: sqlite3.Connection | None = None
+            try:
+                dcon = sqlite3.connect(dst, timeout=5.0, isolation_level=None)
+                scon.backup(dcon)
+                if os.path.exists(dst):
+                    os.chmod(dst, 0o600)
+                chk = dcon.execute("PRAGMA integrity_check;").fetchone()
+                if not chk or str(chk[0]).lower() != "ok":
+                    raise RuntimeError(f"Rollback integrity_check failed for {fn}: {chk[0] if chk else 'none'}")
+                dcon.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                uv = _read_user_version(dcon)
+                restored.append({"db": dst, "source": src, "restored_version": uv})
+            finally:
+                if dcon is not None:
+                    dcon.close()
+                scon.close()
+    unrestored: list[str] = []
+    if "global.db" not in db_files and os.path.isfile(os.path.join(root, "global.db")):
+        unrestored.append("global.db")
+    out: dict[str, Any] = {"status": "ok", "backup_dir": bdir, "restored": restored}
+    if unrestored:
+        out["unrestored_dbs"] = unrestored
+    return out

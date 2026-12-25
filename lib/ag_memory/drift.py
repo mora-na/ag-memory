@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
-from .config import load_config, write_file_atomic_secure
+from .config import (
+    ensure_dir_secure,
+    load_config,
+    open_file_secure,
+    write_file_atomic_secure,
+)
 from .db import open_proj_ro, open_proj_rw, open_registry_rw
 from .git_ctx import (
     is_branch_memory_merged,
@@ -709,3 +719,63 @@ def tier0_sweep(
         },
     )
     return res
+
+
+@contextlib.contextmanager
+def try_acquire_sweep_lock(data_dir: str, project_id: str) -> Iterator[bool]:
+    """Try acquiring a non-blocking per-project flock to avoid concurrent sweep stampedes."""
+    safe_pid = "".join(ch for ch in str(project_id or "unknown") if ch.isalnum() or ch in ("_", "-"))[:64] or "unknown"
+    locks_dir = ensure_dir_secure(os.path.join(data_dir, "locks"), 0o700)
+    lock_path = os.path.join(locks_dir, f"{safe_pid}.sweep.lock")
+    fd = open_file_secure(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def spawn_detached_sweep(data_dir: str, root_path: str, project_id: str) -> bool:
+    """Spawn a detached background tier0_sweep process if no sweep lock/stamp is active."""
+    if not data_dir or not root_path or not os.path.isdir(root_path):
+        return False
+    safe_pid = "".join(ch for ch in str(project_id or "unknown") if ch.isalnum() or ch in ("_", "-"))[:64] or "unknown"
+    locks_dir = ensure_dir_secure(os.path.join(data_dir, "locks"), 0o700)
+    stamp_path = os.path.join(locks_dir, f"{safe_pid}.sweep.stamp")
+    with try_acquire_sweep_lock(data_dir, project_id) as got:
+        if not got:
+            return False
+        now = time.time()
+        try:
+            if os.path.isfile(stamp_path):
+                prev_ts = float(Path(stamp_path).read_text(encoding="utf-8").strip() or "0")
+                if (now - prev_ts) < 2.0:
+                    return False
+        except (OSError, ValueError):
+            pass
+        with contextlib.suppress(OSError):
+            write_file_atomic_secure(stamp_path, f"{now:.3f}\n", 0o600)
+    cli_path = Path(__file__).resolve().parents[2] / "bin" / "ag_memory_cli.py"
+    if not cli_path.is_file():
+        return False
+    try:
+        subprocess.Popen(
+            [sys.executable, "-B", str(cli_path), "--data-dir", data_dir, "sweep", "--workspace", root_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except OSError:
+        return False

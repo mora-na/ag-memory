@@ -534,6 +534,23 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
                 tier0_sweep(data_dir, rp, force=False, deadline_sec=5.0, mark_gc_complete=False)
             except (OSError, sqlite3.Error, ValueError):
                 pass
+        if bool((full_cfg.get("recall") or {}).get("semantic", {}).get("enabled", False)):
+            from ag_memory.ops import reindex_project_vectors
+
+            reg_vec = open_registry_ro(data_dir)
+            vec_pids: list[str] = []
+            if reg_vec is not None:
+                try:
+                    vec_pids = [str(r["project_id"]) for r in reg_vec.execute("SELECT project_id FROM projects").fetchall()]
+                except sqlite3.Error:
+                    pass
+                finally:
+                    reg_vec.close()
+            for vpid in vec_pids[:10]:
+                try:
+                    reindex_project_vectors(data_dir, project_id=vpid, limit=50)
+                except (OSError, sqlite3.Error, ValueError):
+                    pass
         try:
             aud = audit_project_memories(data_dir)
             tier2_backlog = {
@@ -854,6 +871,7 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
         gate_reason="triggered",
         tier2_backlog=tier2_backlog,
         tier2_backlog_at=tier2_backlog_at,
+        **hb_extra,
     )
     log_event(
         data_dir,

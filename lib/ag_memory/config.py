@@ -11,7 +11,7 @@ import threading
 import uuid
 from typing import Any
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 _IMMUTABLE_SECURITY_KEYS = frozenset({"security.scrubbing_enabled", "security.pinned_immutable"})
 _MCP_FORBIDDEN_CONFIG_KEYS = frozenset({"recall.semantic.allow_remote", "recall.semantic.api_key_env"})
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -44,6 +44,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "dampen_min_surfaced": 15,
         "dampen_factor": 0.90,
         "dampen_decay_base": 0.90,
+        "multi_turn_enabled": True,
+        "multi_turn_jaccard_max": 0.25,
+        "multi_turn_cooldown_turns": 2,
+        "multi_turn_max_injections": 6,
         "extra_stop_words": [],
         "semantic": {
             "enabled": False,
@@ -60,6 +64,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_archive_days": 30,
         "session_sweep_interval_sec": 3600,
         "session_sweep_deadline_ms": 800,
+        "session_sweep_mode": "sync",
         "gc_sweep_deadline_sec": 15,
         "pathless_review_days": 30,
     },
@@ -98,6 +103,8 @@ _INT_BOUNDS: dict[str, tuple[int, int]] = {
     "recall.max_recall_chars": (320, 2400),
     "recall.max_pin_chars": (240, 2000),
     "recall.dampen_min_surfaced": (2, 100),
+    "recall.multi_turn_cooldown_turns": (1, 20),
+    "recall.multi_turn_max_injections": (1, 20),
     "recall.semantic.timeout_ms": (50, 5000),
     "drift.auto_archive_days": (7, 365),
     "drift.session_sweep_interval_sec": (0, 86400),
@@ -116,6 +123,7 @@ _FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
     "recall.min_score": (0.05, 0.95),
     "recall.dampen_factor": (0.50, 1.00),
     "recall.dampen_decay_base": (0.55, 1.00),
+    "recall.multi_turn_jaccard_max": (0.05, 0.90),
     "recall.semantic.blend_weight": (0.0, 0.90),
     "dedup.similarity_threshold": (0.50, 0.99),
     "dedup.title_threshold": (0.50, 0.99),
@@ -124,6 +132,7 @@ _FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
 _BOOL_KEYS = frozenset(
     {
         "recall.reserve_staging_slot",
+        "recall.multi_turn_enabled",
         "recall.semantic.enabled",
         "recall.semantic.allow_remote",
         "dedup.enabled",
@@ -133,6 +142,7 @@ _STR_KEYS = frozenset(
     {
         "plugin_lib_dir",
         "gc.cron",
+        "drift.session_sweep_mode",
         "recall.semantic.provider",
         "recall.semantic.endpoint",
         "recall.semantic.model",
@@ -142,6 +152,7 @@ _STR_KEYS = frozenset(
 _STR_LIST_KEYS = frozenset({"recall.extra_stop_words"})
 _INT_LIST_KEYS = frozenset({"gc.backoff_minutes"})
 _VALID_SEMANTIC_PROVIDERS = frozenset({"none", "ollama", "openai_compat"})
+_VALID_SWEEP_MODES = frozenset({"sync", "async"})
 
 
 def ensure_fallback_path() -> None:
@@ -324,6 +335,9 @@ def _normalize_section(prefix: str, src: dict[str, Any], dst: dict[str, Any]) ->
         elif dotted == "recall.semantic.provider" and isinstance(val, str):
             pv = val.strip().lower()
             dst[key] = pv if pv in _VALID_SEMANTIC_PROVIDERS else str(def_val)
+        elif dotted == "drift.session_sweep_mode" and isinstance(val, str):
+            sm = val.strip().lower()
+            dst[key] = sm if sm in _VALID_SWEEP_MODES else str(def_val)
         elif dotted in ("recall.semantic.endpoint", "recall.semantic.model") and isinstance(val, str):
             dst[key] = val.strip()
         elif dotted == "recall.semantic.api_key_env" and isinstance(val, str):
@@ -361,6 +375,16 @@ def _migrate_raw_config(raw: dict[str, Any]) -> dict[str, Any]:
                 ep = str(sem.get("endpoint") or "").strip()
                 if ep.endswith("/api/embeddings"):
                     sem["endpoint"] = ep[: -len("/api/embeddings")] + "/api/embed"
+    if cur_ver < 3:
+        recall = migrated.setdefault("recall", {})
+        if isinstance(recall, dict):
+            recall.setdefault("multi_turn_enabled", True)
+            recall.setdefault("multi_turn_jaccard_max", 0.25)
+            recall.setdefault("multi_turn_cooldown_turns", 2)
+            recall.setdefault("multi_turn_max_injections", 6)
+        drift = migrated.setdefault("drift", {})
+        if isinstance(drift, dict):
+            drift.setdefault("session_sweep_mode", "sync")
     migrated["config_version"] = CONFIG_VERSION
     return migrated
 
@@ -463,7 +487,9 @@ def _parse_typed_value(dotted_key: str, raw_val: str) -> Any:
             raise ValueError("recall.semantic.api_key_env must match ^[A-Z_][A-Z0-9_]*$ or be empty")
         if dotted_key == "recall.semantic.provider" and val.lower() not in _VALID_SEMANTIC_PROVIDERS:
             raise ValueError(f"recall.semantic.provider must be one of {sorted(_VALID_SEMANTIC_PROVIDERS)}")
-        return val.lower() if dotted_key == "recall.semantic.provider" else val
+        if dotted_key == "drift.session_sweep_mode" and val.lower() not in _VALID_SWEEP_MODES:
+            raise ValueError(f"drift.session_sweep_mode must be one of {sorted(_VALID_SWEEP_MODES)}")
+        return val.lower() if dotted_key in ("recall.semantic.provider", "drift.session_sweep_mode") else val
     if dotted_key in _INT_LIST_KEYS:
         if raw_val.strip().startswith("["):
             arr = json.loads(raw_val)

@@ -13,10 +13,14 @@ from typing import Any
 
 from .config import load_config
 from .db import (
+    GLOBAL_PROJECT_ID,
     HIT_BUFFER,
     cli_set_pinned,
     find_project_db_by_id,
+    global_db_path,
     make_memory_id,
+    open_global_ro,
+    open_global_rw,
     open_proj_ro,
     open_proj_rw,
     open_registry_ro,
@@ -50,6 +54,7 @@ def _split_tokens(
     body: str = "",
     why_context: str = "",
     mem_id: str = "",
+    search_aliases: str = "",
 ) -> tuple[str, str, str]:
     from .recall import build_split_fts_tokens
 
@@ -63,7 +68,49 @@ def _split_tokens(
         body=body,
         why_context=why_context,
         mem_id=mem_id,
+        search_aliases=search_aliases,
     )
+
+
+def _merge_aliases(existing: str, incoming: str, max_len: int = 400) -> str:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for src in (existing or "", incoming or ""):
+        for part in re.split(r"[\s,;，；|]+", src.strip()):
+            p = part.strip()
+            if not p:
+                continue
+            key = p.lower()
+            if key not in seen:
+                seen.add(key)
+                tokens.append(p)
+    joined = " ".join(tokens)
+    return clip_text(joined, max_len)
+
+
+def _is_global_scope(scope: str | None, project_id: str | None) -> bool:
+    return str(scope or "").strip().lower() == "global" or str(project_id or "").strip() == GLOBAL_PROJECT_ID
+
+
+def _resolve_target_db(
+    data_dir: str,
+    workspace_path: str | None = None,
+    project_id: str | None = None,
+    *,
+    scope: str | None = None,
+    create: bool = False,
+) -> tuple[str, str, str, str, bool, str] | None:
+    """Return (target_project_id, slug, db_path, root_path, is_git, default_branch) for project or global scope."""
+    if _is_global_scope(scope, project_id):
+        dbp = global_db_path(data_dir)
+        if not create and not os.path.exists(dbp):
+            return None
+        return GLOBAL_PROJECT_ID, "global", dbp, "", False, "*"
+    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=create)
+    if resolved is None:
+        return None
+    ctx, dbp = resolved
+    return ctx.project_id, ctx.slug, dbp, ctx.root_path, ctx.is_git, ctx.default_branch
 
 
 def normalize_scope_branch(raw_branch: str | None, default_branch: str) -> str:
@@ -349,15 +396,17 @@ def upsert_memory_tx(
     dedup_enabled: bool = True,
     dedup_similarity_threshold: float = 0.78,
     dedup_title_threshold: float = 0.85,
+    search_aliases: str = "",
 ) -> dict[str, Any]:
     """Unified transactional memory upsert shared by record_memory, commit_batch, and resolve_conflict."""
     from .dedup import find_best_near_duplicate
     from .semantic import upsert_memory_vector
 
+    clean_aliases = clip_text(str(search_aliases or "").strip(), 400)
     c_hash = _content_hash(kind, title, summary)
     existing = con.execute(
         "SELECT id, pinned, status, drift_status, drifted_since, supersedes_id, layer, importance, confidence, "
-        "why_context, body, paths_json, symbols_json, tags_json "
+        "why_context, body, paths_json, symbols_json, tags_json, search_aliases "
         "FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
         (project_id, scope_branch, c_hash),
     ).fetchone()
@@ -451,6 +500,7 @@ def upsert_memory_tx(
             sha_params = (base_sha, verified_sha)
         eff_syms = symbols if symbols else _merge_str_lists(existing["symbols_json"], [])
         eff_tags = tags if tags else _merge_str_lists(existing["tags_json"], [])
+        eff_aliases = _merge_aliases(str(existing["search_aliases"] or ""), clean_aliases)
         core_tok, detail_tok, _fts_tok = _split_tokens(
             project_id,
             title,
@@ -461,6 +511,7 @@ def upsert_memory_tx(
             eff_body,
             why_context=eff_why,
             mem_id=mem_id,
+            search_aliases=eff_aliases,
         )
         con.execute(
             f"""
@@ -470,7 +521,8 @@ def upsert_memory_tx(
                 why_context = ?, body = ?, paths_json = ?, symbols_json = ?, tags_json = ?,
                 {update_sha_sql}
                 supersedes_id = COALESCE(?, supersedes_id),
-                core_tokens = ?, detail_tokens = ?, fts_tokens = '', updated_at = ?, verified_at = ?
+                core_tokens = ?, detail_tokens = ?, fts_tokens = '', search_aliases = ?,
+                updated_at = ?, verified_at = ?
             WHERE id = ? AND pinned = 0
             """,
             (
@@ -488,6 +540,7 @@ def upsert_memory_tx(
                 safe_sup,
                 core_tok,
                 detail_tok,
+                eff_aliases,
                 now,
                 now,
                 mem_id,
@@ -556,6 +609,8 @@ def upsert_memory_tx(
                 eff_drift = "ok"
                 eff_drifted_since = 0
             eff_tags = _merge_str_lists(old_row["tags_json"], tags)
+            old_aliases = str(old_row["search_aliases"]) if "search_aliases" in set(old_row.keys()) and old_row["search_aliases"] else ""
+            eff_aliases = _merge_aliases(old_aliases, clean_aliases)
             paths_changed = set(eff_paths) != set(old_paths)
             preserve_existing_sha = (not paths) and bool(old_paths)
             needs_sha_rebind = bool(paths and eff_paths and set(eff_paths) != set(paths))
@@ -575,6 +630,7 @@ def upsert_memory_tx(
                 eff_body,
                 why_context=eff_why,
                 mem_id=mem_id,
+                search_aliases=eff_aliases,
             )
             if preserve_existing_sha:
                 sha_sql = ""
@@ -594,7 +650,7 @@ def upsert_memory_tx(
                     paths_json = ?, symbols_json = ?, tags_json = ?,
                     {sha_sql}
                     content_hash = ?, core_tokens = ?, detail_tokens = ?, fts_tokens = '',
-                    updated_at = ?, verified_at = ?
+                    search_aliases = ?, updated_at = ?, verified_at = ?
                 WHERE id = ? AND pinned = 0
                 """,
                 (
@@ -614,6 +670,7 @@ def upsert_memory_tx(
                     eff_hash,
                     core_tok,
                     detail_tok,
+                    eff_aliases,
                     now,
                     now,
                     mem_id,
@@ -644,6 +701,7 @@ def upsert_memory_tx(
         body,
         why_context=why_context,
         mem_id=mem_id,
+        search_aliases=clean_aliases,
     )
     con.execute(
         """
@@ -651,9 +709,9 @@ def upsert_memory_tx(
             id, project_id, scope_branch, layer, kind, status, pinned, drift_status, drifted_since,
             importance, confidence, title, summary, why_context, body,
             paths_json, symbols_json, tags_json, base_sha, verified_sha,
-            supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens,
+            supersedes_id, content_hash, core_tokens, detail_tokens, fts_tokens, search_aliases,
             created_at, updated_at, verified_at
-        ) VALUES (?, ?, ?, ?, ?, 'active', 0, 'ok', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, 'active', 0, 'ok', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
         """,
         (
             mem_id,
@@ -676,6 +734,7 @@ def upsert_memory_tx(
             c_hash,
             core_tok,
             detail_tok,
+            clean_aliases,
             now,
             now,
             now,
@@ -710,8 +769,10 @@ def record_memory(
     scope_branch: str | None = None,
     status: str = "active",
     project_id: str | None = None,
+    scope: str = "project",
+    search_aliases: str = "",
 ) -> dict[str, Any]:
-    """Validate, scrub, bind SHA, and atomically upsert a memory record (never creates pinned=1)."""
+    """Validate, scrub, bind SHA, and atomically upsert a project or global toolchain memory record (never creates pinned=1)."""
     if kind not in _VALID_KINDS:
         raise ValueError(f"Invalid kind: {kind}")
     if layer not in _VALID_LAYERS:
@@ -719,19 +780,39 @@ def record_memory(
     if status not in ("active", "conflict"):
         raise ValueError(f"Invalid status for record: {status}")
 
-    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path, project_id=project_id, create=True)
-    if resolved is None:
-        raise ValueError("Unable to resolve valid project workspace")
-    ctx, dbp = resolved
+    is_global = _is_global_scope(scope, project_id)
+    if scope not in ("project", "global"):
+        raise ValueError(f"Invalid scope: {scope} (expected 'project' or 'global')")
+    if is_global and paths:
+        raise ValueError("global scope memories cannot bind repo-relative paths")
+
+    if is_global:
+        target_pid = GLOBAL_PROJECT_ID
+        slug = "global"
+        dbp = global_db_path(data_dir)
+        root_path = ""
+        is_git = False
+        default_branch = "*"
+    else:
+        resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path, project_id=project_id, create=True)
+        if resolved is None:
+            raise ValueError("Unable to resolve valid project workspace")
+        ctx, dbp = resolved
+        target_pid = ctx.project_id
+        slug = ctx.slug
+        root_path = ctx.root_path
+        is_git = ctx.is_git
+        default_branch = ctx.default_branch
 
     clean_title = scrub_text(title, 140)
     clean_summary = scrub_text(summary, 360)
     clean_why = scrub_text(why_context, 1200)
     clean_body = scrub_text(body, 4000)
+    clean_aliases = scrub_text(str(search_aliases or ""), 400)
     if not clean_title or not clean_summary:
         raise ValueError("title and summary are required after sanitization")
 
-    clean_paths = _clean_paths(paths, ctx.root_path)
+    clean_paths = [] if is_global else _clean_paths(paths, root_path)
     clean_symbols = _json_list(symbols)
     clean_tags = _json_list(tags)
 
@@ -744,21 +825,27 @@ def record_memory(
         redacted_fields.append("why_context")
     if _text_was_redacted(body, clean_body):
         redacted_fields.append("body")
+    if search_aliases and _text_was_redacted(str(search_aliases), clean_aliases):
+        redacted_fields.append("search_aliases")
     if paths:
         from .scrub import is_secret_path
 
-        if any(is_secret_path(str(p), root_path=ctx.root_path) for p in paths if p):
+        if any(is_secret_path(str(p), root_path=root_path) for p in paths if p):
             redacted_fields.append("paths")
     if symbols and any(_text_was_redacted(str(s), scrub_text(str(s), 240)) for s in symbols):
         redacted_fields.append("symbols")
     if tags and any(_text_was_redacted(str(t), scrub_text(str(t), 240)) for t in tags):
         redacted_fields.append("tags")
 
-    raw_branch = scope_branch or ("*" if ctx.branch == ctx.default_branch else ctx.branch)
-    branch_val = normalize_scope_branch(raw_branch, ctx.default_branch)
+    if is_global:
+        branch_val = "*"
+    else:
+        cur_br = ctx.branch
+        raw_branch = scope_branch or ("*" if cur_br == default_branch else cur_br)
+        branch_val = normalize_scope_branch(raw_branch, default_branch)
 
     combined = "\n".join(
-        [clean_title, clean_summary, clean_why, clean_body, branch_val, *clean_paths, *clean_symbols, *clean_tags]
+        [clean_title, clean_summary, clean_why, clean_body, clean_aliases, branch_val, *clean_paths, *clean_symbols, *clean_tags]
     )
     ok, reason = gitleaks_clean(combined)
     if not ok:
@@ -766,7 +853,7 @@ def record_memory(
 
     from .semantic import fetch_embedding
 
-    base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, clean_paths, ctx.is_git)
+    base_sha, verified_sha = (None, None) if is_global else compute_verified_binding(root_path, default_branch, clean_paths, is_git)
     full_cfg = load_config(data_dir)
     sem_cfg = full_cfg.get("recall", {}).get("semantic")
     dedup_cfg = full_cfg.get("dedup") or {}
@@ -777,12 +864,12 @@ def record_memory(
     conf = max(0.0, min(1.0, float(confidence)))
 
     eff_paths_rebind: list[str] = []
-    con = open_proj_rw(dbp)
+    con = open_global_rw(data_dir) if is_global else open_proj_rw(dbp)
     try:
         con.execute("BEGIN IMMEDIATE;")
         res = upsert_memory_tx(
             con,
-            ctx.project_id,
+            target_pid,
             kind=kind,
             layer=layer,
             status=status,
@@ -806,11 +893,13 @@ def record_memory(
             dedup_enabled=bool(dedup_cfg.get("enabled", True)),
             dedup_similarity_threshold=float(dedup_cfg.get("similarity_threshold", 0.78)),
             dedup_title_threshold=float(dedup_cfg.get("title_threshold", 0.85)),
+            search_aliases=clean_aliases,
         )
         con.execute("COMMIT;")
-        if res.pop("_needs_sha_rebind", False):
+        if not is_global and res.pop("_needs_sha_rebind", False):
             eff_paths_rebind = list(res.pop("_eff_paths", []) or [])
         else:
+            res.pop("_needs_sha_rebind", None)
             res.pop("_eff_paths", None)
     except BaseException:
         try:
@@ -823,7 +912,7 @@ def record_memory(
 
     # Rebind verified_sha over merged eff_paths strictly OUTSIDE any SQLite write transaction
     if eff_paths_rebind and res.get("status") == "active":
-        eff_base, eff_ver = compute_verified_binding(ctx.root_path, ctx.default_branch, eff_paths_rebind, ctx.is_git)
+        eff_base, eff_ver = compute_verified_binding(root_path, default_branch, eff_paths_rebind, is_git)
         con_rb = open_proj_rw(dbp)
         try:
             con_rb.execute("BEGIN IMMEDIATE;")
@@ -841,6 +930,7 @@ def record_memory(
         finally:
             con_rb.close()
 
+    res["scope"] = "global" if is_global else "project"
     res["redacted"] = bool(redacted_fields)
     if redacted_fields:
         res["redacted_fields"] = redacted_fields
@@ -851,11 +941,12 @@ def record_memory(
             data_dir,
             "ops",
             "record_memory",
-            project_id=ctx.project_id,
-            slug=ctx.slug,
+            project_id=target_pid,
+            slug=slug,
             outcome=outcome,
             details={
                 "id": res["id"],
+                "scope": res["scope"],
                 "kind": kind,
                 "layer": layer,
                 "scope_branch": branch_val,
@@ -872,6 +963,7 @@ def update_memory(
     mem_id: str,
     *,
     project_id: str | None = None,
+    scope: str | None = None,
     title: str | None = None,
     summary: str | None = None,
     why_context: str | None = None,
@@ -880,37 +972,41 @@ def update_memory(
     paths: list[str] | None = None,
     symbols: list[str] | None = None,
     tags: list[str] | None = None,
+    search_aliases: str | None = None,
     importance: int | None = None,
     verify_ok: bool = False,
 ) -> dict[str, Any]:
-    """Incrementally patch a non-pinned active M-* memory (supports append_body and verify_ok SHA rebinding)."""
+    """Incrementally patch a non-pinned active M-* memory (supports append_body, search_aliases, global scope & verify_ok)."""
     if not mem_id or not str(mem_id).strip().startswith("M-"):
         raise ValueError(f"Valid M-* memory_id is required: {mem_id}")
     if body is not None and append_body is not None:
         raise ValueError("Cannot specify both body and append_body in update_memory")
     has_any_change = any(
-        v is not None for v in (title, summary, why_context, body, append_body, paths, symbols, tags, importance)
+        v is not None for v in (title, summary, why_context, body, append_body, paths, symbols, tags, search_aliases, importance)
     ) or bool(verify_ok)
     if not has_any_change:
         raise ValueError("At least one patch field or verify_ok=True is required for update")
-    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=False)
-    if resolved is None:
+    is_global = _is_global_scope(scope, project_id)
+    if is_global and paths:
+        raise ValueError("global scope memories cannot bind repo-relative paths")
+    target = _resolve_target_db(data_dir, workspace_path=workspace_path, project_id=project_id, scope=scope, create=False)
+    if target is None:
         raise ValueError("Unable to resolve project")
-    ctx, dbp = resolved
+    t_pid, t_slug, dbp, t_root, t_is_git, t_def_br = target
     if not os.path.exists(dbp):
         raise ValueError("Project DB missing")
 
     from .gc_ops import project_lock
     from .semantic import upsert_memory_vector
 
-    with project_lock(data_dir, ctx.project_id):
+    with project_lock(data_dir, t_pid):
         con_ro = open_proj_ro(dbp)
         if con_ro is None:
             raise ValueError("Unable to open project DB read-only")
         try:
             row0 = con_ro.execute(
                 "SELECT * FROM memories WHERE id = ? AND project_id = ?",
-                (str(mem_id).strip(), ctx.project_id),
+                (str(mem_id).strip(), t_pid),
             ).fetchone()
         finally:
             con_ro.close()
@@ -958,8 +1054,8 @@ def update_memory(
         if paths is not None:
             from .scrub import is_secret_path
 
-            new_paths = _clean_paths(paths, ctx.root_path)
-            if any(is_secret_path(str(p), root_path=ctx.root_path) for p in paths if p):
+            new_paths = [] if is_global else _clean_paths(paths, t_root)
+            if any(is_secret_path(str(p), root_path=t_root) for p in paths if p):
                 redacted_fields.append("paths")
         else:
             new_paths = list(old_paths)
@@ -979,18 +1075,26 @@ def update_memory(
                 redacted_fields.append("tags")
         else:
             new_tags = list(old_tags)
+
+        old_aliases = str(row0["search_aliases"]) if "search_aliases" in set(row0.keys()) and row0["search_aliases"] else ""
+        if search_aliases is not None:
+            new_aliases = scrub_text(str(search_aliases), 400)
+            if _text_was_redacted(str(search_aliases), new_aliases):
+                redacted_fields.append("search_aliases")
+        else:
+            new_aliases = old_aliases
         new_imp = max(1, min(5, int(importance))) if importance is not None else int(row0["importance"])
 
-        combined = "\n".join([new_title, new_summary, new_why, new_body, *new_paths, *new_syms, *new_tags])
+        combined = "\n".join([new_title, new_summary, new_why, new_body, new_aliases, *new_paths, *new_syms, *new_tags])
         ok, reason = gitleaks_clean(combined)
         if not ok:
             raise ValueError(reason)
 
-        rebind_needed = bool(verify_ok or (paths is not None and set(new_paths) != set(old_paths)))
+        rebind_needed = (not is_global) and bool(verify_ok or (paths is not None and set(new_paths) != set(old_paths)))
         base_sha = row0["base_sha"]
         verified_sha = row0["verified_sha"]
         if rebind_needed:
-            base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, new_paths, ctx.is_git)
+            base_sha, verified_sha = compute_verified_binding(t_root, t_def_br, new_paths, t_is_git)
 
         sem_cfg = load_config(data_dir).get("recall", {}).get("semantic")
         sem_model = str(sem_cfg.get("model") or "") if (isinstance(sem_cfg, dict) and sem_cfg.get("enabled")) else ""
@@ -1004,7 +1108,7 @@ def update_memory(
         now = int(time.time())
         c_hash = _content_hash(str(row0["kind"]), new_title, new_summary)
         core_tok, detail_tok, _fts_tok = _split_tokens(
-            ctx.project_id,
+            t_pid,
             new_title,
             new_summary,
             new_paths,
@@ -1013,23 +1117,24 @@ def update_memory(
             new_body,
             why_context=new_why,
             mem_id=mid,
+            search_aliases=new_aliases,
         )
 
-        con = open_proj_rw(dbp)
+        con = open_global_rw(data_dir) if is_global else open_proj_rw(dbp)
         try:
             con.execute("BEGIN IMMEDIATE;")
             clash = con.execute(
                 "SELECT id FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ? AND id != ?",
-                (ctx.project_id, str(row0["scope_branch"]), c_hash, mid),
+                (t_pid, str(row0["scope_branch"]), c_hash, mid),
             ).fetchone()
             eff_hash = str(row0["content_hash"]) if clash is not None else c_hash
-            eff_drift = "ok" if rebind_needed else str(row0["drift_status"])
-            eff_drifted_since = 0 if rebind_needed else int(row0["drifted_since"] or 0)
+            eff_drift = "ok" if (rebind_needed or is_global) else str(row0["drift_status"])
+            eff_drifted_since = 0 if (rebind_needed or is_global) else int(row0["drifted_since"] or 0)
             cur = con.execute(
                 """
                 UPDATE memories SET
                     title = ?, summary = ?, why_context = ?, body = ?,
-                    paths_json = ?, symbols_json = ?, tags_json = ?,
+                    paths_json = ?, symbols_json = ?, tags_json = ?, search_aliases = ?,
                     importance = ?, drift_status = ?, drifted_since = ?,
                     base_sha = ?, verified_sha = ?, content_hash = ?,
                     core_tokens = ?, detail_tokens = ?, fts_tokens = '',
@@ -1044,6 +1149,7 @@ def update_memory(
                     json.dumps(new_paths, ensure_ascii=False),
                     json.dumps(new_syms, ensure_ascii=False),
                     json.dumps(new_tags, ensure_ascii=False),
+                    new_aliases,
                     new_imp,
                     eff_drift,
                     eff_drifted_since,
@@ -1053,9 +1159,9 @@ def update_memory(
                     core_tok,
                     detail_tok,
                     now,
-                    now if rebind_needed else int(row0["verified_at"] or now),
+                    now if (rebind_needed or is_global) else int(row0["verified_at"] or now),
                     mid,
-                    ctx.project_id,
+                    t_pid,
                 ),
             )
             if (cur.rowcount or 0) == 0:
@@ -1077,16 +1183,17 @@ def update_memory(
         data_dir,
         "ops",
         "update_memory",
-        project_id=ctx.project_id,
-        slug=ctx.slug,
+        project_id=t_pid,
+        slug=t_slug,
         outcome="updated",
-        details={"id": mid, "verify_ok": bool(verify_ok), "redacted": bool(redacted_fields)},
+        details={"id": mid, "scope": "global" if is_global else "project", "verify_ok": bool(verify_ok), "redacted": bool(redacted_fields)},
     )
     out: dict[str, Any] = {
         "status": "updated",
-        "project_id": ctx.project_id,
+        "project_id": t_pid,
+        "scope": "global" if is_global else "project",
         "id": mid,
-        "drift_status": "ok" if rebind_needed else str(row0["drift_status"]),
+        "drift_status": "ok" if (rebind_needed or is_global) else str(row0["drift_status"]),
         "verified_sha": verified_sha,
         "redacted": bool(redacted_fields),
     }
@@ -1135,32 +1242,70 @@ def get_memories_and_wal(
     *,
     project_id: str | None = None,
     conversation_id: str | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch full M-* memories (with live drift + hit recording) and WAL-* episodes with scrubbed sibling events."""
+    """Fetch full M-* memories (project + global fallback) and WAL-* episodes with scrubbed sibling events."""
     from .drift import check_memory_drift
 
     clean_ids = [str(x).strip() for x in (ids or [])[:10] if str(x).strip()]
-    if not clean_ids or (not workspace_path and not project_id):
-        raise ValueError("ids and workspace_path are required")
-    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=False)
-    if resolved is None:
-        return {"memories": []}
-    ctx, dbp = resolved
-    con = open_proj_ro(dbp)
+    is_global = _is_global_scope(scope, project_id)
+    if not clean_ids or (not is_global and not workspace_path and not project_id):
+        raise ValueError("ids and workspace_path (or project_id / scope='global') are required")
+
+    target = _resolve_target_db(data_dir, workspace_path=workspace_path, project_id=project_id, scope=scope, create=False)
+    if target is None:
+        return {"memories": [], "missing_ids": clean_ids}
+    t_pid, _t_slug, dbp, t_root, t_is_git, _t_def_br = target
+    con = open_global_ro(data_dir) if is_global else open_proj_ro(dbp)
     if con is None:
-        return {"memories": []}
+        return {"memories": [], "missing_ids": clean_ids}
 
     mem_ids: list[str] = []
     wal_ids: list[int] = []
     for raw_id in clean_ids:
         m = _WAL_ID_RE.match(raw_id)
         if m:
-            wal_ids.append(int(m.group(1)))
+            if not is_global:
+                wal_ids.append(int(m.group(1)))
         else:
             mem_ids.append(raw_id)
 
+    def _row_to_mem_dict(r: sqlite3.Row, *, row_scope: str, live_drift: str | None) -> dict[str, Any]:
+        ps = json.loads(r["paths_json"] or "[]")
+        syms = json.loads(r["symbols_json"] or "[]")
+        eff_drift = live_drift or str(r["drift_status"])
+        rk = set(r.keys())
+        return {
+            "id": str(r["id"]),
+            "scope": row_scope,
+            "kind": str(r["kind"]),
+            "layer": str(r["layer"]),
+            "status": str(r["status"]),
+            "pinned": int(r["pinned"]),
+            "scope_branch": str(r["scope_branch"]),
+            "drift_status": eff_drift,
+            "drift_warning": f"[DRIFT-WARN: {eff_drift}]"
+            if eff_drift in ("path_missing", "symbol_missing")
+            else "",
+            "title": str(r["title"]),
+            "summary": str(r["summary"]),
+            "why_context": str(r["why_context"]),
+            "body": str(r["body"]),
+            "search_aliases": str(r["search_aliases"]) if "search_aliases" in rk and r["search_aliases"] else "",
+            "pin_proposed_at": int(r["pin_proposed_at"]) if "pin_proposed_at" in rk and r["pin_proposed_at"] else 0,
+            "paths": ps,
+            "symbols": syms,
+            "tags": json.loads(r["tags_json"] or "[]"),
+            "verified_sha": r["verified_sha"],
+            "supersedes_id": r["supersedes_id"],
+            "hit_count": int(r["hit_count"]) + 1,
+            "created_at": int(r["created_at"]),
+            "updated_at": int(r["updated_at"]),
+        }
+
     out: list[dict[str, Any]] = []
     hit_ids: list[str] = []
+    global_hit_ids: list[str] = []
     deadline = time.monotonic() + 2.0
     try:
         if mem_ids:
@@ -1172,59 +1317,36 @@ def get_memories_and_wal(
                 LEFT JOIN memory_hits h ON h.memory_id = m.id
                 WHERE m.project_id = ? AND m.id IN ({placeholders})
                 """,
-                [ctx.project_id, *mem_ids],
+                [t_pid, *mem_ids],
             ).fetchall()
             for r in rows:
                 ps = json.loads(r["paths_json"] or "[]")
                 syms = json.loads(r["symbols_json"] or "[]")
-                live_drift = check_memory_drift(
-                    ctx.root_path, ctx.is_git, ps, syms, r["verified_sha"], deadline=deadline
+                live_drift = None if is_global else check_memory_drift(
+                    t_root, t_is_git, ps, syms, r["verified_sha"], deadline=deadline
                 )
-                eff_drift = live_drift or str(r["drift_status"])
-                out.append(
-                    {
-                        "id": str(r["id"]),
-                        "kind": str(r["kind"]),
-                        "layer": str(r["layer"]),
-                        "status": str(r["status"]),
-                        "pinned": int(r["pinned"]),
-                        "scope_branch": str(r["scope_branch"]),
-                        "drift_status": eff_drift,
-                        "drift_warning": f"[DRIFT-WARN: {eff_drift}]"
-                        if eff_drift in ("path_missing", "symbol_missing")
-                        else "",
-                        "title": str(r["title"]),
-                        "summary": str(r["summary"]),
-                        "why_context": str(r["why_context"]),
-                        "body": str(r["body"]),
-                        "paths": ps,
-                        "symbols": syms,
-                        "tags": json.loads(r["tags_json"] or "[]"),
-                        "verified_sha": r["verified_sha"],
-                        "supersedes_id": r["supersedes_id"],
-                        "hit_count": int(r["hit_count"]) + 1,
-                        "created_at": int(r["created_at"]),
-                        "updated_at": int(r["updated_at"]),
-                    }
-                )
-                hit_ids.append(str(r["id"]))
+                out.append(_row_to_mem_dict(r, row_scope="global" if is_global else "project", live_drift=live_drift))
+                if is_global:
+                    global_hit_ids.append(str(r["id"]))
+                else:
+                    hit_ids.append(str(r["id"]))
 
         for wal_num in wal_ids:
             wr = con.execute(
                 "SELECT * FROM wal_events WHERE project_id = ? AND id = ?",
-                (ctx.project_id, wal_num),
+                (t_pid, wal_num),
             ).fetchone()
             ep = None
             conv_id = str(wr["conversation_id"]) if wr is not None else ""
             if conv_id:
                 ep = con.execute(
                     "SELECT * FROM wal_episodes WHERE project_id = ? AND conversation_id = ?",
-                    (ctx.project_id, conv_id),
+                    (t_pid, conv_id),
                 ).fetchone()
             else:
                 ep = con.execute(
                     "SELECT * FROM wal_episodes WHERE project_id = ? AND (last_wal_id = ? OR first_wal_id = ?)",
-                    (ctx.project_id, wal_num, wal_num),
+                    (t_pid, wal_num, wal_num),
                 ).fetchone()
                 if ep is not None:
                     conv_id = str(ep["conversation_id"])
@@ -1241,7 +1363,7 @@ def get_memories_and_wal(
                         LIMIT 16
                     ) ORDER BY id ASC
                     """,
-                    (ctx.project_id, conv_id, wal_num),
+                    (t_pid, conv_id, wal_num),
                 ).fetchall()
             )
             selected = _select_wal_window(siblings, wal_num, max_rows=8)
@@ -1342,9 +1464,33 @@ def get_memories_and_wal(
     finally:
         con.close()
 
+    # Check global.db fallback for any unresolved M-* IDs when querying a project scope
+    found_so_far = {str(item.get("id") or "") for item in out}
+    unresolved_mem_ids = [mid for mid in mem_ids if mid not in found_so_far]
+    if not is_global and unresolved_mem_ids:
+        gcon = open_global_ro(data_dir)
+        if gcon is not None:
+            try:
+                placeholders = ",".join("?" for _ in unresolved_mem_ids)
+                grows = gcon.execute(
+                    f"""
+                    SELECT m.*, coalesce(h.hit_count, 0) AS hit_count
+                    FROM memories m
+                    LEFT JOIN memory_hits h ON h.memory_id = m.id
+                    WHERE m.project_id = ? AND m.id IN ({placeholders})
+                    """,
+                    [GLOBAL_PROJECT_ID, *unresolved_mem_ids],
+                ).fetchall()
+                for gr in grows:
+                    out.append(_row_to_mem_dict(gr, row_scope="global", live_drift="ok"))
+                    global_hit_ids.append(str(gr["id"]))
+            finally:
+                gcon.close()
+
     # Classify M-* hits as recall (surfaced in session_seen) vs search; prefer exact conversation_id when supplied
+    all_hit_ids = hit_ids + global_hit_ids
     recall_ids: set[str] = set()
-    if hit_ids:
+    if all_hit_ids:
         reg_ro = open_registry_ro(data_dir)
         if reg_ro is not None:
             try:
@@ -1358,14 +1504,14 @@ def get_memories_and_wal(
                     cutoff_seen = int(time.time()) - 86400
                     srows = reg_ro.execute(
                         "SELECT surfaced_ids_json FROM session_seen WHERE project_id = ? AND updated_at >= ? ORDER BY updated_at DESC LIMIT 20",
-                        (ctx.project_id, cutoff_seen),
+                        (t_pid, cutoff_seen),
                     ).fetchall()
                 for srow in srows:
                     try:
                         sids = json.loads(str(srow["surfaced_ids_json"] or "[]"))
                         if isinstance(sids, list):
                             for sid in sids:
-                                if sid in hit_ids:
+                                if sid in all_hit_ids:
                                     recall_ids.add(str(sid))
                     except (ValueError, TypeError):
                         pass
@@ -1373,10 +1519,13 @@ def get_memories_and_wal(
                 pass
             finally:
                 reg_ro.close()
-    HIT_BUFFER.record_hits(dbp, hit_ids, recall_ids=recall_ids)
+    if hit_ids:
+        HIT_BUFFER.record_hits(dbp, hit_ids, recall_ids=recall_ids)
+    if global_hit_ids:
+        HIT_BUFFER.record_hits(global_db_path(data_dir), global_hit_ids, recall_ids=recall_ids)
     found_ids = {str(item.get("id") or "") for item in out}
     missing_ids = [rid for rid in clean_ids if rid not in found_ids]
-    return {"project_id": ctx.project_id, "memories": out, "missing_ids": missing_ids}
+    return {"project_id": t_pid, "scope": "global" if is_global else "project", "memories": out, "missing_ids": missing_ids}
 
 
 def set_pin_state(
@@ -1386,27 +1535,286 @@ def set_pin_state(
     pinned: bool,
     *,
     project_id: str | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
-    """Pin or unpin a memory via the human-terminal DB helper."""
-    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=False)
-    if resolved is None:
+    """Pin or unpin a project or global memory via the human-terminal DB helper."""
+    target = _resolve_target_db(data_dir, workspace_path=workspace_path, project_id=project_id, scope=scope, create=False)
+    if target is None:
         raise ValueError("Unable to resolve project")
-    ctx, dbp = resolved
+    t_pid, t_slug, dbp, _root, _is_git, _def_br = target
     if not os.path.exists(dbp):
         raise ValueError("Project DB missing")
-    ok = cli_set_pinned(dbp, mem_id, 1 if pinned else 0, project_id=ctx.project_id)
+    ok = cli_set_pinned(dbp, mem_id, 1 if pinned else 0, project_id=t_pid)
     if not ok:
         raise ValueError(f"Memory not found: {mem_id}")
     log_event(
         data_dir,
         "ops",
         "set_pin_state",
-        project_id=ctx.project_id,
-        slug=ctx.slug,
+        project_id=t_pid,
+        slug=t_slug,
         outcome="pinned" if pinned else "unpinned",
         details={"id": mem_id, "pinned": bool(pinned)},
     )
-    return {"status": "ok", "project_id": ctx.project_id, "id": mem_id, "pinned": bool(pinned)}
+    return {"status": "ok", "project_id": t_pid, "scope": "global" if t_pid == GLOBAL_PROJECT_ID else "project", "id": mem_id, "pinned": bool(pinned)}
+
+
+def propose_pin_memory(
+    data_dir: str,
+    mem_id: str,
+    reason: str = "",
+    *,
+    workspace_path: str | None = None,
+    project_id: str | None = None,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """Agent-safe pin proposal (NEVER modifies pinned=0; awaits human review via review-pins CLI)."""
+    mid = str(mem_id or "").strip()
+    if not mid.startswith("M-"):
+        raise ValueError(f"Valid M-* memory_id is required: {mem_id}")
+    target = _resolve_target_db(data_dir, workspace_path=workspace_path, project_id=project_id, scope=scope, create=False)
+    if target is None:
+        raise ValueError("Unable to resolve project")
+    t_pid, t_slug, dbp, _root, _is_git, _def_br = target
+    if not os.path.exists(dbp):
+        raise ValueError("Project DB missing")
+    clean_reason = scrub_text(str(reason or ""), 300)
+    ok_gl, gl_err = gitleaks_clean(clean_reason)
+    if not ok_gl:
+        raise ValueError(gl_err)
+    now = int(time.time())
+    con = open_global_rw(data_dir) if t_pid == GLOBAL_PROJECT_ID else open_proj_rw(dbp)
+    try:
+        con.execute("BEGIN IMMEDIATE;")
+        row = con.execute(
+            "SELECT id, status, pinned FROM memories WHERE id = ? AND project_id = ?",
+            (mid, t_pid),
+        ).fetchone()
+        if row is None:
+            con.execute("ROLLBACK;")
+            raise ValueError(f"Memory not found: {mid}")
+        if int(row["pinned"]) == 1:
+            con.execute("ROLLBACK;")
+            return {"status": "already_pinned", "project_id": t_pid, "id": mid, "pinned": True}
+        if str(row["status"]) != "active":
+            con.execute("ROLLBACK;")
+            raise ValueError(f"Cannot propose pin for non-active memory {mid} (status={row['status']})")
+        con.execute(
+            "UPDATE memories SET pin_proposed_at = ?, pin_proposal_reason = ?, updated_at = ? WHERE id = ? AND project_id = ? AND pinned = 0 AND status = 'active'",
+            (now, clean_reason, now, mid, t_pid),
+        )
+        con.execute("COMMIT;")
+    except BaseException:
+        try:
+            con.execute("ROLLBACK;")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        con.close()
+    log_event(
+        data_dir,
+        "ops",
+        "propose_pin",
+        project_id=t_pid,
+        slug=t_slug,
+        outcome="proposed",
+        details={"id": mid},
+    )
+    return {
+        "status": "proposed",
+        "project_id": t_pid,
+        "scope": "global" if t_pid == GLOBAL_PROJECT_ID else "project",
+        "id": mid,
+        "pinned": False,
+        "pin_proposed_at": now,
+        "pin_proposal_reason": clean_reason,
+    }
+
+
+def list_pin_proposals(
+    data_dir: str,
+    *,
+    workspace_path: str | None = None,
+    project_id: str | None = None,
+    scope: str | None = None,
+) -> list[dict[str, Any]]:
+    """List active non-pinned memories with pending pin proposals."""
+    target = _resolve_target_db(data_dir, workspace_path=workspace_path, project_id=project_id, scope=scope, create=False)
+    if target is None:
+        return []
+    t_pid, _t_slug, dbp, _root, _is_git, _def_br = target
+    con = open_global_ro(data_dir) if t_pid == GLOBAL_PROJECT_ID else open_proj_ro(dbp)
+    if con is None:
+        return []
+    try:
+        rows = con.execute(
+            """
+            SELECT id, kind, title, summary, pin_proposed_at, pin_proposal_reason
+            FROM memories
+            WHERE project_id = ? AND status = 'active' AND pinned = 0 AND pin_proposed_at > 0
+            ORDER BY pin_proposed_at DESC
+            LIMIT 50
+            """,
+            (t_pid,),
+        ).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "project_id": t_pid,
+                "scope": "global" if t_pid == GLOBAL_PROJECT_ID else "project",
+                "kind": str(r["kind"]),
+                "title": str(r["title"]),
+                "summary": str(r["summary"]),
+                "pin_proposed_at": int(r["pin_proposed_at"]),
+                "pin_proposal_reason": str(r["pin_proposal_reason"] or ""),
+            }
+            for r in rows
+        ]
+    finally:
+        con.close()
+
+
+def review_pin_proposal(
+    data_dir: str,
+    mem_id: str,
+    approve: bool,
+    *,
+    workspace_path: str | None = None,
+    project_id: str | None = None,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """Human-terminal approval/rejection of a pin proposal (approve calls cli_set_pinned)."""
+    if approve:
+        res = set_pin_state(data_dir, workspace_path, mem_id, True, project_id=project_id, scope=scope)
+        res["decision"] = "approved"
+        return res
+    target = _resolve_target_db(data_dir, workspace_path=workspace_path, project_id=project_id, scope=scope, create=False)
+    if target is None:
+        raise ValueError("Unable to resolve project")
+    t_pid, t_slug, dbp, _root, _is_git, _def_br = target
+    con = open_global_rw(data_dir) if t_pid == GLOBAL_PROJECT_ID else open_proj_rw(dbp)
+    try:
+        con.execute("BEGIN IMMEDIATE;")
+        cur = con.execute(
+            "UPDATE memories SET pin_proposed_at = 0, pin_proposal_reason = '' WHERE id = ? AND project_id = ? AND pinned = 0",
+            (mem_id, t_pid),
+        )
+        if (cur.rowcount or 0) == 0:
+            con.execute("ROLLBACK;")
+            raise ValueError(f"Non-pinned memory not found: {mem_id}")
+        con.execute("COMMIT;")
+    except BaseException:
+        try:
+            con.execute("ROLLBACK;")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        con.close()
+    log_event(
+        data_dir,
+        "ops",
+        "review_pin_proposal",
+        project_id=t_pid,
+        slug=t_slug,
+        outcome="rejected",
+        details={"id": mem_id},
+    )
+    return {
+        "status": "ok",
+        "decision": "rejected",
+        "project_id": t_pid,
+        "scope": "global" if t_pid == GLOBAL_PROJECT_ID else "project",
+        "id": mem_id,
+        "pinned": False,
+    }
+
+
+def record_memory_feedback(
+    data_dir: str,
+    mem_id: str,
+    verdict: str,
+    *,
+    workspace_path: str | None = None,
+    project_id: str | None = None,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """Record explicit Agent feedback ('useful', 'irrelevant', or 'outdated') in memory_feedback."""
+    ver = str(verdict or "").strip().lower()
+    if ver not in ("useful", "irrelevant", "outdated"):
+        raise ValueError(f"Invalid verdict: {verdict} (expected 'useful', 'irrelevant', or 'outdated')")
+    mid = str(mem_id or "").strip()
+    if not mid.startswith("M-"):
+        raise ValueError(f"Valid M-* memory_id is required: {mem_id}")
+    target = _resolve_target_db(data_dir, workspace_path=workspace_path, project_id=project_id, scope=scope, create=False)
+    if target is None:
+        raise ValueError("Unable to resolve project")
+    t_pid, t_slug, dbp, _root, _is_git, _def_br = target
+    if not os.path.exists(dbp):
+        raise ValueError("Project DB missing")
+    now = int(time.time())
+    u_inc = 1 if ver == "useful" else 0
+    d_inc = 1 if ver in ("irrelevant", "outdated") else 0
+    con = open_global_rw(data_dir) if t_pid == GLOBAL_PROJECT_ID else open_proj_rw(dbp)
+    try:
+        con.execute("BEGIN IMMEDIATE;")
+        exists = con.execute("SELECT 1 FROM memories WHERE id = ? AND project_id = ?", (mid, t_pid)).fetchone()
+        if exists is None:
+            con.execute("ROLLBACK;")
+            raise ValueError(f"Memory not found: {mid}")
+        con.execute(
+            """
+            INSERT INTO memory_feedback(memory_id, useful_count, dismissed_count, implicit_adopt_count, last_feedback_at)
+            VALUES (?, ?, ?, 0, ?)
+            ON CONFLICT(memory_id) DO UPDATE SET
+                useful_count = memory_feedback.useful_count + excluded.useful_count,
+                dismissed_count = memory_feedback.dismissed_count + excluded.dismissed_count,
+                last_feedback_at = excluded.last_feedback_at
+            """,
+            (mid, u_inc, d_inc, now),
+        )
+        if ver == "outdated" and t_pid != GLOBAL_PROJECT_ID:
+            con.execute(
+                """
+                UPDATE memories
+                SET drift_status = 'file_modified', updated_at = ?
+                WHERE id = ? AND project_id = ? AND pinned = 0 AND status = 'active' AND drift_status = 'ok'
+                """,
+                (now, mid, t_pid),
+            )
+        row = con.execute(
+            "SELECT useful_count, dismissed_count, implicit_adopt_count FROM memory_feedback WHERE memory_id = ?",
+            (mid,),
+        ).fetchone()
+        con.execute("COMMIT;")
+    except BaseException:
+        try:
+            con.execute("ROLLBACK;")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        con.close()
+    log_event(
+        data_dir,
+        "ops",
+        "memory_feedback",
+        project_id=t_pid,
+        slug=t_slug,
+        outcome=ver,
+        details={"id": mid},
+    )
+    return {
+        "status": "ok",
+        "project_id": t_pid,
+        "scope": "global" if t_pid == GLOBAL_PROJECT_ID else "project",
+        "id": mid,
+        "verdict": ver,
+        "useful_count": int(row["useful_count"]) if row else u_inc,
+        "dismissed_count": int(row["dismissed_count"]) if row else d_inc,
+        "implicit_adopt_count": int(row["implicit_adopt_count"]) if row else 0,
+    }
 
 
 def reindex_fts(
@@ -1516,21 +1924,22 @@ def archive_memory(
     mem_id: str,
     *,
     project_id: str | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
-    """Archive a non-pinned memory record."""
-    resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path or None, project_id=project_id, create=False)
-    if resolved is None:
+    """Archive a non-pinned project or global memory record."""
+    target = _resolve_target_db(data_dir, workspace_path=workspace_path, project_id=project_id, scope=scope, create=False)
+    if target is None:
         raise ValueError("Unable to resolve project")
-    ctx, dbp = resolved
+    t_pid, t_slug, dbp, _root, _is_git, _def_br = target
     if not os.path.exists(dbp):
         raise ValueError("Project DB missing")
     now = int(time.time())
-    con = open_proj_rw(dbp)
+    con = open_global_rw(data_dir) if t_pid == GLOBAL_PROJECT_ID else open_proj_rw(dbp)
     try:
         con.execute("BEGIN IMMEDIATE;")
         row = con.execute(
             "SELECT id, pinned, status FROM memories WHERE id = ? AND project_id = ?",
-            (mem_id, ctx.project_id),
+            (mem_id, t_pid),
         ).fetchone()
         if row is None:
             con.execute("ROLLBACK;")
@@ -1540,7 +1949,7 @@ def archive_memory(
             raise ValueError(f"Cannot archive pinned=1 memory {mem_id}; unpin first")
         con.execute(
             "UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ? AND project_id = ? AND pinned = 0",
-            (now, mem_id, ctx.project_id),
+            (now, mem_id, t_pid),
         )
         con.execute("COMMIT;")
     except BaseException:
@@ -1555,12 +1964,12 @@ def archive_memory(
         data_dir,
         "ops",
         "archive_memory",
-        project_id=ctx.project_id,
-        slug=ctx.slug,
+        project_id=t_pid,
+        slug=t_slug,
         outcome="archived",
-        details={"id": mem_id},
+        details={"id": mem_id, "scope": "global" if t_pid == GLOBAL_PROJECT_ID else "project"},
     )
-    return {"status": "archived", "project_id": ctx.project_id, "id": mem_id}
+    return {"status": "archived", "project_id": t_pid, "scope": "global" if t_pid == GLOBAL_PROJECT_ID else "project", "id": mem_id}
 
 
 def export_memories(

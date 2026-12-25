@@ -560,6 +560,21 @@ def collect_stats(
                                 """
                             ).fetchall()
                         ]
+                    fb_useful = 0
+                    fb_dismissed = 0
+                    fb_implicit = 0
+                    has_fb = (
+                        con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_feedback'").fetchone()
+                        is not None
+                    )
+                    if has_fb:
+                        fb_row = con.execute(
+                            "SELECT COALESCE(SUM(useful_count), 0), COALESCE(SUM(dismissed_count), 0), COALESCE(SUM(implicit_adopt_count), 0) FROM memory_feedback"
+                        ).fetchone()
+                        if fb_row:
+                            fb_useful = int(fb_row[0] or 0)
+                            fb_dismissed = int(fb_row[1] or 0)
+                            fb_implicit = int(fb_row[2] or 0)
                     adoption_rate = min(1.0, round(capped_adopted / tot_surf, 4)) if tot_surf > 0 else 0.0
                     pinfo["memory_hits"] = {
                         "window": "all_time",
@@ -569,6 +584,9 @@ def collect_stats(
                         "search_hit_count": tot_search_hits,
                         "adopted_unique_sum": capped_adopted,
                         "adoption_rate": adoption_rate,
+                        "useful_count": fb_useful,
+                        "dismissed_count": fb_dismissed,
+                        "implicit_adopt_count": fb_implicit,
                         "top_surfaced": top_surf,
                         "top_hits": top_hits,
                     }

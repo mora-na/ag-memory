@@ -528,7 +528,7 @@ class TestV5Acceptance(unittest.TestCase):
             con_v5 = open_proj_ro(dbp)
             assert con_v5 is not None
             try:
-                self.assertEqual(con_v5.execute("PRAGMA user_version;").fetchone()[0], 5)
+                self.assertEqual(con_v5.execute("PRAGMA user_version;").fetchone()[0], SCHEMA_VERSION)
             finally:
                 con_v5.close()
 
