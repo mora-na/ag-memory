@@ -1,8 +1,17 @@
-# ag-memory (v5.0.0)
+# ag-memory (v5.1.0)
 
 零侵入、本地优先（local-first）的 AI 编程助手项目与时序记忆系统。基于外部化单项目隔离的 SQLite WAL + FTS5 v5 引擎、不可变插件打包、`rtk` 感知快速 Hook 与纯标准库 JSON-RPC 2.0 Stdio MCP 服务。
 
-## 核心特性（v5.0.0 亮点）
+## 核心特性（v5.1.0 亮点）
+
+- **高速缓存漂移巡检 & `drifted_since` 自愈**：
+  - `tier0_sweep` 采用单次扫描内文件缓存（消除逐符号 `rg` 子进程）与按 `verified_sha` 去重的 `git diff --name-only` / 脏工作区缓存，40+ 活跃记忆仓库全量巡检由 >2s 降至百毫秒内且零超时；区分 `session_sweep_deadline_ms`（800ms）与 `gc_sweep_deadline_sec`（15s）。
+  - 修复历史 `drifted_since = 0` 卡死问题：`v3 -> v4` 迁移、`tier0_sweep` 与 `gc_prune` 三处统一回填/自愈 `drifted_since`，确保漂移记忆正常进入 L1 归档与 L2 `stale_drift` 仲裁队列。
+- **存储层中英双语近似去重 & 丰富内容保护**：
+  - 新增 `dedup.py`（受数字/版本号守卫、符号守卫与 `pinned=1` 不可变保护），在 `record_memory` / `commit_batch` 写入时自动合并高相似近重复记录、保留既有非空 `body`/`why_context` 并合并 `paths`/`symbols`/`tags`；`prepare_batch` 结合 WAL 文本匹配 `related_l2`（覆盖无路径项目）。
+- **无路径记忆定期复审、质量审计与 Tier-2 透出**：
+  - 新增只读 `inspect(action="audit")` 与 `ag_memory_cli.py audit`，报告空 `body`、无路径老化 L2（`REVIEW-M-*`）、`drifted_since=0`、活跃漂移与近似重复对；`resolve_conflict` 原生支持 `M-*` / `DRIFT-M-*` / `REVIEW-M-*`。
+  - `SessionStart` 仅在存在 `stale_drift` 或 `pathless_review` 积压时透出单行 `[MAINT-DUE]` 提示；`ag_memory_gc_gate.py` 在 24h 维护周期自动刷新漂移并将 `tier2_backlog` 写入 `gc_heartbeat.json`。
 
 - **全链路安全加固**：
   - `_clean_paths`、`read_code_slices`、`check_memory_drift` 统一封堵敏感路径与符号存在性预言机；`scrub.py` 覆盖截断 PEM/PGP、后缀 KV 密钥、`Token/ApiKey/Cookie`、`mysql -p`、`curl -u`、相对 symlink、`yaml/yml` 凭据文件；`gitleaks_clean` 超时 fail-closed，多行脱敏共享 `0.8s / 6` 次预算。

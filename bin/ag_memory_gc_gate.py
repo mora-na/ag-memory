@@ -113,7 +113,13 @@ from ag_memory.db import (
     open_registry_rw,
     sync_project_pending_stats,
 )
-from ag_memory.ops import gc_prune, project_lock, reclaim_expired_leases
+from ag_memory.ops import (
+    audit_project_memories,
+    gc_prune,
+    project_lock,
+    reclaim_expired_leases,
+    tier0_sweep,
+)
 from ag_memory.telemetry import log_event
 
 ensure_fallback_path()
@@ -128,6 +134,8 @@ def _read_heartbeat(data_dir: str) -> dict[str, Any]:
         "last_evaluated_spawn_at": 0,
         "consecutive_failures": 0,
         "next_retry_at": 0,
+        "tier2_backlog": None,
+        "tier2_backlog_at": 0,
     }
     if not os.path.isfile(hb_path):
         return defaults
@@ -136,6 +144,10 @@ def _read_heartbeat(data_dir: str) -> dict[str, Any]:
             obj = json.load(fh)
         if not isinstance(obj, dict):
             return defaults
+        raw_t2 = obj.get("tier2_backlog")
+        t2_clean: dict[str, int] | None = None
+        if isinstance(raw_t2, dict):
+            t2_clean = {str(k): int(v or 0) for k, v in raw_t2.items()}
         return {
             "last_prune_at": int(obj.get("last_prune_at") or 0),
             "last_backup_at": int(obj.get("last_backup_at") or 0),
@@ -143,6 +155,8 @@ def _read_heartbeat(data_dir: str) -> dict[str, Any]:
             "last_evaluated_spawn_at": int(obj.get("last_evaluated_spawn_at") or 0),
             "consecutive_failures": max(0, int(obj.get("consecutive_failures") or 0)),
             "next_retry_at": int(obj.get("next_retry_at") or 0),
+            "tier2_backlog": t2_clean,
+            "tier2_backlog_at": int(obj.get("tier2_backlog_at") or 0),
         }
     except (OSError, ValueError, TypeError):
         return defaults
@@ -162,9 +176,11 @@ def _write_heartbeat(
     reclaimed: int,
     backup_status: str,
     gate_reason: str,
+    tier2_backlog: dict[str, int] | None = None,
+    tier2_backlog_at: int = 0,
 ) -> None:
     hb_path = os.path.join(data_dir, "gc_heartbeat.json")
-    payload = {
+    payload: dict[str, Any] = {
         "checked_at": int(time.time()),
         "checked_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "pending_projects": pending_projects,
@@ -179,6 +195,10 @@ def _write_heartbeat(
         "triggered": triggered,
         "gate_reason": gate_reason,
     }
+    if tier2_backlog is not None:
+        payload["tier2_backlog"] = tier2_backlog
+        if tier2_backlog_at > 0:
+            payload["tier2_backlog_at"] = int(tier2_backlog_at)
     write_file_atomic_secure(hb_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", 0o600)
 
 
@@ -450,12 +470,43 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
     last_spawn_at = int(hb["last_spawn_at"])
     reclaimed = 0
     pruned = False
+    tier2_backlog: dict[str, int] | None = hb.get("tier2_backlog")
+    tier2_backlog_at = int(hb.get("tier2_backlog_at") or 0)
 
     if now - last_prune_at >= 86400:
         pr = gc_prune(data_dir)
         reclaimed += int(pr.get("reclaimed_leases") or 0)
         last_prune_at = now
         pruned = True
+        # Periodic 24h drift sweep on reachable projects with stale last_sweep_at, then record Tier-2 backlog
+        reg_sw = open_registry_ro(data_dir)
+        sweep_targets: list[str] = []
+        if reg_sw is not None:
+            try:
+                for sr in reg_sw.execute("SELECT root_path, last_sweep_at FROM projects").fetchall():
+                    rp = str(sr["root_path"] or "")
+                    if rp and os.path.isdir(rp) and (now - int(sr["last_sweep_at"] or 0)) >= 86400:
+                        sweep_targets.append(rp)
+            except sqlite3.Error:
+                pass
+            finally:
+                reg_sw.close()
+        for rp in sweep_targets[:10]:
+            try:
+                tier0_sweep(data_dir, rp, force=False, deadline_sec=5.0, mark_gc_complete=False)
+            except (OSError, sqlite3.Error, ValueError):
+                pass
+        try:
+            aud = audit_project_memories(data_dir)
+            tier2_backlog = {
+                "open_conflicts": sum(int(p["summary"]["open_conflicts_count"]) for p in aud.get("projects", [])),
+                "stale_drift": sum(int(p["summary"]["stale_drift_count"]) for p in aud.get("projects", [])),
+                "pathless_review": sum(int(p["summary"]["pathless_review_count"]) for p in aud.get("projects", [])),
+                "near_duplicates": sum(int(p["summary"]["near_duplicate_pairs_count"]) for p in aud.get("projects", [])),
+            }
+            tier2_backlog_at = now
+        except (OSError, sqlite3.Error, ValueError):
+            pass
     else:
         reclaimed += reclaim_expired_leases(None, data_dir, now)
         reg_r = open_registry_rw(data_dir)
@@ -580,6 +631,8 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
             reclaimed=reclaimed,
             backup_status=backup_status,
             gate_reason=gate_reason,
+            tier2_backlog=tier2_backlog,
+            tier2_backlog_at=tier2_backlog_at,
         )
         log_event(
             data_dir,
@@ -594,6 +647,7 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
                 "backup_status": backup_status,
                 "consecutive_failures": failures,
                 "triggered": False,
+                **({"tier2_backlog": tier2_backlog} if tier2_backlog is not None else {}),
             },
         )
         return 0
@@ -612,6 +666,8 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
         reclaimed=reclaimed,
         backup_status=backup_status,
         gate_reason="spawning",
+        tier2_backlog=tier2_backlog,
+        tier2_backlog_at=tier2_backlog_at,
     )
 
     backoff_mins = list(gc_cfg["backoff_minutes"])
@@ -641,6 +697,8 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
             reclaimed=reclaimed,
             backup_status=backup_status,
             gate_reason="spawn_timeout",
+            tier2_backlog=tier2_backlog,
+            tier2_backlog_at=tier2_backlog_at,
         )
         log_event(
             data_dir,
@@ -670,6 +728,8 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
             reclaimed=reclaimed,
             backup_status=backup_status,
             gate_reason="spawn_error",
+            tier2_backlog=tier2_backlog,
+            tier2_backlog_at=tier2_backlog_at,
         )
         log_event(
             data_dir,
@@ -700,6 +760,8 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
             reclaimed=reclaimed,
             backup_status=backup_status,
             gate_reason="spawn_failed",
+            tier2_backlog=tier2_backlog,
+            tier2_backlog_at=tier2_backlog_at,
         )
         log_event(
             data_dir,
@@ -748,6 +810,8 @@ def _run_gate(data_dir: str, child_argv: list[str] | None = None) -> int:
         reclaimed=reclaimed,
         backup_status=backup_status,
         gate_reason="triggered",
+        tier2_backlog=tier2_backlog,
+        tier2_backlog_at=tier2_backlog_at,
     )
     log_event(
         data_dir,

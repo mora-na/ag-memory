@@ -266,6 +266,24 @@ def _upsert_conflict_alert(
     return new_id, True
 
 
+def _merge_str_lists(existing_json: Any, incoming: list[str], max_items: int = 24) -> list[str]:
+    out: list[str] = []
+    try:
+        old = json.loads(str(existing_json or "[]"))
+        if isinstance(old, list):
+            for x in old:
+                s = str(x).strip()
+                if s and s not in out:
+                    out.append(s)
+    except (ValueError, TypeError):
+        pass
+    for x in incoming:
+        s = str(x).strip()
+        if s and s not in out:
+            out.append(s)
+    return out[:max_items]
+
+
 def upsert_memory_tx(
     con: sqlite3.Connection,
     project_id: str,
@@ -290,13 +308,18 @@ def upsert_memory_tx(
     sem_model: str = "",
     sem_vec: list[float] | None = None,
     on_pinned_supersede: str = "conflict",
+    dedup_enabled: bool = True,
+    dedup_similarity_threshold: float = 0.78,
+    dedup_title_threshold: float = 0.85,
 ) -> dict[str, Any]:
     """Unified transactional memory upsert shared by record_memory, commit_batch, and resolve_conflict."""
+    from .dedup import find_best_near_duplicate
     from .semantic import upsert_memory_vector
 
     c_hash = _content_hash(kind, title, summary)
     existing = con.execute(
-        "SELECT id, pinned, status, supersedes_id FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
+        "SELECT id, pinned, status, supersedes_id, layer, importance, confidence, why_context, body, paths_json, symbols_json, tags_json "
+        "FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ?",
         (project_id, scope_branch, c_hash),
     ).fetchone()
 
@@ -363,15 +386,20 @@ def upsert_memory_tx(
             return {"id": str(existing["id"]), "project_id": project_id, "status": "superseded", "upserted": False}
         mem_id = str(existing["id"])
         safe_sup = None if (supersedes_id and str(supersedes_id) == mem_id) else supersedes_id
+        eff_why = why_context or str(existing["why_context"] or "")
+        eff_body = body or str(existing["body"] or "")
+        eff_paths = paths if paths else _merge_str_lists(existing["paths_json"], [])
+        eff_syms = symbols if symbols else _merge_str_lists(existing["symbols_json"], [])
+        eff_tags = tags if tags else _merge_str_lists(existing["tags_json"], [])
         core_tok, detail_tok, _fts_tok = _split_tokens(
             project_id,
             title,
             summary,
-            paths,
-            symbols,
-            tags,
-            body,
-            why_context=why_context,
+            eff_paths,
+            eff_syms,
+            eff_tags,
+            eff_body,
+            why_context=eff_why,
             mem_id=mem_id,
         )
         con.execute(
@@ -388,11 +416,11 @@ def upsert_memory_tx(
                 layer,
                 importance,
                 confidence,
-                why_context,
-                body,
-                json.dumps(paths, ensure_ascii=False),
-                json.dumps(symbols, ensure_ascii=False),
-                json.dumps(tags, ensure_ascii=False),
+                eff_why,
+                eff_body,
+                json.dumps(eff_paths, ensure_ascii=False),
+                json.dumps(eff_syms, ensure_ascii=False),
+                json.dumps(eff_tags, ensure_ascii=False),
                 base_sha,
                 verified_sha,
                 safe_sup,
@@ -412,6 +440,116 @@ def upsert_memory_tx(
             "scope_branch": scope_branch,
             "upserted": True,
         }
+
+    # Storage-level near-duplicate detection & safe merge (only when active, no explicit supersedes_id)
+    if dedup_enabled and status == "active" and not supersedes_id:
+        near = find_best_near_duplicate(
+            con,
+            project_id,
+            scope_branch,
+            kind,
+            title,
+            summary,
+            symbols=symbols,
+            similarity_threshold=dedup_similarity_threshold,
+            title_threshold=dedup_title_threshold,
+        )
+        if near is not None:
+            old_row = near["row"]
+            mem_id = str(old_row["id"])
+            old_drift = str(old_row["drift_status"] or "ok")
+            old_drifted_since = int(old_row["drifted_since"] or 0)
+            old_paths = _merge_str_lists(old_row["paths_json"], [])
+            eff_layer = "L2_SEMANTIC" if ("L2_SEMANTIC" in (layer, str(old_row["layer"]))) else layer
+            eff_imp = max(int(old_row["importance"] or 3), int(importance))
+            eff_conf = max(float(old_row["confidence"] or 0.8), float(confidence))
+            eff_why = why_context or str(old_row["why_context"] or "")
+            eff_body = body or str(old_row["body"] or "")
+            # Never drag dead paths/symbols from a drifted memory into a fresh replacement that supplies new ones
+            if old_drift in ("path_missing", "symbol_missing") and paths:
+                eff_paths = list(paths)
+                eff_syms = list(symbols) if symbols else []
+                eff_drift = "ok"
+                eff_drifted_since = 0
+            elif old_drift in ("path_missing", "symbol_missing"):
+                eff_paths = old_paths
+                eff_syms = _merge_str_lists(old_row["symbols_json"], symbols)
+                eff_drift = old_drift
+                eff_drifted_since = old_drifted_since
+            else:
+                eff_paths = _merge_str_lists(old_row["paths_json"], paths)
+                eff_syms = _merge_str_lists(old_row["symbols_json"], symbols)
+                eff_drift = "ok"
+                eff_drifted_since = 0
+            eff_tags = _merge_str_lists(old_row["tags_json"], tags)
+            paths_changed = set(eff_paths) != set(old_paths)
+            # Only adopt new content_hash if no other row holds it
+            clash = con.execute(
+                "SELECT id FROM memories WHERE project_id = ? AND scope_branch = ? AND content_hash = ? AND id != ?",
+                (project_id, scope_branch, c_hash, mem_id),
+            ).fetchone()
+            eff_hash = str(old_row["content_hash"]) if clash is not None else c_hash
+            core_tok, detail_tok, _fts_tok = _split_tokens(
+                project_id,
+                title,
+                summary,
+                eff_paths,
+                eff_syms,
+                eff_tags,
+                eff_body,
+                why_context=eff_why,
+                mem_id=mem_id,
+            )
+            if paths_changed:
+                sha_sql = "base_sha = ?, verified_sha = ?,"
+            else:
+                sha_sql = "base_sha = COALESCE(?, base_sha), verified_sha = COALESCE(?, verified_sha),"
+            con.execute(
+                f"""
+                UPDATE memories SET
+                    layer = ?, status = 'active', drift_status = ?, drifted_since = ?,
+                    importance = ?, confidence = ?,
+                    title = ?, summary = ?, why_context = ?, body = ?,
+                    paths_json = ?, symbols_json = ?, tags_json = ?,
+                    {sha_sql}
+                    content_hash = ?, core_tokens = ?, detail_tokens = ?, fts_tokens = '',
+                    updated_at = ?, verified_at = ?
+                WHERE id = ? AND pinned = 0
+                """,
+                (
+                    eff_layer,
+                    eff_drift,
+                    eff_drifted_since,
+                    eff_imp,
+                    eff_conf,
+                    title,
+                    summary,
+                    eff_why,
+                    eff_body,
+                    json.dumps(eff_paths, ensure_ascii=False),
+                    json.dumps(eff_syms, ensure_ascii=False),
+                    json.dumps(eff_tags, ensure_ascii=False),
+                    base_sha,
+                    verified_sha,
+                    eff_hash,
+                    core_tok,
+                    detail_tok,
+                    now,
+                    now,
+                    mem_id,
+                ),
+            )
+            if sem_vec and sem_model:
+                upsert_memory_vector(con, mem_id, sem_model, eff_hash, sem_vec)
+            return {
+                "id": mem_id,
+                "project_id": project_id,
+                "status": "active",
+                "scope_branch": scope_branch,
+                "upserted": True,
+                "dedup_merged": True,
+                "dedup_similarity": near["similarity"],
+            }
 
     mem_id = make_memory_id()
     core_tok, detail_tok, _fts_tok = _split_tokens(
@@ -528,7 +666,9 @@ def record_memory(
     from .semantic import fetch_embedding
 
     base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, clean_paths, ctx.is_git)
-    sem_cfg = load_config(data_dir).get("recall", {}).get("semantic")
+    full_cfg = load_config(data_dir)
+    sem_cfg = full_cfg.get("recall", {}).get("semantic")
+    dedup_cfg = full_cfg.get("dedup") or {}
     sem_model = str(sem_cfg.get("model") or "") if (isinstance(sem_cfg, dict) and sem_cfg.get("enabled")) else ""
     sem_vec = fetch_embedding(f"{clean_title}\n{clean_summary}", sem_cfg, data_dir=data_dir) if sem_model else None
     now = int(time.time())
@@ -561,6 +701,9 @@ def record_memory(
             sem_model=sem_model,
             sem_vec=sem_vec,
             on_pinned_supersede="conflict",
+            dedup_enabled=bool(dedup_cfg.get("enabled", True)),
+            dedup_similarity_threshold=float(dedup_cfg.get("similarity_threshold", 0.78)),
+            dedup_title_threshold=float(dedup_cfg.get("title_threshold", 0.85)),
         )
         con.execute("COMMIT;")
         outcome = "upserted" if res.get("upserted") else str(res.get("status") or "active")
@@ -1194,6 +1337,12 @@ def get_status(data_dir: str, workspace_path: str | None = None, project_id: str
     finally:
         reg.close()
 
+    cfg = load_config(data_dir)
+    dcfg = cfg.get("drift") or {}
+    now = int(time.time())
+    stale_cutoff = now - int(dcfg.get("auto_archive_days", 30)) * 86400
+    pathless_cutoff = now - int(dcfg.get("pathless_review_days", 30)) * 86400
+
     items: list[dict[str, Any]] = []
     for pr in prows:
         pid = str(pr["project_id"])
@@ -1211,6 +1360,11 @@ def get_status(data_dir: str, workspace_path: str | None = None, project_id: str
             "active_memories": 0,
             "pinned_memories": 0,
             "open_conflicts": 0,
+            "drifted_memories": 0,
+            "drifted_since_zero": 0,
+            "stale_drift_count": 0,
+            "pathless_review_count": 0,
+            "empty_body_count": 0,
             "pending_wal": int(pr["pending_wal_count"]),
         }
         if dbp:
@@ -1229,11 +1383,29 @@ def get_status(data_dir: str, workspace_path: str | None = None, project_id: str
                     c4 = con.execute(
                         "SELECT COUNT(*) FROM wal_events WHERE project_id = ? AND processed_state = 'pending'", (pid,)
                     ).fetchone()
+                    c_drift = con.execute(
+                        """
+                        SELECT
+                          SUM(CASE WHEN drift_status IN ('path_missing', 'symbol_missing') THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN drift_status IN ('path_missing', 'symbol_missing') AND drifted_since = 0 THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN pinned = 0 AND layer = 'L2_SEMANTIC' AND drift_status IN ('path_missing', 'symbol_missing') AND drifted_since > 0 AND drifted_since < ? THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN pinned = 0 AND layer = 'L2_SEMANTIC' AND paths_json = '[]' AND MAX(verified_at, updated_at) < ? THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN length(trim(body)) = 0 THEN 1 ELSE 0 END)
+                        FROM memories WHERE project_id = ? AND status = 'active'
+                        """,
+                        (stale_cutoff, pathless_cutoff, pid),
+                    ).fetchone()
                     puv = con.execute("PRAGMA user_version;").fetchone()
                     stats["active_memories"] = int(c1[0]) if c1 else 0
                     stats["pinned_memories"] = int(c2[0]) if c2 else 0
                     stats["open_conflicts"] = int(c3[0]) if c3 else 0
                     stats["pending_wal"] = int(c4[0]) if c4 else 0
+                    if c_drift:
+                        stats["drifted_memories"] = int(c_drift[0] or 0)
+                        stats["drifted_since_zero"] = int(c_drift[1] or 0)
+                        stats["stale_drift_count"] = int(c_drift[2] or 0)
+                        stats["pathless_review_count"] = int(c_drift[3] or 0)
+                        stats["empty_body_count"] = int(c_drift[4] or 0)
                     stats["schema_version"] = int(puv[0]) if puv else reg_uv
                 finally:
                     con.close()

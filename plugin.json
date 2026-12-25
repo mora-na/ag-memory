@@ -1,12 +1,12 @@
 {
   "name": "ag-memory",
   "displayName": "Project & Temporal Memory (SQLite + MCP)",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "logo": "assets/logo.svg",
   "author": "mora-na",
   "homepage": "https://github.com/mora-na/ag-memory",
   "repository": "https://github.com/mora-na/ag-memory",
-  "description": "Zero-intrusion project and temporal memory backed by external per-project SQLite WAL/FTS5 v5, rtk-aware fast hooks, secret-hardened semantic reranking, DRIFT arbitration, and stdio MCP.",
+  "description": "Zero-intrusion project and temporal memory backed by external per-project SQLite WAL/FTS5 v5, cached fast drift sweeps, storage-level near-duplicate merging, pathless review & Tier-2 audit surfacing, and stdio MCP.",
   "suggestedPrompts": [
     "Search project memory for architectural decisions and pitfalls in this module",
     "Inspect project memory health, drift queue, and usage statistics",

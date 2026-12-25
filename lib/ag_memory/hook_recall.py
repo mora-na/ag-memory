@@ -140,6 +140,7 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
     seen_pids: set[str] = set()
     matched_meta: list[tuple[str, str]] = []
     raw_items: list[tuple[str, str]] = []
+    maint_items: list[tuple[str, str]] = []
     t_start = time.monotonic()
 
     for ws in ws_list:
@@ -161,8 +162,10 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
 
         if time.monotonic() - t_start < 1.0:
             should_sweep = True
-            sweep_interval = int(cfg.get("drift", {}).get("session_sweep_interval_sec", 3600))
-            if sweep_interval > 0 and ctx.is_git and ctx.head_sha:
+            dcfg = cfg.get("drift") or {}
+            sweep_interval = int(dcfg.get("session_sweep_interval_sec", 3600))
+            sweep_deadline_sec = max(0.2, float(dcfg.get("session_sweep_deadline_ms", 800)) / 1000.0)
+            if sweep_interval > 0:
                 reg_sw = open_registry_ro(data_dir)
                 if reg_sw is not None:
                     try:
@@ -173,15 +176,23 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
                         if srow is not None:
                             last_sha = str(srow["last_sweep_sha"] or "")
                             last_sw_at = int(srow["last_sweep_at"] or 0)
-                            if last_sha == ctx.head_sha and (int(time.time()) - last_sw_at) < sweep_interval:
+                            recent_sweep = last_sw_at > 0 and (int(time.time()) - last_sw_at) < sweep_interval
+                            if recent_sweep and ((not ctx.is_git) or (ctx.head_sha and last_sha == ctx.head_sha)):
                                 should_sweep = False
                     except sqlite3.Error:
                         pass
                     finally:
                         reg_sw.close()
             if should_sweep:
+                rem_budget = max(0.1, 1.0 - (time.monotonic() - t_start))
                 try:
-                    tier0_sweep(data_dir, ctx.root_path, force=False, deadline_sec=1.0, mark_gc_complete=False)
+                    tier0_sweep(
+                        data_dir,
+                        ctx.root_path,
+                        force=False,
+                        deadline_sec=min(sweep_deadline_sec, rem_budget),
+                        mark_gc_complete=False,
+                    )
                 except (OSError, sqlite3.Error, ValueError):
                     pass
 
@@ -207,7 +218,23 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
                 """,
                 (ctx.project_id,),
             ).fetchall()
-            if pins or conflicts:
+            dcfg_m = cfg.get("drift") or {}
+            now_m = int(time.time())
+            stale_cut = now_m - int(dcfg_m.get("auto_archive_days", 30)) * 86400
+            pathless_cut = now_m - int(dcfg_m.get("pathless_review_days", 30)) * 86400
+            maint_row = con.execute(
+                """
+                SELECT
+                  SUM(CASE WHEN drift_status IN ('path_missing', 'symbol_missing') AND drifted_since > 0 AND drifted_since < ? THEN 1 ELSE 0 END) AS sd_cnt,
+                  SUM(CASE WHEN paths_json = '[]' AND MAX(verified_at, updated_at) < ? THEN 1 ELSE 0 END) AS pr_cnt
+                FROM memories
+                WHERE project_id = ? AND status = 'active' AND pinned = 0 AND layer = 'L2_SEMANTIC'
+                """,
+                (stale_cut, pathless_cut, ctx.project_id),
+            ).fetchone()
+            sd_cnt = int(maint_row["sd_cnt"] or 0) if maint_row else 0
+            pr_cnt = int(maint_row["pr_cnt"] or 0) if maint_row else 0
+            if pins or conflicts or sd_cnt > 0 or pr_cnt > 0:
                 matched_meta.append((ctx.slug, ctx.branch))
                 for p in pins:
                     pid_s = escape_card_field(str(p["id"]), 32)
@@ -219,10 +246,22 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
                     sup_s = escape_card_field(str(cf["supersedes_id"] or ""), 32)
                     ctitle_s = escape_card_field(str(cf["title"]), 140)
                     raw_items.append((ctx.slug, f"[DRIFT-ALERT|{cid_s}->{sup_s}] {ctitle_s}"))
+                if sd_cnt > 0 or pr_cnt > 0:
+                    parts_m: list[str] = []
+                    if sd_cnt > 0:
+                        parts_m.append(f"stale_drift={sd_cnt}")
+                    if pr_cnt > 0:
+                        parts_m.append(f"pathless_review={pr_cnt}")
+                    maint_items.append(
+                        (
+                            ctx.slug,
+                            f"[MAINT-DUE|{','.join(parts_m)}] inspect(action='audit')",
+                        )
+                    )
         finally:
             con.close()
 
-    if not raw_items:
+    if not raw_items and not maint_items:
         sys.stdout.write("{}\n")
         return {
             "outcome": "empty",
@@ -231,8 +270,15 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
         }
 
     multi = len(matched_meta) > 1
+    selected_items = list(raw_items[:6])
+    if maint_items:
+        # Reserve the last line for the compact [MAINT-DUE] signal if pins/conflicts filled all 6 slots
+        if len(selected_items) >= 6:
+            selected_items = selected_items[:5] + [maint_items[0]]
+        else:
+            selected_items.extend(maint_items[: max(1, 6 - len(selected_items))])
     lines: list[str] = []
-    for slug, text_part in raw_items[:6]:
+    for slug, text_part in selected_items:
         if multi:
             lines.append(f"- [{escape_card_field(slug, 20)}] {text_part}")
         else:
@@ -248,7 +294,16 @@ def _handle_session_start(payload: dict[str, Any], data_dir: str) -> dict[str, A
     )
     suffix = "\n</ag-memory-pin>"
     avail = max(0, max_pin_chars - len(prefix) - len(suffix))
-    body = clip_escaped_safe("\n".join(lines), avail)
+    if maint_items and lines and "[MAINT-DUE|" in lines[-1] and len("\n".join(lines)) > avail:
+        # Keep the concise trailing [MAINT-DUE] line visible inside max_pin_chars by trimming earlier lines first
+        maint_line = lines[-1]
+        head_budget = avail - len(maint_line) - 1
+        if head_budget >= 40:
+            body = clip_escaped_safe("\n".join(lines[:-1]), head_budget) + "\n" + maint_line
+        else:
+            body = clip_escaped_safe("\n".join(lines), avail)
+    else:
+        body = clip_escaped_safe("\n".join(lines), avail)
     msg = f"{prefix}{body}{suffix}"
     sys.stdout.write(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False) + "\n")
     return {

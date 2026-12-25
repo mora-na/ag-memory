@@ -9,6 +9,7 @@ import subprocess
 import time
 from typing import Any
 
+from .config import load_config
 from .db import open_proj_ro, open_proj_rw, open_registry_rw
 from .git_ctx import (
     is_branch_memory_merged,
@@ -33,6 +34,18 @@ def _rem_timeout(deadline: float | None, default_cap: float) -> float | None:
     return min(default_cap, max(0.05, rem))
 
 
+def _parse_name_only_paths(stdout: str, root_path: str) -> set[str]:
+    changed: set[str] = set()
+    for line in stdout.splitlines():
+        raw = line.strip().strip('"')
+        if not raw:
+            continue
+        norm = normalize_rel_path(raw, root_path)
+        if norm:
+            changed.add(norm)
+    return changed
+
+
 def check_memory_drift(
     root_path: str,
     is_git: bool,
@@ -43,8 +56,11 @@ def check_memory_drift(
     allow_repo_fallback: bool = False,
     deadline: float | None = None,
     skip_git_check: bool = False,
+    file_cache: dict[str, str | None] | None = None,
+    sha_diff_cache: dict[str, set[str] | None] | None = None,
+    dirty_paths_cache: dict[str, set[str] | None] | None = None,
 ) -> str | None:
-    """Safely check path & symbol drift with secret exclusion, deadline & timeout isolation; return None if inconclusive."""
+    """Safely check path & symbol drift with secret exclusion, per-sweep caching & timeout isolation."""
     from .scrub import is_secret_path
 
     if deadline is not None and time.monotonic() >= deadline:
@@ -86,7 +102,7 @@ def check_memory_drift(
                 t_sym = _rem_timeout(deadline, 0.8)
                 if t_sym is None:
                     return None
-                found = symbol_exists(existing_targets, sym, timeout=t_sym)
+                found = symbol_exists(existing_targets, sym, timeout=t_sym, file_cache=file_cache)
                 if found is True:
                     continue
                 if found is None:
@@ -116,20 +132,50 @@ def check_memory_drift(
                     return "symbol_missing"
 
     if is_git and verified_sha and clean_paths:
-        t_diff = _rem_timeout(deadline, 0.8)
-        if t_diff is None:
-            return None
-        diff_q = run_git_ro(root_path, ["diff", "--quiet", verified_sha, "HEAD", "--", *clean_paths], timeout=t_diff)
-        if diff_q.returncode == 1:
-            return "file_modified"
-        if diff_q.returncode != 0:
-            return None
-        # Also detect uncommitted dirty modifications on cited paths
-        t_wt = _rem_timeout(deadline, 0.4)
-        if t_wt is not None:
-            wt_q = run_git_ro(root_path, ["diff", "--quiet", "HEAD", "--", *clean_paths], timeout=t_wt)
-            if wt_q.returncode == 1:
+        if sha_diff_cache is not None:
+            if verified_sha not in sha_diff_cache:
+                t_diff = _rem_timeout(deadline, 1.0)
+                if t_diff is None:
+                    return None
+                diff_n = run_git_ro(root_path, ["diff", "--name-only", verified_sha, "HEAD"], timeout=t_diff)
+                if diff_n.returncode != 0:
+                    sha_diff_cache[verified_sha] = None
+                else:
+                    sha_diff_cache[verified_sha] = _parse_name_only_paths(diff_n.stdout, root_path)
+            changed_committed = sha_diff_cache.get(verified_sha)
+            if changed_committed is None:
+                return None
+            if _paths_intersect_dirty(clean_paths, root_path, changed_committed):
                 return "file_modified"
+        else:
+            t_diff = _rem_timeout(deadline, 0.8)
+            if t_diff is None:
+                return None
+            diff_q = run_git_ro(root_path, ["diff", "--quiet", verified_sha, "HEAD", "--", *clean_paths], timeout=t_diff)
+            if diff_q.returncode == 1:
+                return "file_modified"
+            if diff_q.returncode != 0:
+                return None
+
+        # Also detect uncommitted dirty modifications on cited paths (cached per sweep when available)
+        if dirty_paths_cache is not None:
+            if "wt" not in dirty_paths_cache:
+                t_wt = _rem_timeout(deadline, 0.5)
+                if t_wt is not None:
+                    wt_n = run_git_ro(root_path, ["diff", "--name-only", "HEAD"], timeout=t_wt)
+                    if wt_n.returncode == 0:
+                        dirty_paths_cache["wt"] = _parse_name_only_paths(wt_n.stdout, root_path)
+                    else:
+                        dirty_paths_cache["wt"] = None
+            dirty_set = dirty_paths_cache.get("wt")
+            if dirty_set and _paths_intersect_dirty(clean_paths, root_path, dirty_set):
+                return "file_modified"
+        else:
+            t_wt = _rem_timeout(deadline, 0.4)
+            if t_wt is not None:
+                wt_q = run_git_ro(root_path, ["diff", "--quiet", "HEAD", "--", *clean_paths], timeout=t_wt)
+                if wt_q.returncode == 1:
+                    return "file_modified"
     return "ok"
 
 
@@ -217,10 +263,19 @@ def tier0_sweep(
     deadline_sec: float | None = None,
     mark_gc_complete: bool = False,
 ) -> dict[str, Any]:
-    """Run two-phase lock-free branch promotion + dirty-aware, deadline-bounded drift verification."""
+    """Run two-phase lock-free branch promotion + cached dirty-aware, deadline-bounded drift verification."""
     t0 = time.monotonic()
-    eff_deadline_sec = 1.0 if (not force and deadline_sec is None) else deadline_sec
-    deadline = (t0 + max(0.05, float(eff_deadline_sec))) if eff_deadline_sec is not None else None
+    cfg = load_config(data_dir)
+    dcfg = cfg.get("drift") or {}
+    if deadline_sec is not None:
+        eff_deadline_sec: float | None = float(deadline_sec)
+    elif force:
+        eff_deadline_sec = None
+    elif mark_gc_complete:
+        eff_deadline_sec = float(dcfg.get("gc_sweep_deadline_sec", 15))
+    else:
+        eff_deadline_sec = float(dcfg.get("session_sweep_deadline_ms", 800)) / 1000.0
+    deadline = (t0 + max(0.05, eff_deadline_sec)) if eff_deadline_sec is not None else None
 
     resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path, create=False)
     if resolved is None:
@@ -240,12 +295,29 @@ def tier0_sweep(
 
     same_sha = bool((not force) and ctx.is_git and ctx.head_sha and prow and prow["last_sweep_sha"] == ctx.head_sha)
     dirty_paths: set[str] = set()
+    status_ok = False
     if (not force) and ctx.is_git:
         dirty_paths, status_ok = _collect_dirty_paths(ctx.root_path)
         if same_sha and (not status_ok or not dirty_paths):
-            if mark_gc_complete:
-                _mark_sweep_registry(data_dir, ctx.project_id, last_gc_at=int(time.time()))
-            return {"status": "cached", "project_id": ctx.project_id, "head_sha": ctx.head_sha}
+            has_unhealed_zero = False
+            con_chk = open_proj_ro(dbp)
+            if con_chk is not None:
+                try:
+                    has_unhealed_zero = (
+                        con_chk.execute(
+                            "SELECT 1 FROM memories WHERE project_id = ? AND status = 'active' AND pinned = 0 "
+                            "AND drift_status IN ('path_missing', 'symbol_missing') AND drifted_since = 0 LIMIT 1",
+                            (ctx.project_id,),
+                        ).fetchone()
+                        is not None
+                    )
+                finally:
+                    con_chk.close()
+            if not has_unhealed_zero:
+                if mark_gc_complete:
+                    _mark_sweep_registry(data_dir, ctx.project_id, last_gc_at=int(time.time()))
+                return {"status": "cached", "project_id": ctx.project_id, "head_sha": ctx.head_sha}
+            same_sha = False
 
     if ctx.is_git:
         chk_t = _rem_timeout(deadline, 0.8)
@@ -260,7 +332,7 @@ def tier0_sweep(
         return {"status": "skipped", "reason": "db_unavailable"}
     try:
         rows = con_ro.execute(
-            "SELECT id, scope_branch, pinned, drift_status, title, paths_json, symbols_json, base_sha, verified_sha, content_hash "
+            "SELECT id, scope_branch, pinned, drift_status, drifted_since, title, paths_json, symbols_json, base_sha, verified_sha, content_hash "
             "FROM memories WHERE project_id = ? AND status = 'active' "
             "ORDER BY verified_at ASC, pinned DESC",
             (ctx.project_id,),
@@ -279,6 +351,9 @@ def tier0_sweep(
     ok_checked_ids: list[str] = []
     skipped_timeout = 0
     checked_count = 0
+    file_cache: dict[str, str | None] = {}
+    sha_diff_cache: dict[str, set[str] | None] = {ctx.head_sha: set()} if (ctx.head_sha and not force) else {}
+    dirty_paths_cache: dict[str, set[str] | None] = {"wt": dirty_paths} if status_ok else {}
 
     for r in rows:
         mem_id = str(r["id"])
@@ -327,19 +402,29 @@ def tier0_sweep(
                     allow_repo_fallback=allow_fallback,
                     deadline=deadline,
                     skip_git_check=True,
+                    file_cache=file_cache,
+                    sha_diff_cache=sha_diff_cache,
+                    dirty_paths_cache=dirty_paths_cache,
                 )
                 if drift is None:
                     skipped_timeout += 1
                     continue
+                cur_drifted_since = int(r["drifted_since"] or 0)
                 if is_pin:
                     if drift in ("path_missing", "symbol_missing"):
                         fp = f"{drift}:{r['verified_sha'] or ''}:{','.join(paths)}:{','.join(symbols)}"
                         pinned_alert_plan.append((mem_id, drift, str(r["title"]), paths, symbols, fp))
                     elif drift == "ok":
                         pin_ok_ids.append(mem_id)
-                elif drift != str(r["drift_status"]):
+                elif (
+                    drift != str(r["drift_status"])
+                    or (drift in ("path_missing", "symbol_missing") and cur_drifted_since <= 0)
+                    or (drift == "ok" and cur_drifted_since != 0)
+                ):
                     drift_plan.append((mem_id, drift))
-                else:
+                elif paths or symbols:
+                    # Only refresh verified_at when actual paths or symbols were verified;
+                    # pathless/symbol-less memories must keep aging into pathless_review (REVIEW-M-*).
                     ok_checked_ids.append(mem_id)
         except (OSError, subprocess.SubprocessError):
             skipped_timeout += 1

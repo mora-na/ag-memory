@@ -55,6 +55,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "drift": {
         "auto_archive_days": 30,
         "session_sweep_interval_sec": 3600,
+        "session_sweep_deadline_ms": 800,
+        "gc_sweep_deadline_sec": 15,
+        "pathless_review_days": 30,
+    },
+    "dedup": {
+        "enabled": True,
+        "similarity_threshold": 0.78,
+        "title_threshold": 0.85,
     },
     "telemetry": {
         "max_file_bytes": 5242880,
@@ -89,6 +97,9 @@ _INT_BOUNDS: dict[str, tuple[int, int]] = {
     "recall.semantic.timeout_ms": (50, 5000),
     "drift.auto_archive_days": (7, 365),
     "drift.session_sweep_interval_sec": (0, 86400),
+    "drift.session_sweep_deadline_ms": (200, 5000),
+    "drift.gc_sweep_deadline_sec": (2, 120),
+    "drift.pathless_review_days": (7, 365),
     "telemetry.max_file_bytes": (131072, 104857600),
     "retention.l1_archive_days": (7, 365),
     "retention.wal_prune_days": (7, 730),
@@ -102,6 +113,8 @@ _FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
     "recall.dampen_factor": (0.50, 1.00),
     "recall.dampen_decay_base": (0.55, 1.00),
     "recall.semantic.blend_weight": (0.0, 0.90),
+    "dedup.similarity_threshold": (0.50, 0.99),
+    "dedup.title_threshold": (0.50, 0.99),
 }
 
 _BOOL_KEYS = frozenset(
@@ -109,6 +122,7 @@ _BOOL_KEYS = frozenset(
         "recall.reserve_staging_slot",
         "recall.semantic.enabled",
         "recall.semantic.allow_remote",
+        "dedup.enabled",
     }
 )
 _STR_KEYS = frozenset(
@@ -333,7 +347,7 @@ def _normalize_config(raw: Any) -> dict[str, Any]:
     if isinstance(raw.get("plugin_lib_dir"), str):
         cfg["plugin_lib_dir"] = raw["plugin_lib_dir"].strip()
 
-    for section in ("gc", "recall", "drift", "telemetry", "retention"):
+    for section in ("gc", "recall", "drift", "dedup", "telemetry", "retention"):
         src = raw.get(section)
         if isinstance(src, dict):
             _normalize_section(section, src, cfg[section])

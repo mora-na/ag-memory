@@ -46,6 +46,7 @@ from ag_memory.memory_crud import export_memories, get_memories_and_wal, import_
 from ag_memory.migrations import migrate_all
 from ag_memory.ops import (
     archive_memory,
+    audit_project_memories,
     commit_batch,
     gc_prune,
     get_status,
@@ -531,8 +532,19 @@ def _cmd_conflicts(args: argparse.Namespace) -> int:
         print(json.dumps({"project_id": None, "conflicts": []}, ensure_ascii=False, indent=2))
         return 0
     ctx, _ = resolved
-    conflicts = list_open_conflicts_with_slices(data_dir, ctx.project_id)
+    conflicts = list_open_conflicts_with_slices(
+        data_dir,
+        ctx.project_id,
+        include_review=bool(getattr(args, "include_review", False)),
+    )
     print(json.dumps({"project_id": ctx.project_id, "slug": ctx.slug, "conflicts": conflicts}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    data_dir = get_data_dir(args.data_dir)
+    res = audit_project_memories(data_dir, workspace_path=args.workspace)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -606,6 +618,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             if cur_cfg.get("plugin_lib_dir") != want_lib:
                 set_config_value(data_dir, "plugin_lib_dir", want_lib)
                 fixes_applied.append(f"updated plugin_lib_dir -> {want_lib}")
+            sem_c = cur_cfg.get("recall", {}).get("semantic") or {}
+            if (
+                not bool(sem_c.get("enabled", False))
+                and str(sem_c.get("endpoint") or "").rstrip("/").endswith("/api/embeddings")
+            ):
+                new_ep = str(sem_c["endpoint"]).rstrip("/")[: -len("/api/embeddings")] + "/api/embed"
+                set_config_value(data_dir, "recall.semantic.endpoint", new_ep)
+                fixes_applied.append(f"updated recall.semantic.endpoint -> {new_ep}")
 
     checks: list[dict[str, Any]] = []
     critical_failures = 0
@@ -831,6 +851,41 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         critical=False,
     )
 
+    sem_cfg = load_config(data_dir).get("recall", {}).get("semantic") or {}
+    sem_ep = str(sem_cfg.get("endpoint") or "")
+    legacy_ep = sem_ep.rstrip("/").endswith("/api/embeddings")
+    add_check(
+        "semantic_endpoint",
+        not legacy_ep,
+        f"{sem_ep} (legacy /api/embeddings; prefer /api/embed)" if legacy_ep else (sem_ep or "none"),
+        critical=False,
+    )
+
+    if os.path.isfile(reg_path):
+        try:
+            st_all = get_status(data_dir)
+            zero_drift = sum(int(p.get("drifted_since_zero") or 0) for p in st_all.get("projects", []))
+            tier2_due = sum(
+                int(p.get("open_conflicts") or 0)
+                + int(p.get("stale_drift_count") or 0)
+                + int(p.get("pathless_review_count") or 0)
+                for p in st_all.get("projects", [])
+            )
+            add_check(
+                "drifted_since_zero",
+                zero_drift == 0,
+                f"{zero_drift} drifted row(s) with drifted_since=0 (run sweep or gc-prune)" if zero_drift else "0 rows",
+                critical=False,
+            )
+            add_check(
+                "tier2_backlog",
+                tier2_due == 0,
+                f"{tier2_due} item(s) due for Tier-2 review (run `ag_memory_cli.py audit`)" if tier2_due else "0 items",
+                critical=False,
+            )
+        except sqlite3.Error as exc:
+            add_check("tier2_backlog", False, str(exc), critical=False)
+
     report: dict[str, Any] = {
         "version": __version__,
         "schema_version": SCHEMA_VERSION,
@@ -959,6 +1014,10 @@ def main() -> int:
 
     p_conf = sub.add_parser("conflicts")
     p_conf.add_argument("--workspace", default=cwd_default)
+    p_conf.add_argument("--include-review", action="store_true")
+
+    p_aud = sub.add_parser("audit")
+    p_aud.add_argument("--workspace", default=None)
 
     p_rc = sub.add_parser("resolve-conflict")
     p_rc.add_argument("--workspace", default=cwd_default)
@@ -1007,6 +1066,7 @@ def main() -> int:
         "search": _cmd_search,
         "get": _cmd_get,
         "conflicts": _cmd_conflicts,
+        "audit": _cmd_audit,
         "resolve-conflict": _cmd_resolve_conflict,
         "reindex": _cmd_reindex,
         "reindex-vectors": _cmd_reindex_vectors,

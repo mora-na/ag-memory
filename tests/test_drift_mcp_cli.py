@@ -159,7 +159,7 @@ class TestDriftMcpCli(unittest.TestCase):
                     proc.stdin.write(json.dumps(init_req) + "\n")
                     proc.stdin.flush()
                     init_resp = json.loads(proc.stdout.readline())
-                    self.assertEqual(init_resp["result"]["serverInfo"]["version"], "5.0.0")
+                    self.assertEqual(init_resp["result"]["serverInfo"]["version"], "5.1.0")
                     self.assertTrue(str(init_resp["result"].get("instructions") or "").strip())
 
                     get_req = {

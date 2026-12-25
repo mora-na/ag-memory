@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .drift import check_memory_drift, tier0_sweep
 from .gc_ops import (
+    audit_project_memories,
     commit_batch,
     gc_prune,
     list_open_conflicts_with_slices,
@@ -29,6 +30,7 @@ from .memory_crud import (
 
 __all__ = [
     "archive_memory",
+    "audit_project_memories",
     "check_memory_drift",
     "commit_batch",
     "export_memories",

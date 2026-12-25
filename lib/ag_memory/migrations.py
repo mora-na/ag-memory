@@ -324,6 +324,19 @@ def _apply_project_v3_to_v4(con: sqlite3.Connection, now: int) -> None:
         mcols = _table_columns(con, "memories")
         if "drifted_since" not in mcols:
             con.execute("ALTER TABLE memories ADD COLUMN drifted_since INTEGER NOT NULL DEFAULT 0;")
+        # Backfill drifted_since for any pre-existing drifted rows so aging/stale_drift arbitration never stalls
+        con.execute(
+            """
+            UPDATE memories
+            SET drifted_since = CASE
+                WHEN verified_at > 0 THEN verified_at
+                WHEN updated_at > 0 THEN updated_at
+                ELSE ?
+            END
+            WHERE drift_status IN ('path_missing', 'symbol_missing') AND drifted_since = 0
+            """,
+            (now,),
+        )
 
         hcols = _table_columns(con, "memory_hits")
         if hcols:

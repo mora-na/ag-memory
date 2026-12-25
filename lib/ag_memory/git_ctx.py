@@ -729,6 +729,25 @@ _IDENT_MIN2_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,}$")
 _PRUNE_WALK_DIRS = frozenset({".git", "node_modules", "target", "dist", "build", "__pycache__", ".venv"})
 _MAX_PY_WALK_FILES = 300
 _MAX_PY_FILE_BYTES = 1_048_576
+_MAX_FILE_CACHE_ENTRIES = 256
+
+
+def _read_cached_file(fp: str, file_cache: dict[str, str | None]) -> str | None:
+    if fp in file_cache:
+        return file_cache[fp]
+    if len(file_cache) >= _MAX_FILE_CACHE_ENTRIES:
+        return None
+    try:
+        if os.path.getsize(fp) > _MAX_PY_FILE_BYTES:
+            file_cache[fp] = None
+            return None
+        with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+        file_cache[fp] = content
+        return content
+    except OSError:
+        file_cache[fp] = None
+        return None
 
 
 def _collect_walk_files(targets: list[str], max_files: int = _MAX_PY_WALK_FILES) -> tuple[list[str], bool]:
@@ -763,12 +782,27 @@ def _rg_or_py_match(
     needle: str,
     word_boundary: bool = False,
     timeout: float = 0.8,
+    file_cache: dict[str, str | None] | None = None,
 ) -> bool | None:
     """Return True if found, False if confirmed absent, None if timed out/errored/truncated (inconclusive)."""
     if not needle:
         return True
     if not targets:
         return True
+    # Fast path: in-memory cached file search when all targets are regular files (eliminates per-symbol rg forks)
+    if file_cache is not None and all(os.path.isfile(t) for t in targets):
+        pat = re.compile(r"\b" + re.escape(needle) + r"\b") if word_boundary else None
+        all_cached = True
+        for fp in targets:
+            content = _read_cached_file(fp, file_cache)
+            if content is None:
+                all_cached = False
+                continue
+            if (pat.search(content) is not None) if pat is not None else (needle in content):
+                return True
+        if all_cached:
+            return False
+
     rg = _rg_bin()
     if rg:
         cmd = [rg, "-F", "-q"]
@@ -821,7 +855,12 @@ def _split_rightmost_qualifier(sym: str) -> tuple[str, str, str] | None:
     return owner_full, best_delim, member
 
 
-def symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> bool | None:
+def symbol_exists(
+    targets: list[str],
+    symbol: str,
+    timeout: float = 0.8,
+    file_cache: dict[str, str | None] | None = None,
+) -> bool | None:
     """Return True if symbol found, False if absent, None if search timed out/errored."""
     if not symbol:
         return True
@@ -830,13 +869,13 @@ def symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> bool
         return True
     sym_clean = sym[:-2].strip() if sym.endswith("()") else sym
 
-    m1 = _rg_or_py_match(targets, sym, word_boundary=False, timeout=timeout)
+    m1 = _rg_or_py_match(targets, sym, word_boundary=False, timeout=timeout, file_cache=file_cache)
     if m1 is True:
         return True
     if m1 is None:
         return None
     if sym_clean != sym and sym_clean:
-        m2 = _rg_or_py_match(targets, sym_clean, word_boundary=False, timeout=timeout)
+        m2 = _rg_or_py_match(targets, sym_clean, word_boundary=False, timeout=timeout, file_cache=file_cache)
         if m2 is True:
             return True
         if m2 is None:
@@ -850,7 +889,7 @@ def symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> bool
         return False
     if not _IDENT_MIN2_RE.match(member):
         return False
-    m3 = _rg_or_py_match(targets, member, word_boundary=True, timeout=timeout)
+    m3 = _rg_or_py_match(targets, member, word_boundary=True, timeout=timeout, file_cache=file_cache)
     if m3 is not True:
         return m3
 
@@ -860,7 +899,7 @@ def symbol_exists(targets: list[str], symbol: str, timeout: float = 0.8) -> bool
         owner_pat = re.compile(r"\b" + re.escape(owner) + r"\b")
         if any(owner_pat.search(os.path.basename(t)) for t in targets):
             return True
-        return _rg_or_py_match(targets, owner, word_boundary=True, timeout=timeout)
+        return _rg_or_py_match(targets, owner, word_boundary=True, timeout=timeout, file_cache=file_cache)
     return True
 
 

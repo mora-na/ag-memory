@@ -456,10 +456,17 @@ def prepare_batch(
     pinned_redlines: list[dict[str, Any]] = []
     related_l2: list[dict[str, Any]] = []
     all_paths: list[str] = []
+    text_hints: list[str] = []
     events_out: list[dict[str, Any]] = []
     for r in wal_rows:
         tp = json.loads(r["target_paths"] or "[]")
         all_paths.extend(tp)
+        p_obj = json.loads(r["payload_json"] or "{}")
+        if isinstance(p_obj, dict):
+            for k in ("why", "summary", "cmd", "err"):
+                val = str(p_obj.get(k) or "").strip()
+                if val and len(text_hints) < 12:
+                    text_hints.append(val[:120])
         events_out.append(
             {
                 "id": int(r["id"]),
@@ -468,7 +475,7 @@ def prepare_batch(
                 "event_type": str(r["event_type"]),
                 "tool": str(r["tool_name"]),
                 "paths": tp,
-                "payload": json.loads(r["payload_json"] or "{}"),
+                "payload": p_obj,
                 "created_at": int(r["created_at"]),
             }
         )
@@ -489,15 +496,17 @@ def prepare_batch(
                         "paths": json.loads(pr["paths_json"] or "[]"),
                     }
                 )
+            uniq_paths = list(dict.fromkeys(str(p) for p in all_paths if str(p).strip()))[:8]
+            rel_query = " ".join([*uniq_paths, *text_hints])[:400]
             related_l2 = search_memories(
                 con_ro,
                 target_pid,
                 cur_branch=cur_branch,
                 default_branch=default_branch,
-                query=" ".join(all_paths[:8]),
-                paths=all_paths[:8],
+                query=rel_query,
+                paths=uniq_paths or None,
                 layer="L2_SEMANTIC",
-                limit=15,
+                limit=20,
                 strict_paths=False,
             )
         finally:
@@ -626,7 +635,9 @@ def commit_batch(
         raise ValueError("Project database missing")
 
     arch_list = archive_ids or []
-    sem_cfg = load_config(data_dir).get("recall", {}).get("semantic")
+    full_cfg = load_config(data_dir)
+    sem_cfg = full_cfg.get("recall", {}).get("semantic")
+    dedup_cfg = full_cfg.get("dedup") or {}
     # Pre-validate secrets, compute embeddings, and pre-compute git verified bindings strictly OUTSIDE project write txns
     prepared = _prepare_commit_upserts(upserts or [], root_path, default_branch, is_git, sem_cfg=sem_cfg, data_dir=data_dir)
 
@@ -704,6 +715,9 @@ def commit_batch(
                     sem_model=str(u.get("sem_model") or ""),
                     sem_vec=u.get("sem_vec"),
                     on_pinned_supersede="error",
+                    dedup_enabled=bool(dedup_cfg.get("enabled", True)),
+                    dedup_similarity_threshold=float(dedup_cfg.get("similarity_threshold", 0.78)),
+                    dedup_title_threshold=float(dedup_cfg.get("title_threshold", 0.85)),
                 )
                 committed_ids.append(str(res_u["id"]))
 
@@ -818,7 +832,7 @@ def resolve_conflict(
     resolution: dict[str, Any] | None = None,
     project_id: str | None = None,
 ) -> dict[str, Any]:
-    """Tier-2 arbiter resolution for M-* conflicts AND synthetic DRIFT-M-* stale_drift items under project_lock."""
+    """Tier-2 arbiter resolution for M-* conflicts, DRIFT-M-* stale_drift, and REVIEW-M-* pathless review items."""
     if action not in ("dismiss", "relocate_scope", "supersede"):
         raise ValueError(f"Unsupported conflict resolution action: {action}")
     resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path, project_id=project_id, create=False)
@@ -828,8 +842,13 @@ def resolve_conflict(
     if not os.path.exists(dbp):
         raise ValueError("Project DB missing")
 
-    is_stale_drift = str(conflict_id or "").startswith("DRIFT-")
-    drift_target_id = conflict_id[len("DRIFT-") :] if is_stale_drift else ""
+    cid_str = str(conflict_id or "")
+    is_stale_drift = cid_str.startswith("DRIFT-")
+    is_review_item = cid_str.startswith("REVIEW-")
+    is_synthetic = is_stale_drift or is_review_item
+    synthetic_target_id = (
+        cid_str[len("DRIFT-") :] if is_stale_drift else (cid_str[len("REVIEW-") :] if is_review_item else "")
+    )
     res = resolution or {}
     sem_cfg = load_config(data_dir).get("recall", {}).get("semantic")
     sem_model = str(sem_cfg.get("model") or "") if (isinstance(sem_cfg, dict) and sem_cfg.get("enabled")) else ""
@@ -838,15 +857,16 @@ def resolve_conflict(
     if con_ro is None:
         raise ValueError("Unable to open project DB read-only")
     try:
-        if is_stale_drift:
+        if is_synthetic:
             crow0 = None
-            target_id: str | None = drift_target_id
+            target_id: str | None = synthetic_target_id
             trow0 = con_ro.execute(
                 "SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'active'",
-                (drift_target_id, ctx.project_id),
+                (synthetic_target_id, ctx.project_id),
             ).fetchone()
             if trow0 is None:
-                raise ValueError(f"Stale-drift target memory not found or inactive: {conflict_id}")
+                kind_lbl = "Stale-drift" if is_stale_drift else "Review"
+                raise ValueError(f"{kind_lbl} target memory not found or inactive: {conflict_id}")
         else:
             crow0 = con_ro.execute(
                 "SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'conflict'",
@@ -877,7 +897,7 @@ def resolve_conflict(
     clean_tags: list[str] = []
     imp = 3
 
-    if action == "dismiss" and is_stale_drift:
+    if action == "dismiss" and is_synthetic:
         assert trow0 is not None
         d_paths = json.loads(trow0["paths_json"] or "[]")
         base_sha, verified_sha = compute_verified_binding(ctx.root_path, ctx.default_branch, d_paths, ctx.is_git)
@@ -932,14 +952,15 @@ def resolve_conflict(
         con = open_proj_rw(dbp)
         try:
             con.execute("BEGIN IMMEDIATE;")
-            if is_stale_drift:
+            if is_synthetic:
                 trow = con.execute(
                     "SELECT * FROM memories WHERE id = ? AND project_id = ? AND status = 'active'",
-                    (drift_target_id, ctx.project_id),
+                    (synthetic_target_id, ctx.project_id),
                 ).fetchone()
                 if trow is None:
                     con.execute("ROLLBACK;")
-                    raise ValueError(f"Stale-drift target memory not found or inactive: {conflict_id}")
+                    kind_lbl = "Stale-drift" if is_stale_drift else "Review"
+                    raise ValueError(f"{kind_lbl} target memory not found or inactive: {conflict_id}")
                 if int(trow["pinned"]) == 1:
                     con.execute("ROLLBACK;")
                     raise ValueError("Target memory is pinned=1; run ag_memory_cli.py unpin/edit in user terminal")
@@ -966,16 +987,16 @@ def resolve_conflict(
                         raise ValueError("Target memory is pinned=1; run ag_memory_cli.py unpin/edit in user terminal")
 
             if action == "dismiss":
-                if is_stale_drift:
+                if is_synthetic:
                     cur_d = con.execute(
                         "UPDATE memories SET drift_status = 'ok', drifted_since = 0, "
                         "base_sha = COALESCE(?, base_sha), verified_sha = COALESCE(?, verified_sha), "
                         "verified_at = ?, updated_at = ? WHERE id = ? AND pinned = 0",
-                        (base_sha, verified_sha, now, now, drift_target_id),
+                        (base_sha, verified_sha, now, now, synthetic_target_id),
                     )
                     if (cur_d.rowcount or 0) == 0:
                         con.execute("ROLLBACK;")
-                        raise ValueError(f"Failed to dismiss stale_drift target: {drift_target_id}")
+                        raise ValueError(f"Failed to dismiss target: {synthetic_target_id}")
                 else:
                     con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (now, conflict_id))
                 con.execute("COMMIT;")
@@ -986,7 +1007,11 @@ def resolve_conflict(
                     project_id=ctx.project_id,
                     slug=ctx.slug,
                     outcome="dismissed",
-                    details={"conflict_id": conflict_id, "is_stale_drift": is_stale_drift},
+                    details={
+                        "conflict_id": conflict_id,
+                        "is_stale_drift": is_stale_drift,
+                        "is_review_item": is_review_item,
+                    },
                 )
                 return {"status": "dismissed", "conflict_id": conflict_id, "target_id": target_id}
 
@@ -1023,7 +1048,7 @@ def resolve_conflict(
                 if (cur_r.rowcount or 0) == 0:
                     con.execute("ROLLBACK;")
                     raise ValueError(f"Target memory is pinned=1 or missing: {target_id}")
-                if not is_stale_drift:
+                if not is_synthetic:
                     con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (now, conflict_id))
                 con.execute("COMMIT;")
                 log_event(
@@ -1033,7 +1058,12 @@ def resolve_conflict(
                     project_id=ctx.project_id,
                     slug=ctx.slug,
                     outcome="relocated",
-                    details={"conflict_id": conflict_id, "target_id": target_id, "is_stale_drift": is_stale_drift},
+                    details={
+                        "conflict_id": conflict_id,
+                        "target_id": target_id,
+                        "is_stale_drift": is_stale_drift,
+                        "is_review_item": is_review_item,
+                    },
                 )
                 return {"status": "relocated", "target_id": target_id, "conflict_id": conflict_id}
 
@@ -1046,7 +1076,7 @@ def resolve_conflict(
                 if (cur_s.rowcount or 0) == 0:
                     con.execute("ROLLBACK;")
                     raise ValueError(f"Target memory is pinned=1 or missing: {target_id}")
-            if not is_stale_drift:
+            if not is_synthetic:
                 con.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (now, conflict_id))
 
             c_hash = _content_hash(new_kind, clean_title, clean_summary)
@@ -1190,13 +1220,20 @@ def resolve_conflict(
             con.close()
 
 
-def list_open_conflicts_with_slices(data_dir: str, project_id: str) -> list[dict[str, Any]]:
+def list_open_conflicts_with_slices(
+    data_dir: str,
+    project_id: str,
+    *,
+    include_review: bool = False,
+) -> list[dict[str, Any]]:
     resolved = resolve_project_for_op(data_dir, project_id=project_id, create=False)
     if resolved is None:
         return []
     ctx, dbp = resolved
     cfg = load_config(data_dir)
-    stale_cutoff = int(time.time()) - int(cfg["drift"]["auto_archive_days"]) * 86400
+    now = int(time.time())
+    stale_cutoff = now - int(cfg["drift"]["auto_archive_days"]) * 86400
+    pathless_cutoff = now - int(cfg["drift"].get("pathless_review_days", 30)) * 86400
     con = open_proj_ro(dbp)
     if con is None:
         return []
@@ -1244,9 +1281,183 @@ def list_open_conflicts_with_slices(data_dir: str, project_id: str) -> list[dict
                     "code_slices": read_code_slices(ctx.root_path, ps, syms),
                 }
             )
+        if include_review:
+            review_rows = con.execute(
+                """
+                SELECT * FROM memories
+                WHERE project_id = ? AND status = 'active' AND pinned = 0 AND layer = 'L2_SEMANTIC'
+                  AND paths_json = '[]'
+                  AND MAX(verified_at, updated_at) < ?
+                ORDER BY MAX(verified_at, updated_at) ASC LIMIT 10
+                """,
+                (project_id, pathless_cutoff),
+            ).fetchall()
+            for r in review_rows:
+                out.append(
+                    {
+                        "conflict_id": f"REVIEW-{r['id']}",
+                        "target_id": str(r["id"]),
+                        "title": f"[pathless_review] {r['title']}",
+                        "summary": str(r["summary"]),
+                        "kind": "pathless_review",
+                        "last_verified_at": max(int(r["verified_at"] or 0), int(r["updated_at"] or 0)),
+                        "code_slices": "",
+                    }
+                )
     finally:
         con.close()
     return out
+
+
+def audit_project_memories(
+    data_dir: str,
+    workspace_path: str | None = None,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    """Read-only quality, drift, pathless-aging, and near-duplicate audit for one or all projects."""
+    from .dedup import find_near_duplicates_in_project
+
+    cfg = load_config(data_dir)
+    dcfg = cfg.get("drift") or {}
+    sem_cfg = cfg.get("recall", {}).get("semantic") or {}
+    now = int(time.time())
+    pathless_cutoff = now - int(dcfg.get("pathless_review_days", 30)) * 86400
+
+    target_pids: list[tuple[str, str, str]] = []
+    if workspace_path or project_id:
+        resolved = resolve_project_for_op(data_dir, workspace_path=workspace_path, project_id=project_id, create=False)
+        if resolved is None:
+            return {"initialized": True, "projects": []}
+        ctx, dbp = resolved
+        target_pids.append((ctx.project_id, ctx.slug, dbp))
+    else:
+        reg = open_registry_ro(data_dir)
+        if reg is None:
+            return {"initialized": False, "projects": []}
+        try:
+            for pr in reg.execute("SELECT project_id, slug FROM projects ORDER BY last_seen_at DESC LIMIT 25").fetchall():
+                pid = str(pr["project_id"])
+                dbp = find_project_db_by_id(data_dir, pid) or ""
+                target_pids.append((pid, str(pr["slug"]), dbp))
+        finally:
+            reg.close()
+
+    projects_audit: list[dict[str, Any]] = []
+    for pid, slug, dbp in target_pids:
+        if not dbp or not os.path.exists(dbp):
+            continue
+        con = open_proj_ro(dbp)
+        if con is None:
+            continue
+        try:
+            agg = con.execute(
+                """
+                SELECT
+                  COUNT(*) AS active_total,
+                  SUM(CASE WHEN layer = 'L1_EPISODIC' THEN 1 ELSE 0 END) AS l1_cnt,
+                  SUM(CASE WHEN layer = 'L2_SEMANTIC' THEN 1 ELSE 0 END) AS l2_cnt,
+                  SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END) AS pin_cnt,
+                  SUM(CASE WHEN length(trim(body)) = 0 THEN 1 ELSE 0 END) AS empty_body_cnt,
+                  SUM(CASE WHEN paths_json = '[]' THEN 1 ELSE 0 END) AS pathless_cnt,
+                  SUM(CASE WHEN drift_status IN ('path_missing', 'symbol_missing') THEN 1 ELSE 0 END) AS drifted_cnt,
+                  SUM(CASE WHEN drift_status IN ('path_missing', 'symbol_missing') AND drifted_since = 0 THEN 1 ELSE 0 END) AS drifted_zero_cnt
+                FROM memories WHERE project_id = ? AND status = 'active'
+                """,
+                (pid,),
+            ).fetchone()
+            pending_wal = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM wal_events WHERE project_id = ? AND processed_state = 'pending'",
+                    (pid,),
+                ).fetchone()[0]
+            )
+            vec_cnt = int(con.execute("SELECT COUNT(*) FROM memory_vectors").fetchone()[0])
+
+            active_drift = [
+                {
+                    "id": str(r["id"]),
+                    "layer": str(r["layer"]),
+                    "kind": str(r["kind"]),
+                    "drift_status": str(r["drift_status"]),
+                    "drifted_since": int(r["drifted_since"] or 0),
+                    "drift_age_days": round(max(0.0, (now - int(r["drifted_since"])) / 86400.0), 1)
+                    if int(r["drifted_since"] or 0) > 0
+                    else 0.0,
+                    "title": str(r["title"]),
+                }
+                for r in con.execute(
+                    """
+                    SELECT id, layer, kind, drift_status, drifted_since, title
+                    FROM memories
+                    WHERE project_id = ? AND status = 'active' AND drift_status IN ('path_missing', 'symbol_missing')
+                    ORDER BY drifted_since ASC, updated_at ASC LIMIT 20
+                    """,
+                    (pid,),
+                ).fetchall()
+            ]
+            pathless_review = [
+                {
+                    "conflict_id": f"REVIEW-{r['id']}",
+                    "target_id": str(r["id"]),
+                    "kind": str(r["kind"]),
+                    "title": str(r["title"]),
+                    "last_verified_at": max(int(r["verified_at"] or 0), int(r["updated_at"] or 0)),
+                    "age_days": round(
+                        max(0.0, (now - max(int(r["verified_at"] or 0), int(r["updated_at"] or 0))) / 86400.0), 1
+                    ),
+                }
+                for r in con.execute(
+                    """
+                    SELECT id, kind, title, verified_at, updated_at
+                    FROM memories
+                    WHERE project_id = ? AND status = 'active' AND pinned = 0 AND layer = 'L2_SEMANTIC'
+                      AND paths_json = '[]' AND MAX(verified_at, updated_at) < ?
+                    ORDER BY MAX(verified_at, updated_at) ASC LIMIT 20
+                    """,
+                    (pid, pathless_cutoff),
+                ).fetchall()
+            ]
+            near_dups = find_near_duplicates_in_project(con, pid, limit=20)
+        finally:
+            con.close()
+
+        conflicts_all = list_open_conflicts_with_slices(data_dir, pid, include_review=False)
+        explicit_conflicts = [c for c in conflicts_all if c.get("kind") == "conflict"]
+        stale_drift = [c for c in conflicts_all if c.get("kind") == "stale_drift"]
+
+        projects_audit.append(
+            {
+                "project_id": pid,
+                "slug": slug,
+                "summary": {
+                    "active_memories": int(agg["active_total"] or 0) if agg else 0,
+                    "l1_count": int(agg["l1_cnt"] or 0) if agg else 0,
+                    "l2_count": int(agg["l2_cnt"] or 0) if agg else 0,
+                    "pinned_count": int(agg["pin_cnt"] or 0) if agg else 0,
+                    "empty_body_count": int(agg["empty_body_cnt"] or 0) if agg else 0,
+                    "pathless_count": int(agg["pathless_cnt"] or 0) if agg else 0,
+                    "drifted_count": int(agg["drifted_cnt"] or 0) if agg else 0,
+                    "drifted_since_zero_count": int(agg["drifted_zero_cnt"] or 0) if agg else 0,
+                    "open_conflicts_count": len(explicit_conflicts),
+                    "stale_drift_count": len(stale_drift),
+                    "pathless_review_count": len(pathless_review),
+                    "near_duplicate_pairs_count": len(near_dups),
+                    "pending_wal_count": pending_wal,
+                    "semantic_enabled": bool(sem_cfg.get("enabled", False)),
+                    "vector_count": vec_cnt,
+                },
+                "conflicts": explicit_conflicts,
+                "stale_drift": stale_drift,
+                "active_drift": active_drift,
+                "pathless_review": pathless_review,
+                "near_duplicates": near_dups,
+            }
+        )
+
+    out_audit: dict[str, Any] = {"initialized": True, "projects": projects_audit}
+    if len(projects_audit) == 1 and (workspace_path or project_id):
+        out_audit["project_id"] = projects_audit[0]["project_id"]
+    return out_audit
 
 
 def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
@@ -1281,6 +1492,7 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
     total_wal_pruned = 0
     total_l1_archived = 0
     total_drift_archived = 0
+    total_drifted_since_healed = 0
     total_leases_pruned = 0
     total_memories_pruned = 0
     for pid in pids:
@@ -1291,6 +1503,17 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
             con = open_proj_rw(dbp)
             try:
                 con.execute("BEGIN IMMEDIATE;")
+                # Self-heal any legacy drifted rows with drifted_since = 0 so aging starts cleanly
+                cur_heal = con.execute(
+                    """
+                    UPDATE memories SET drifted_since = ?
+                    WHERE project_id = ? AND status = 'active' AND pinned = 0
+                      AND drift_status IN ('path_missing', 'symbol_missing')
+                      AND drifted_since = 0
+                    """,
+                    (now, pid),
+                )
+                total_drifted_since_healed += cur_heal.rowcount or 0
                 cur1 = con.execute(
                     """
                     UPDATE memories SET status = 'archived', updated_at = ?
@@ -1350,6 +1573,7 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
         "status": "ok",
         "reclaimed_leases": reclaimed,
         "projects_pruned": len(pids),
+        "drifted_since_healed": total_drifted_since_healed,
         "l1_archived": total_l1_archived,
         "drift_l1_archived": total_drift_archived,
         "wal_pruned": total_wal_pruned,
@@ -1367,6 +1591,7 @@ def gc_prune(data_dir: str, project_id: str | None = None) -> dict[str, Any]:
         details={
             "reclaimed_leases": reclaimed,
             "projects_pruned": len(pids),
+            "drifted_since_healed": total_drifted_since_healed,
             "l1_archived": total_l1_archived,
             "drift_l1_archived": total_drift_archived,
             "wal_pruned": total_wal_pruned,
