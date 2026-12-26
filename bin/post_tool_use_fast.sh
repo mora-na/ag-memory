@@ -6,10 +6,25 @@ export PATH
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
-input=$(cat 2>/dev/null) || {
+fail_open() {
 	printf '{}\n'
 	exit 0
 }
+
+if [ -t 0 ]; then
+	printf 'post_tool_use_fast.sh: stdin is a TTY; pipe hook JSON or redirect < /dev/null\n' >&2
+	fail_open
+fi
+
+if [ -x /usr/bin/timeout ]; then
+	input=$(/usr/bin/timeout 2 cat 2>/dev/null) || fail_open
+elif command -v timeout >/dev/null 2>&1; then
+	input=$(timeout 2 cat 2>/dev/null) || fail_open
+elif command -v gtimeout >/dev/null 2>&1; then
+	input=$(gtimeout 2 cat 2>/dev/null) || fail_open
+else
+	input=$(cat 2>/dev/null) || fail_open
+fi
 
 if command -v jq >/dev/null 2>&1; then
 	if printf '%s' "$input" | jq -e '
@@ -74,5 +89,9 @@ if [ -z "$PY" ] || [ ! -x "$PY" ]; then
 	done
 fi
 
-printf '%s' "$input" | "$PY" -B "$SCRIPT_DIR/ag_memory_hook.py" post-tool-use 2>/dev/null || printf '{}\n'
+if [ -z "$PY" ] || [ ! -x "$PY" ]; then
+	fail_open
+fi
+
+printf '%s' "$input" | "$PY" -B "$SCRIPT_DIR/ag_memory_hook.py" post-tool-use 2>/dev/null || fail_open
 exit 0

@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import pty
 import sqlite3
 import subprocess
 import sys
@@ -743,6 +744,122 @@ class TestV61Hardening(unittest.TestCase):
                 for _ in range(5):
                     semantic.fetch_embedding("probe text", sem_cfg, data_dir=os.path.join(tmp, "cb_data"))
             self.assertLessEqual(call_count["n"], semantic._CB_FAIL_THRESHOLD)
+
+    def test_ac9_hook_tty_and_stalled_pipe_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spy_marker = Path(tmp, "py_called.marker")
+            spy_py = Path(tmp, "spy_python.sh")
+            spy_py.write_text(f"#!/bin/sh\necho CALLED > '{spy_marker}'\nprintf '{{}}\\n'\n", encoding="utf-8")
+            os.chmod(spy_py, 0o755)
+            env_spy = {**os.environ, "AG_MEMORY_PYTHON": str(spy_py), "AG_MEMORY_DIR": os.path.join(tmp, "data")}
+
+            # 1. PTY stdin guard: all 6 invocations fail open in <1.5s with TTY stderr hint and zero spy Python spawn
+            tty_cases = [
+                (["/bin/sh", os.path.join(_BIN_DIR, "pre_invocation_fast.sh")], "{}", True),
+                (["/bin/sh", os.path.join(_BIN_DIR, "post_tool_use_fast.sh")], "{}", True),
+                (["/bin/sh", os.path.join(_BIN_DIR, "run_hook.sh"), "session-start"], "{}", True),
+                (["/bin/sh", os.path.join(_BIN_DIR, "run_hook.sh"), "stop"], '{"decision":"allow"}', True),
+                ([sys.executable, "-B", os.path.join(_BIN_DIR, "ag_memory_hook.py"), "pre-invocation"], "{}", False),
+                ([sys.executable, "-B", os.path.join(_BIN_DIR, "ag_memory_hook.py"), "stop"], '{"decision":"allow"}', False),
+            ]
+            for cmd, expected_out, check_no_spy in tty_cases:
+                master_fd, slave_fd = pty.openpty()
+                t0 = time.monotonic()
+                proc = None
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=slave_fd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=env_spy if check_no_spy else {**os.environ, "AG_MEMORY_DIR": os.path.join(tmp, "data")},
+                    )
+                    os.close(slave_fd)
+                    slave_fd = -1
+                    out, err = proc.communicate(timeout=1.5)
+                    elapsed = time.monotonic() - t0
+                finally:
+                    if slave_fd >= 0:
+                        os.close(slave_fd)
+                    if proc is not None and proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    os.close(master_fd)
+                self.assertEqual(proc.returncode, 0, msg=f"cmd={cmd} err={err}")
+                self.assertEqual(out.strip(), expected_out, msg=f"cmd={cmd}")
+                self.assertIn("TTY", err, msg=f"cmd={cmd} err={err}")
+                self.assertLess(elapsed, 1.5, msg=f"cmd={cmd} elapsed={elapsed:.3f}s")
+            self.assertFalse(spy_marker.exists(), "Shell hook spawned Python on TTY stdin")
+
+            # 2. Stalled non-TTY pipe guard: run concurrently, all 5 fail open cleanly within 4.0s
+            pipe_cases = [
+                (["/bin/sh", os.path.join(_BIN_DIR, "pre_invocation_fast.sh")], "{}", True),
+                (["/bin/sh", os.path.join(_BIN_DIR, "post_tool_use_fast.sh")], "{}", True),
+                (["/bin/sh", os.path.join(_BIN_DIR, "run_hook.sh"), "session-start"], "{}", True),
+                (["/bin/sh", os.path.join(_BIN_DIR, "run_hook.sh"), "stop"], '{"decision":"allow"}', True),
+                ([sys.executable, "-B", os.path.join(_BIN_DIR, "ag_memory_hook.py"), "stop"], '{"decision":"allow"}', False),
+            ]
+            t0 = time.monotonic()
+            procs: list[tuple[list[str], str, subprocess.Popen[str], int]] = []
+            try:
+                for cmd, expected_out, check_no_spy in pipe_cases:
+                    r_fd, w_fd = os.pipe()
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=r_fd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=env_spy if check_no_spy else {**os.environ, "AG_MEMORY_DIR": os.path.join(tmp, "data")},
+                    )
+                    os.close(r_fd)
+                    procs.append((cmd, expected_out, proc, w_fd))
+
+                for cmd, expected_out, proc, _w_fd in procs:
+                    rem = max(0.1, 4.0 - (time.monotonic() - t0))
+                    out, err = proc.communicate(timeout=rem)
+                    self.assertEqual(proc.returncode, 0, msg=f"cmd={cmd} err={err}")
+                    self.assertEqual(out.strip(), expected_out, msg=f"cmd={cmd}")
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 4.0, msg=f"stalled pipe batch elapsed={elapsed:.3f}s")
+            finally:
+                for _cmd, _expected_out, proc, w_fd in procs:
+                    try:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+                    finally:
+                        os.close(w_fd)
+            self.assertFalse(spy_marker.exists(), "Shell hook spawned Python on stalled non-TTY pipe")
+
+            # 3. Normal regression: /dev/null and valid piped JSON for run_hook.sh
+            env_real = {**os.environ, "AG_MEMORY_DIR": os.path.join(tmp, "data")}
+            for mode, expected_out in (("session-start", "{}"), ("stop", '{"decision":"allow"}')):
+                with open(os.devnull, "r", encoding="utf-8") as devnull:
+                    p_null = subprocess.run(
+                        ["/bin/sh", os.path.join(_BIN_DIR, "run_hook.sh"), mode],
+                        stdin=devnull,
+                        text=True,
+                        capture_output=True,
+                        env=env_real,
+                        timeout=3,
+                        check=False,
+                    )
+                self.assertEqual(p_null.returncode, 0, msg=f"mode={mode} err={p_null.stderr}")
+                self.assertEqual(p_null.stdout.strip(), expected_out, msg=f"mode={mode}")
+
+                p_json = subprocess.run(
+                    ["/bin/sh", os.path.join(_BIN_DIR, "run_hook.sh"), mode],
+                    input=json.dumps({"conversationId": "conv-reg", "trajectorySource": "AGENT_API"}),
+                    text=True,
+                    capture_output=True,
+                    env=env_real,
+                    timeout=3,
+                    check=False,
+                )
+                self.assertEqual(p_json.returncode, 0, msg=f"mode={mode} err={p_json.stderr}")
+                self.assertEqual(p_json.stdout.strip(), expected_out, msg=f"mode={mode}")
 
 
 if __name__ == "__main__":

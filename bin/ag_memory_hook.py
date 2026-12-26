@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import json
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -40,6 +42,38 @@ __all__ = [
 ]
 
 
+def _read_stdin_bounded(mode: str) -> str | None:
+    try:
+        if sys.stdin.isatty():
+            sys.stderr.write(
+                f"ag_memory_hook.py ({mode}): stdin is a TTY; pipe hook JSON or redirect < /dev/null\n"
+            )
+            sys.stderr.flush()
+            return None
+    except (AttributeError, OSError, ValueError):
+        pass
+
+    timeout_sec = 1 if mode == "pre-invocation" else 2
+    use_alarm = hasattr(signal, "SIGALRM") and threading.current_thread() is threading.main_thread()
+    old_handler: Any = None
+
+    def _on_alarm(_signum: int, _frame: Any) -> None:
+        raise TimeoutError("stdin read timed out")
+
+    if use_alarm:
+        old_handler = signal.signal(signal.SIGALRM, _on_alarm)
+        signal.alarm(timeout_sec)
+    try:
+        return sys.stdin.read()
+    except TimeoutError:
+        return None
+    finally:
+        if use_alarm:
+            signal.alarm(0)
+            if old_handler is not None:
+                signal.signal(signal.SIGALRM, old_handler)
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         _fail_open("other")
@@ -47,7 +81,10 @@ def main() -> int:
     mode = sys.argv[1].strip().lower()
     t0 = time.monotonic()
     try:
-        raw = sys.stdin.read()
+        raw = _read_stdin_bounded(mode)
+        if raw is None:
+            _fail_open(mode)
+            return 0
         payload = json.loads(raw) if raw and raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}
