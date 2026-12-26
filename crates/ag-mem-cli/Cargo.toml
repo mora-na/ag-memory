@@ -1,0 +1,24 @@
+[package]
+name = "ag-mem-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ag-memory"
+path = "src/main.rs"
+
+[dependencies]
+ag-mem-engine.workspace = true
+ag-mem-hooks.workspace = true
+ag-mem-mcp.workspace = true
+ag-mem-store.workspace = true
+ag-mem-text.workspace = true
+ag-mem-types.workspace = true
+clap.workspace = true
+dirs.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml.workspace = true

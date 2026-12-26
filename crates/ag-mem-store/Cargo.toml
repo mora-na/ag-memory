@@ -1,0 +1,22 @@
+[package]
+name = "ag-mem-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+test-utils = []
+
+[dependencies]
+ag-mem-text.workspace = true
+ag-mem-types.workspace = true
+dirs.workspace = true
+libc.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ag-mem-store = { path = ".", features = ["test-utils"] }

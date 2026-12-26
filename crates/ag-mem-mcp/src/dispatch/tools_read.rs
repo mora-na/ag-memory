@@ -1,0 +1,315 @@
+use super::{check_project_allowed, CancelToken, McpContext};
+use ag_mem_engine::{
+    op_get_ro, op_inspect_filtered, resolve_target, search_staging_scoped, search_vault,
+    SearchOptions,
+};
+use ag_mem_types::{
+    now_ts, AppError, AppResult, Config, ErrorCode, MemoryKind, MemoryLayer, Scope,
+    GLOBAL_PROJECT_ID, GLOBAL_SLUG,
+};
+use serde_json::{json, Value};
+use std::str::FromStr;
+
+pub(super) fn tool_search(
+    ctx: &McpContext,
+    args: &Value,
+    cfg: &Config,
+    cancel: &CancelToken,
+) -> AppResult<Value> {
+    let scope = Scope::from_str(
+        args.get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("project"),
+    )
+    .map_err(AppError::invalid)?;
+    let include_global = args
+        .get("include_global")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let include_staging = args
+        .get("include_staging")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 20) as usize;
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let paths: Vec<String> = args
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let kinds: Vec<MemoryKind> = args
+        .get("kinds")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| MemoryKind::from_str(s).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let layer = args
+        .get("layer")
+        .and_then(Value::as_str)
+        .map(|s| MemoryLayer::from_str(s).map_err(AppError::invalid))
+        .transpose()?;
+    let now = now_ts();
+    let since_ts = args.get("since_ts").and_then(Value::as_i64).or_else(|| {
+        args.get("since_days")
+            .and_then(Value::as_i64)
+            .map(|d| now - d.max(1) * 86_400)
+    });
+    let before_ts = args.get("before_ts").and_then(Value::as_i64);
+    let sort_by = args
+        .get("sort_by")
+        .and_then(Value::as_str)
+        .unwrap_or("relevance")
+        .to_string();
+    let include_cross_branch = args
+        .get("include_cross_branch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut hits = Vec::new();
+    let mut staging = Vec::new();
+
+    if scope == Scope::Project {
+        let ws = args.get("workspace_path").and_then(Value::as_str);
+        let pid_arg = args.get("project_id").and_then(Value::as_str);
+        let (_, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
+        check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
+        let slug = wctx
+            .as_ref()
+            .map(|c| c.slug.clone())
+            .unwrap_or_else(|| "project".to_string());
+        let branch = wctx
+            .as_ref()
+            .map(|c| c.branch.clone())
+            .unwrap_or_else(|| "*".to_string());
+        let def_branch = wctx
+            .as_ref()
+            .map(|c| c.default_branch.clone())
+            .unwrap_or_else(|| "main".to_string());
+
+        if let Some(mut pv) = ctx.ro_pool.checkout(&vp)? {
+            cancel.attach_handle(pv.get_interrupt_handle())?;
+            let opts = SearchOptions {
+                query: query.clone(),
+                paths: paths.clone(),
+                kinds: kinds.clone(),
+                layer,
+                since_ts,
+                before_ts,
+                sort_by: sort_by.clone(),
+                current_branch: branch.clone(),
+                default_branch: def_branch,
+                include_cross_branch,
+                limit,
+                project_slug: slug.clone(),
+                enable_typo_fallback: true,
+            };
+            let sres = search_vault(&pv, &pid, &opts, cfg, Some(&ctx.synonyms), now);
+            let st_res = if sres.is_ok() && include_staging && !query.trim().is_empty() {
+                search_staging_scoped(
+                    &pv,
+                    &pid,
+                    &slug,
+                    &query,
+                    &branch,
+                    include_cross_branch,
+                    4,
+                    &cfg.recall.extra_stop_words,
+                )
+            } else {
+                Ok(Vec::new())
+            };
+            if cancel.is_cancelled() {
+                pv.mark_drop();
+            }
+            hits.extend(sres?);
+            staging = st_res?;
+        }
+    }
+
+    if scope == Scope::Global || include_global {
+        if let Some(mut gv) = ctx.ro_pool.checkout(&ctx.layout.global_vault_db())? {
+            cancel.attach_handle(gv.get_interrupt_handle())?;
+            let g_opts = SearchOptions {
+                query: query.clone(),
+                paths,
+                kinds,
+                layer,
+                since_ts,
+                before_ts,
+                sort_by: sort_by.clone(),
+                current_branch: "*".to_string(),
+                default_branch: "*".to_string(),
+                include_cross_branch: true,
+                limit,
+                project_slug: GLOBAL_SLUG.to_string(),
+                enable_typo_fallback: true,
+            };
+            let gres = search_vault(&gv, GLOBAL_PROJECT_ID, &g_opts, cfg, Some(&ctx.synonyms), now);
+            if cancel.is_cancelled() {
+                gv.mark_drop();
+            }
+            hits.extend(gres?);
+        }
+    }
+
+    if sort_by == "recent" {
+        hits.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+    } else {
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+    }
+    hits.truncate(limit);
+
+    Ok(json!({
+        "trust": "data-only",
+        "hits": hits,
+        "staging": staging,
+    }))
+}
+
+pub(super) fn tool_get(ctx: &McpContext, args: &Value, cancel: &CancelToken) -> AppResult<Value> {
+    let ids: Vec<String> = args
+        .get("ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::invalid("ids array is required"))?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToString::to_string)
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::invalid("ids must contain at least 1 ID"));
+    }
+
+    let scope = Scope::from_str(
+        args.get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("project"),
+    )
+    .map_err(AppError::invalid)?;
+    let (mut pv_opt, root_path) = if scope == Scope::Project
+        && (args.get("workspace_path").is_some() || args.get("project_id").is_some())
+    {
+        let ws = args.get("workspace_path").and_then(Value::as_str);
+        let pid_arg = args.get("project_id").and_then(Value::as_str);
+        let (_, wctx, vp, _) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
+        let rp = wctx
+            .as_ref()
+            .map(|c| c.root_path.clone())
+            .unwrap_or_default();
+        check_project_allowed(ctx, Some(&rp))?;
+        let pv = if vp.exists() {
+            let v = ctx.ro_pool.checkout(&vp)?;
+            if let Some(ref vault) = v {
+                cancel.attach_handle(vault.get_interrupt_handle())?;
+            }
+            v
+        } else {
+            None
+        };
+        (pv, rp)
+    } else {
+        (None, String::new())
+    };
+
+    let mut gv_opt = if ctx.layout.global_vault_db().exists() {
+        let g = ctx.ro_pool.checkout(&ctx.layout.global_vault_db())?;
+        if let Some(ref vault) = g {
+            cancel.attach_handle(vault.get_interrupt_handle())?;
+        }
+        g
+    } else {
+        None
+    };
+
+    let res = op_get_ro(
+        pv_opt.as_deref(),
+        gv_opt.as_deref(),
+        &root_path,
+        &ids,
+        Some(cancel),
+    );
+    if cancel.is_cancelled() {
+        if let Some(ref mut v) = pv_opt {
+            v.mark_drop();
+        }
+        if let Some(ref mut g) = gv_opt {
+            g.mark_drop();
+        }
+    }
+    let (mut val, hit_targets) = res?;
+    if !hit_targets.is_empty() {
+        ctx.hit_buffer.record(hit_targets.clone(), now_ts());
+        ctx.hit_buffer.overlay_get_json(&mut val, &hit_targets);
+    }
+    Ok(val)
+}
+
+pub(super) fn tool_inspect(
+    ctx: &McpContext,
+    args: &Value,
+    cfg: &Config,
+    cancel: &CancelToken,
+) -> AppResult<Value> {
+    if cancel.is_cancelled() {
+        return Err(AppError::coded(ErrorCode::Cancelled, "request cancelled"));
+    }
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::invalid("action is required"))?;
+    let ws = args.get("workspace_path").and_then(Value::as_str);
+    let pid = args.get("project_id").and_then(Value::as_str);
+    let scope = args
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(|s| Scope::from_str(s).map_err(AppError::invalid))
+        .transpose()?;
+    let include_review = args
+        .get("include_review")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let days = args.get("days").and_then(Value::as_i64).unwrap_or(7);
+    let level = args.get("level").and_then(Value::as_str);
+    let component = args.get("component").and_then(Value::as_str);
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    op_inspect_filtered(
+        &ctx.layout,
+        cfg,
+        action,
+        ws,
+        pid,
+        scope,
+        &ctx.policy,
+        Some(&ctx.synonyms),
+        include_review,
+        days,
+        level,
+        component,
+        limit,
+        Some(cancel),
+    )
+}

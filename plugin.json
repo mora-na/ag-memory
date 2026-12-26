@@ -1,15 +1,15 @@
 {
   "name": "ag-memory",
-  "displayName": "Project & Temporal Memory (SQLite + MCP)",
-  "version": "6.1.0",
+  "displayName": "Project & Temporal Memory (Rust v7.0 SQLite + MCP)",
+  "version": "7.0.0",
   "logo": "assets/logo.svg",
   "author": "mora-na",
   "homepage": "https://github.com/mora-na/ag-memory",
   "repository": "https://github.com/mora-na/ag-memory",
-  "description": "Zero-intrusion dual-scope (project + global toolchain) memory backed by SQLite WAL/FTS5 v6, async SessionStart drift sweeps, concurrent MCP dispatcher, multi-turn adaptive recall, feedback loops, pin proposals, and manifest-verified sync.",
+  "description": "Zero-ML, zero-network single native Rust binary providing dual-scope (project + global) memory backed by 3-plane STRICT SQLite WAL/FTS5 v7, dual-weight IDF-calibrated bilingual retrieval, async GC Dispatch FSM, 2-tier conversation envelopes, worktree-aware project_roots, and pure-std cancellable MCP.",
   "suggestedPrompts": [
     "Search project memory for architectural decisions and pitfalls in this module",
-    "Inspect project memory health, drift queue, and usage statistics",
+    "Inspect project memory health, alias coverage, drift queue, and usage statistics",
     "Run memory maintenance, drift verification, and conflict review"
   ]
 }

@@ -1,0 +1,17 @@
+[package]
+name = "ag-mem-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ag-mem-types.workspace = true
+arc-swap.workspace = true
+phf.workspace = true
+regex.workspace = true
+serde.workspace = true
+toml.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
