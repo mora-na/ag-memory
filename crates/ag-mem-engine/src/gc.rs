@@ -1664,6 +1664,47 @@ pub fn gc_prune_all(
     let (pruned_sessions, pruned_cmds) =
         rt.prune_old_runtime(cfg.retention.session_seen_days, now)?;
 
+    let prune_single_vault = |v: &VaultStore| -> AppResult<(usize, usize, usize, usize, usize)> {
+        let rec = reclaim_expired_leases(v, now)?;
+        let idem = v.prune_expired_idempotency(now)?;
+        let _ = v.prune_expired_reconcile_tickets(now);
+        let pw = v
+            .conn()
+            .execute(
+                "DELETE FROM wal_events WHERE processed_state IN ('distilled', 'pruned') AND created_at < ?1",
+                [wal_cutoff],
+            )
+            .unwrap_or(0);
+        let pe = v
+            .conn()
+            .execute(
+                "DELETE FROM wal_episodes WHERE event_count = 0 AND updated_at < ?1",
+                [lease_cutoff],
+            )
+            .unwrap_or(0);
+        let pl = v
+            .conn()
+            .execute(
+                "DELETE FROM gc_leases WHERE status IN ('committed', 'released', 'expired') AND expires_at < ?1",
+                [lease_cutoff],
+            )
+            .unwrap_or(0);
+        let _ = v.conn().execute_batch("PRAGMA incremental_vacuum(200);");
+        Ok((rec, idem, pw, pe, pl))
+    };
+
+    if (target_project_id.is_none() || target_project_id == Some(GLOBAL_PROJECT_ID))
+        && layout.global_vault_db().exists()
+    {
+        let gv = VaultStore::open_rw(&layout.global_vault_db())?;
+        let (rec, idem, pw, pe, pl) = prune_single_vault(&gv)?;
+        reclaimed_leases += rec;
+        pruned_idem += idem;
+        pruned_wal += pw;
+        pruned_episodes += pe;
+        pruned_leases += pl;
+    }
+
     let projects = rt.list_projects()?;
     let mut seen_vaults: BTreeSet<String> = BTreeSet::new();
     for p in projects {
@@ -1683,31 +1724,12 @@ pub fn gc_prune_all(
             continue;
         }
         let v = VaultStore::open_rw(&vp)?;
-        reclaimed_leases += reclaim_expired_leases(&v, now)?;
-        pruned_idem += v.prune_expired_idempotency(now)?;
-        let _ = v.prune_expired_reconcile_tickets(now);
-        pruned_wal += v
-            .conn()
-            .execute(
-                "DELETE FROM wal_events WHERE processed_state IN ('distilled', 'pruned') AND created_at < ?1",
-                [wal_cutoff],
-            )
-            .unwrap_or(0);
-        pruned_episodes += v
-            .conn()
-            .execute(
-                "DELETE FROM wal_episodes WHERE event_count = 0 AND updated_at < ?1",
-                [lease_cutoff],
-            )
-            .unwrap_or(0);
-        pruned_leases += v
-            .conn()
-            .execute(
-                "DELETE FROM gc_leases WHERE status IN ('committed', 'released', 'expired') AND expires_at < ?1",
-                [lease_cutoff],
-            )
-            .unwrap_or(0);
-        let _ = v.conn().execute_batch("PRAGMA incremental_vacuum(200);");
+        let (rec, idem, pw, pe, pl) = prune_single_vault(&v)?;
+        reclaimed_leases += rec;
+        pruned_idem += idem;
+        pruned_wal += pw;
+        pruned_episodes += pe;
+        pruned_leases += pl;
         let (pend, old) = v.pending_wal_stats(&p.project_id)?;
         let _ = rt.update_project_pending_stats(&p.project_id, pend, old, now);
     }

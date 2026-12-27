@@ -841,3 +841,188 @@ fn ac2_ac17_reconcile_cas_pin_guard_and_read_code_slice() {
     assert!(diag.get("cold_archived_count").is_some());
     assert!(diag.get("unverified_ttl_count").is_some());
 }
+
+#[test]
+fn regression_supersede_fk_order_companion_relocate_and_global_prune() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let cfg = Config::default();
+    let root = dir.path().to_str().unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join("reg.db")).unwrap();
+
+    // 1. Direct active supersede (old -> new) must not hit FOREIGN KEY constraint failed
+    let v1 = op_record(
+        &pv,
+        "p_reg",
+        root,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Decision,
+            title: "Use WAL journaling mode".into(),
+            summary: "Enable SQLite WAL mode for concurrent readers".into(),
+            why_context: "Read throughput".into(),
+            body: "Set PRAGMA journal_mode=WAL and synchronous=NORMAL on every open.".into(),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let v2 = op_record(
+        &pv,
+        "p_reg",
+        root,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Decision,
+            title: "Use WAL journaling mode v2".into(),
+            summary: "Enable SQLite WAL mode with 8MiB journal_size_limit".into(),
+            why_context: "Bound WAL growth".into(),
+            body: "Also set PRAGMA journal_size_limit=8388608 on every writer connection.".into(),
+            supersedes_id: Some(v1.memory_id.clone()),
+            reconcile_mode: Some("supersede".into()),
+            target_id: Some(v1.memory_id.clone()),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(v2.action, "created");
+    let old_row = pv.get_memory(&v1.memory_id).unwrap().unwrap();
+    assert_eq!(old_row.memory.status, MemoryStatus::Superseded);
+    assert_eq!(old_row.memory.superseded_by.as_deref(), Some(v2.memory_id.as_str()));
+
+    // 2. resolve_conflict(Supersede) on explicit conflict must succeed cleanly
+    let cf = op_record(
+        &pv,
+        "p_reg",
+        root,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Decision,
+            status: MemoryStatus::Conflict,
+            title: "Use WAL journaling mode v3".into(),
+            summary: "Enable WAL with 8MiB cap and trusted_schema=OFF".into(),
+            why_context: "Hardening".into(),
+            body: "Enforce trusted_schema=OFF alongside journal_size_limit=8388608.".into(),
+            supersedes_id: Some(v2.memory_id.clone()),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let res = ag_mem_engine::op_resolve_conflict(
+        &pv,
+        "p_reg",
+        root,
+        "main",
+        &cf.memory_id,
+        ag_mem_types::ResolutionAction::Supersede,
+        None,
+        false,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(res["action"], "supersede");
+    let v2_after = pv.get_memory(&v2.memory_id).unwrap().unwrap();
+    assert_eq!(v2_after.memory.status, MemoryStatus::Superseded);
+    assert!(v2_after.memory.superseded_by.is_some());
+
+    // 3. companion_relocate on pinned target with unchanged hash/branch returns InvalidArgument
+    let pinned_id = {
+        let _g = HumanPinGuard::acquire_for_test();
+        op_record(
+            &pv,
+            "p_reg",
+            root,
+            "main",
+            &RecordRequest {
+                scope: Scope::Project,
+                kind: MemoryKind::Convention,
+                pinned: true,
+                title: "Pinned rule alpha".into(),
+                summary: "Never bypass HumanPinGuard".into(),
+                why_context: "Security invariant".into(),
+                body: "All pinned mutations require verified TTY.".into(),
+                ..RecordRequest::default()
+            },
+            &cfg,
+        )
+        .unwrap()
+        .memory_id
+    };
+    let pin_cf = op_record(
+        &pv,
+        "p_reg",
+        root,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Convention,
+            status: MemoryStatus::Conflict,
+            title: "Pinned rule alpha".into(),
+            summary: "Never bypass HumanPinGuard".into(),
+            why_context: "Security invariant".into(),
+            body: "All pinned mutations require verified TTY.".into(),
+            supersedes_id: Some(pinned_id.clone()),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let err = ag_mem_engine::op_resolve_conflict(
+        &pv,
+        "p_reg",
+        root,
+        "main",
+        &pin_cf.memory_id,
+        ag_mem_types::ResolutionAction::RelocateScope,
+        None,
+        false,
+        &cfg,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+
+    // 4. gc_prune_all with target="__global__" prunes expired rows in __global__.db
+    let gv = VaultStore::open_rw(&layout.global_vault_db()).unwrap();
+    gv.conn()
+        .execute(
+            "INSERT INTO wal_idempotency(idempotency_key, event_type, created_at, expires_at) VALUES ('old-k', 'plan_why', 1, 2)",
+            [],
+        )
+        .unwrap();
+    drop(gv);
+    let prune = ag_mem_engine::gc_prune_all(
+        &layout,
+        &cfg,
+        Some(GLOBAL_PROJECT_ID),
+        &ag_mem_store::WorkspacePolicy::Unrestricted,
+    )
+    .unwrap();
+    assert!(prune["pruned_idempotency"].as_u64().unwrap() >= 1);
+
+    // 5. inspect(stats|logs) honors scope="global"
+    let st_g = op_inspect(
+        &layout,
+        &cfg,
+        "stats",
+        None,
+        None,
+        false,
+        7,
+        None,
+        None,
+        10,
+    )
+    .unwrap();
+    assert_eq!(st_g["action"], "stats");
+
+    // 6. normalize_git_remote_url strips query/fragment
+    let h1 = ag_mem_store::canonical_remote_hash_from_url("https://github.com/org/repo.git");
+    let h2 = ag_mem_store::canonical_remote_hash_from_url("https://github.com/org/repo.git?ref=main#top");
+    assert_eq!(h1, h2);
+}

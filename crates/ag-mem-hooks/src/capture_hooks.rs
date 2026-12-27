@@ -436,10 +436,72 @@ fn extract_mcp_prefetch_keys(tool_name: &str, args: &serde_json::Value) -> Vec<S
             }
         }
     }
-    if keys.is_empty() {
-        keys.push("*".to_string());
-    }
     keys
+}
+
+/// Resolve `id:M-*` prefetch keys to each memory's actual `module_scope` and `paths`
+/// via read-only vault lookup so unrelated `get()` calls never bless all Zone-3 modules.
+fn expand_id_prefetch_keys(
+    layout: &DataLayout,
+    rt: Option<&RuntimeStore>,
+    payload: &HookPayload,
+    raw_keys: Vec<String>,
+) -> Vec<String> {
+    let id_keys: Vec<String> = raw_keys
+        .iter()
+        .filter_map(|k| k.strip_prefix("id:").map(ToString::to_string))
+        .collect();
+    if id_keys.is_empty() {
+        return raw_keys;
+    }
+    let mut out: Vec<String> = raw_keys
+        .into_iter()
+        .filter(|k| !k.starts_with("id:"))
+        .collect();
+    let mut vaults = Vec::new();
+    if let Some(ws) = payload.workspace_list().first() {
+        if let Ok(Some(ctx)) =
+            resolve_workspace_with_mode(ws, Some(ws), ResolveMode::AutoHook)
+        {
+            let vf = rt
+                .and_then(|r| r.find_existing_project_for_ctx(&ctx).ok().flatten())
+                .map(|p| p.vault_file)
+                .unwrap_or(ctx.vault_file);
+            let vp = layout.vaults_dir().join(vf);
+            if vp.exists() {
+                vaults.push(vp);
+            }
+        }
+    }
+    if layout.global_vault_db().exists() {
+        vaults.push(layout.global_vault_db());
+    }
+    for vp in vaults {
+        if let Ok(Some(v)) = VaultStore::open_with_profile_ro(&vp, OpenProfile::HookRo) {
+            for mid in &id_keys {
+                if let Ok(Some(mem)) = v.get_memory(mid) {
+                    if !mem.memory.module_scope.is_empty() {
+                        out.push(format!("mod:{}", mem.memory.module_scope));
+                    }
+                    for p in &mem.memory.paths {
+                        out.push(p.clone());
+                        if let Some(m) = derive_path_module(p) {
+                            out.push(format!("mod:{m}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn sync_ctx_from_project(ctx: &mut WorkspaceContext, proj: &ag_mem_types::ProjectRecord) {
+    ctx.project_id = proj.project_id.clone();
+    ctx.slug = proj.slug.clone();
+    ctx.vault_file = proj.vault_file.clone();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,7 +548,6 @@ fn check_zone3_edit_metric(
         k == "*"
             || k == &mod_key
             || k == rel_path
-            || k.starts_with("id:M-")
             || rel_path.starts_with(&format!("{k}/"))
             || (k.starts_with("q:") && k.contains(&mod_low))
     });
@@ -556,28 +617,34 @@ pub fn handle_post_tool_use(
 
     // Handle MCP prefetch tracking (AC-12) before subagent read-only skip
     if tool_name_peek == "call_mcp_tool" || tool_name_peek.starts_with("ag-memory_store") {
-        if let Some(ref tc) = payload.tool_call {
-            let keys = extract_mcp_prefetch_keys(&tc.name, &tc.args);
-            if !keys.is_empty() {
-                let rt = RuntimeStore::open_with_profile_rw(
-                    &layout.runtime_db(),
-                    OpenProfile::HookRw,
-                )?;
-                rt.merge_queried_paths(&chash, &keys, now)?;
-                return Ok(HookRunMeta {
-                    output: HookOutput::empty(),
-                    outcome: "mcp_prefetch_tracked".to_string(),
-                    project_id: String::new(),
-                    slug: String::new(),
-                    conv_hash: chash,
-                    skip_log: true,
-                    details: serde_json::json!({ "keys": keys.len() }),
-                });
+        let failed = !payload.error_str().trim().is_empty();
+        if !failed {
+            if let Some(ref tc) = payload.tool_call {
+                let raw_keys = extract_mcp_prefetch_keys(&tc.name, &tc.args);
+                if !raw_keys.is_empty() {
+                    let rt = RuntimeStore::open_with_profile_rw(
+                        &layout.runtime_db(),
+                        OpenProfile::HookRw,
+                    )?;
+                    let keys = expand_id_prefetch_keys(layout, Some(&rt), payload, raw_keys);
+                    if !keys.is_empty() {
+                        rt.merge_queried_paths(&chash, &keys, now)?;
+                        return Ok(HookRunMeta {
+                            output: HookOutput::empty(),
+                            outcome: "mcp_prefetch_tracked".to_string(),
+                            project_id: String::new(),
+                            slug: String::new(),
+                            conv_hash: chash,
+                            skip_log: true,
+                            details: serde_json::json!({ "keys": keys.len() }),
+                        });
+                    }
+                }
             }
         }
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
-            outcome: "ignored_mcp".to_string(),
+            outcome: if failed { "ignored_mcp_error" } else { "ignored_mcp" }.to_string(),
             project_id: String::new(),
             slug: String::new(),
             conv_hash: chash,
@@ -649,6 +716,17 @@ pub fn handle_post_tool_use(
 
     match tool_name {
         "exit_plan_mode" => {
+            if !err_str.trim().is_empty() {
+                return Ok(HookRunMeta {
+                    output: HookOutput::empty(),
+                    outcome: "skipped_error".to_string(),
+                    project_id: String::new(),
+                    slug: String::new(),
+                    conv_hash: chash,
+                    skip_log: true,
+                    details: serde_json::json!({ "tool": tool_name }),
+                });
+            }
             let plan_txt = scrub_text(
                 args.get("plan").and_then(|v| v.as_str()).unwrap_or(""),
                 1500,
@@ -665,7 +743,7 @@ pub fn handle_post_tool_use(
                     details: serde_json::json!({ "tool": tool_name }),
                 });
             }
-            let Ok(Some(ctx)) =
+            let Ok(Some(mut ctx)) =
                 resolve_workspace_with_mode(fallback_ws, Some(fallback_ws), ResolveMode::AutoHook)
             else {
                 return Ok(HookRunMeta {
@@ -679,6 +757,7 @@ pub fn handle_post_tool_use(
                 });
             };
             let proj = rt.upsert_project(&ctx, now)?;
+            sync_ctx_from_project(&mut ctx, &proj);
             let vault = VaultStore::open_with_profile_rw(
                 &layout.vaults_dir().join(&proj.vault_file),
                 OpenProfile::HookRw,
@@ -818,8 +897,7 @@ pub fn handle_post_tool_use(
             }
 
             let proj = rt.upsert_project(&ctx, now)?;
-            ctx.project_id = proj.project_id.clone();
-            ctx.slug = proj.slug.clone();
+            sync_ctx_from_project(&mut ctx, &proj);
             let vault = VaultStore::open_with_profile_rw(
                 &layout.vaults_dir().join(&proj.vault_file),
                 OpenProfile::HookRw,
@@ -915,7 +993,7 @@ pub fn handle_post_tool_use(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(fallback_ws);
-            let Ok(Some(ctx)) =
+            let Ok(Some(mut ctx)) =
                 resolve_workspace_with_mode(cmd_ws, Some(fallback_ws), ResolveMode::AutoHook)
             else {
                 return Ok(HookRunMeta {
@@ -929,6 +1007,7 @@ pub fn handle_post_tool_use(
                 });
             };
             let proj = rt.upsert_project(&ctx, now)?;
+            sync_ctx_from_project(&mut ctx, &proj);
             let vault = VaultStore::open_with_profile_rw(
                 &layout.vaults_dir().join(&proj.vault_file),
                 OpenProfile::HookRw,
@@ -1104,6 +1183,7 @@ pub fn handle_stop(
     let mut seen_pids: HashSet<String> = HashSet::new();
     let mut emitted = 0usize;
     let mut first_pid = String::new();
+    let mut emitted_conclusion_hash: Option<String> = None;
 
     for ws in &ws_list {
         let Ok(Some(mut ctx)) =
@@ -1178,7 +1258,7 @@ pub fn handle_stop(
 
         // 4-gate non-edit main-session `research_conclusion` WAL capture (max 3/session, idempotent)
         if !iso.is_subagent && term_reason == "NO_TOOL_CALL" && is_substantive_research_conclusion(&conclusion) {
-            let mut s = rt.get_session_seen(&chash)?.unwrap_or_default();
+            let s = rt.get_session_seen(&chash)?.unwrap_or_default();
             if !s.has_file_edits && s.conclusion_emit_count < MAX_RESEARCH_CONCLUSIONS_PER_SESSION {
                 let ch: String = sha256_hex(conclusion.as_bytes()).chars().take(16).collect();
                 if ch != s.last_conclusion_hash {
@@ -1209,15 +1289,23 @@ pub fn handle_stop(
                     )?;
                     let (p_cnt, oldest) = vault.pending_wal_stats(&ctx.project_id)?;
                     let _ = rt.update_project_pending_stats(&ctx.project_id, p_cnt, oldest, now);
-                    s.conv_hash = chash.clone();
-                    s.last_conclusion_hash = ch;
-                    s.conclusion_emit_count += 1;
-                    s.updated_at = now;
-                    let _ = rt.upsert_session_seen(&s);
+                    emitted_conclusion_hash = Some(ch);
                     emitted += 1;
                 }
             }
         }
+    }
+
+    if let Some(ch) = emitted_conclusion_hash {
+        let mut s = rt.get_session_seen(&chash)?.unwrap_or_default();
+        s.conv_hash = chash.clone();
+        if s.project_id.is_empty() && !first_pid.is_empty() {
+            s.project_id = first_pid.clone();
+        }
+        s.last_conclusion_hash = ch;
+        s.conclusion_emit_count += 1;
+        s.updated_at = now;
+        let _ = rt.upsert_session_seen(&s);
     }
 
     Ok(HookRunMeta {

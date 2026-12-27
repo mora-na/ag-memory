@@ -56,7 +56,8 @@ pub fn cmd_add_pin(
     cfg: &Config,
 ) -> AppResult<serde_json::Value> {
     let _guard = HumanPinGuard::acquire_verified_human()?;
-    let (_, wctx, vp, pid) = resolve_target(layout, workspace_path, project_id, scope, true)?;
+    let (resolved_scope, wctx, vp, pid) =
+        resolve_target(layout, workspace_path, project_id, scope, true)?;
     let vault = VaultStore::open_rw(&vp)?;
     let root_path = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
     let raw_branch = wctx.as_ref().map(|c| c.branch.as_str()).unwrap_or("*");
@@ -64,8 +65,13 @@ pub fn cmd_add_pin(
         .as_ref()
         .map(|c| c.default_branch.as_str())
         .unwrap_or("main");
-    let norm_sb =
-        normalize_scope_branch(scope, req.scope_branch.as_deref(), raw_branch, def_branch);
+    let norm_sb = normalize_scope_branch(
+        resolved_scope,
+        req.scope_branch.as_deref(),
+        raw_branch,
+        def_branch,
+    );
+    req.scope = resolved_scope;
     req.scope_branch = Some(norm_sb);
     req.pinned = true;
     let out = op_record(&vault, &pid, root_path, def_branch, &req, cfg)?;

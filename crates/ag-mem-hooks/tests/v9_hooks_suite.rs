@@ -535,3 +535,192 @@ fn stop_captures_non_edit_research_conclusion_with_4_gates() {
     let tel = TelemetryStore::open_ro(&layout.telemetry_db()).unwrap().unwrap();
     assert!(tel.query_logs(7, None, None, None, None, 10).is_ok());
 }
+
+#[test]
+fn regression_compact_cursor_isolated_legacy_pid_synced_and_scoped_prefetch() {
+    let _env = RootSessionEnvGuard::acquire();
+    let (dir, layout, repo, root) = setup_qualified_repo();
+    let cfg = Config::default();
+    let mut ctx = resolve_workspace(&root, None).unwrap();
+    // Simulate a migrated v8 project whose stored project_id differs from v9 computed ID
+    let legacy_pid = "legacyv8pid00001".to_string();
+    let legacy_vf = format!("{}-{}.db", ctx.slug, &legacy_pid[..8]);
+    ctx.project_id = legacy_pid.clone();
+    ctx.vault_file = legacy_vf.clone();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    rt.upsert_project(&ctx, now_ts()).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&legacy_vf)).unwrap();
+
+    // Seed gotcha in legacy-billing/ and unrelated memory in other/
+    std::fs::create_dir_all(repo.join("src/other")).unwrap();
+    std::fs::write(repo.join("src/other/foo.rs"), "pub fn foo() {}\n").unwrap();
+    op_record(
+        &pv,
+        &legacy_pid,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "Billing rounding pitfall".into(),
+            summary: "Always round HALF_UP".into(),
+            paths: vec!["src/legacy-billing/TaxCalc.rs".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let unrelated = op_record(
+        &pv,
+        &legacy_pid,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Convention,
+            title: "Other module style".into(),
+            summary: "Prefer explicit imports".into(),
+            paths: vec!["src/other/foo.rs".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    // Fill Zone 2 (top 12) so legacy-billing/ spills into Zone 3 Atlas
+    for i in 0..12 {
+        std::fs::create_dir_all(repo.join(format!("src/hot-{}", i % 4))).unwrap();
+        let rel = format!("src/hot-{}/F{i}.rs", i % 4);
+        std::fs::write(repo.join(&rel), "pub fn h() {}\n").unwrap();
+        op_record(
+            &pv,
+            &legacy_pid,
+            &root,
+            "main",
+            &RecordRequest {
+                scope: Scope::Project,
+                kind: MemoryKind::Convention,
+                title: format!("Hot convention {i}"),
+                summary: format!("Hot rule {i}"),
+                paths: vec![rel],
+                importance: 5,
+                ..RecordRequest::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+    }
+
+    // 1. PreInvocation must NOT overwrite session_seen.transcript_offset
+    let tp = dir.path().join("t-cur.jsonl");
+    write_user_transcript(
+        &tp,
+        &[serde_json::json!({"source":"USER","type":"USER_INPUT","content":"hello world"})],
+    );
+    let ch = conv_hash("conv-cur");
+    let mut s = ag_mem_types::SessionSeenRecord {
+        conv_hash: ch.clone(),
+        project_id: legacy_pid.clone(),
+        transcript_inode: 42,
+        transcript_offset: 7,
+        ..Default::default()
+    };
+    rt.upsert_session_seen(&s).unwrap();
+    handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some("conv-cur".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            last_user_input: Some("ordinary follow-up".into()),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    s = rt.get_session_seen(&ch).unwrap().unwrap();
+    assert_eq!(s.transcript_inode, 42);
+    assert_eq!(s.transcript_offset, 7);
+    assert!(rt.get_meta(&format!("compact_cur:{ch}")).unwrap().is_some());
+
+    // 2. exit_plan_mode must sync legacy project_id to session_seen & wal_events
+    s.user_why = "refactoring billing rounding rules".into();
+    s.user_why_seq = 1;
+    s.flushed_why_seq = 0;
+    rt.upsert_session_seen(&s).unwrap();
+    handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("conv-cur".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            tool_call: Some(HookToolCall {
+                name: "exit_plan_mode".into(),
+                args: serde_json::json!({"plan": "Update rounding logic cleanly"}),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    let s_after = rt.get_session_seen(&ch).unwrap().unwrap();
+    assert_eq!(s_after.project_id, legacy_pid);
+
+    // 3. get(unrelated) & empty search({}) must NOT bless legacy-billing/ as prefetched
+    handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("conv-cur".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            tool_call: Some(HookToolCall {
+                name: "call_mcp_tool".into(),
+                args: serde_json::json!({
+                    "ServerName": "ag-memory_store",
+                    "ToolName": "search",
+                    "Arguments": {}
+                }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("conv-cur".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            tool_call: Some(HookToolCall {
+                name: "call_mcp_tool".into(),
+                args: serde_json::json!({
+                    "ServerName": "ag-memory_store",
+                    "ToolName": "get",
+                    "Arguments": { "ids": [unrelated.memory_id] }
+                }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("conv-cur".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            tool_call: Some(HookToolCall {
+                name: "edit_file".into(),
+                args: serde_json::json!({ "Path": repo.join("src/legacy-billing/TaxCalc.rs").to_string_lossy() }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    let diag = op_inspect(&layout, &cfg, "diagnose", None, None, false, 7, None, None, 10).unwrap();
+    assert_eq!(diag["metrics"]["zone3_blind_edits"], 1);
+    assert_eq!(diag["metrics"]["zone3_prefetched_edits"], 0);
+}

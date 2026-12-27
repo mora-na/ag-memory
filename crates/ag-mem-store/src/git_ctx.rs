@@ -117,7 +117,11 @@ pub fn normalize_git_remote_url(raw: &str) -> Option<String> {
 }
 
 fn normalize_remote_path(host_lower: &str, raw_path: &str) -> String {
-    let mut p = raw_path.trim().trim_matches('/').to_string();
+    let without_query_frag = raw_path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_path);
+    let mut p = without_query_frag.trim().trim_matches('/').to_string();
     if p.len() >= 4 && p[p.len() - 4..].eq_ignore_ascii_case(".git") {
         p.truncate(p.len() - 4);
     }
@@ -354,6 +358,18 @@ fn is_excluded_workspace(path: &Path) -> bool {
 
 fn is_bare_git_dir(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// Single authoritative project-directory qualification predicate shared by
+/// diagnostics, `project prune-unqualified`, and workspace governance.
+pub fn is_qualified_project_dir(path: &Path) -> bool {
+    path.is_dir()
+        && !is_excluded_workspace(path)
+        && !is_container_parent_dir(path)
+        && (path.join(".git").exists()
+            || is_bare_git_dir(path)
+            || path.join(".ag-memory-root").exists()
+            || has_project_manifest(path))
 }
 
 fn find_git_entry(start: &Path) -> Option<(PathBuf, PathBuf, bool)> {

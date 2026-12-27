@@ -149,6 +149,7 @@ pub fn tool_definitions() -> Value {
                     "action": { "type": "string", "enum": ["tier0_sweep", "prepare_dream", "commit_dream", "read_code_slice", "prepare_batch", "commit_batch", "renew_lease", "release_lease", "gc_prune"] },
                     "workspace_path": { "type": "string" },
                     "project_id": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["project", "global"], "default": "project" },
                     "lease_id": { "type": "string" },
                     "rel_path": { "type": "string" },
                     "start_line": { "type": "integer", "minimum": 1, "default": 1 },

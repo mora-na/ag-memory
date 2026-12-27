@@ -1,12 +1,11 @@
 use ag_mem_engine::{op_record, RecordRequest};
-use ag_mem_store::{
-    has_project_manifest, is_container_parent_dir, move_to_trash, RuntimeStore, VaultStore,
-};
-use ag_mem_types::{AppError, AppResult, Config, DataLayout, MemoryStatus};
+use ag_mem_store::{is_pin_admin_active, is_qualified_project_dir, move_to_trash, RuntimeStore, VaultStore};
+use ag_mem_types::{AppError, AppResult, Config, DataLayout, ErrorCode, MemoryStatus};
+use std::collections::HashMap;
 use std::path::Path;
 
-/// Merge non-duplicate memories from `src_project_id` vault into `dst_project_id` vault,
-/// moving the retired source vault DB to `~/.Trash` via `move_to_trash`.
+/// Merge memories from `src_project_id` vault into `dst_project_id` vault in topological order,
+/// refusing to silently drop pinned memories and aborting trash/unregister if any row fails.
 pub fn cmd_project_merge(
     layout: &DataLayout,
     src_id: &str,
@@ -30,57 +29,171 @@ pub fn cmd_project_merge(
         .ok_or_else(|| AppError::invalid("source vault file missing"))?;
     let dst_v = VaultStore::open_rw(&dst_vp)?;
 
-    let mut migrated = 0usize;
-    let mut skipped = 0usize;
+    let mut rows = Vec::new();
     for st in [MemoryStatus::Active, MemoryStatus::Conflict] {
-        let rows = src_v.list_memories_by_status(Some(src_id), st, 10_000)?;
-        for m in rows {
-            let req = RecordRequest {
-                scope: m.memory.scope,
-                kind: m.memory.kind,
-                status: m.memory.status,
-                pinned: false,
-                origin: m.memory.origin,
-                title: m.memory.title,
-                summary: m.memory.summary,
-                why_context: m.memory.why_context,
-                body: m.memory.body,
-                search_aliases: m.memory.search_aliases,
-                paths: m.memory.paths,
-                symbols: m.memory.symbols,
-                tags: m.memory.tags,
-                importance: m.memory.importance,
-                confidence: m.memory.confidence,
-                scope_branch: Some(m.memory.scope_branch),
-                reconcile_mode: Some("keep_both".to_string()),
-                distinct_reason: Some(format!("merged from {src_id}")),
-                ..RecordRequest::default()
-            };
-            match op_record(&dst_v, dst_id, &dst.root_path, &dst.default_branch, &req, cfg) {
-                Ok(out) if !out.memory_id.is_empty() => migrated += 1,
-                _ => skipped += 1,
-            }
+        rows.extend(src_v.list_memories_by_status(Some(src_id), st, 10_000)?);
+    }
+    let pinned_count = rows.iter().filter(|m| m.memory.pinned).count();
+    if pinned_count > 0 && !is_pin_admin_active() {
+        return Err(AppError::coded(
+            ErrorCode::PinnedImmutable,
+            format!(
+                "source project '{src_id}' contains {pinned_count} pinned memory(s); unpin or run merge with verified human pin approval before merging"
+            ),
+        ));
+    }
+
+    let mut pass1 = Vec::new();
+    let mut pass2 = Vec::new();
+    for m in rows {
+        if m.memory.supersedes_id.is_some() || m.memory.status == MemoryStatus::Conflict {
+            pass2.push(m);
+        } else {
+            pass1.push(m);
         }
     }
+
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    let mut migrated = 0usize;
+    let mut deduped = 0usize;
+    let mut failed: Vec<serde_json::Value> = Vec::new();
+
+    let migrate_one = |m: ag_mem_types::MemoryFull,
+                       remapped_sup: Option<String>,
+                       id_map: &mut HashMap<String, String>,
+                       migrated: &mut usize,
+                       deduped: &mut usize,
+                       failed: &mut Vec<serde_json::Value>| {
+        let orig_id = m.memory.id;
+        let orig_title = m.memory.title.clone();
+        let mut req = RecordRequest {
+            scope: m.memory.scope,
+            kind: m.memory.kind,
+            status: m.memory.status,
+            pinned: m.memory.pinned && is_pin_admin_active(),
+            origin: m.memory.origin,
+            title: m.memory.title,
+            summary: m.memory.summary,
+            why_context: m.memory.why_context,
+            body: m.memory.body,
+            search_aliases: m.memory.search_aliases,
+            paths: m.memory.paths,
+            symbols: m.memory.symbols,
+            tags: m.memory.tags,
+            importance: m.memory.importance,
+            confidence: m.memory.confidence,
+            supersedes_id: remapped_sup,
+            scope_branch: Some(m.memory.scope_branch),
+            ..RecordRequest::default()
+        };
+        let mut res = op_record(&dst_v, dst_id, &dst.root_path, &dst.default_branch, &req, cfg);
+        if let Ok(ref out) = res {
+            if out.action == "reconcile_required" {
+                if let Some(tok) = out.reconcile_token.clone() {
+                    req.reconcile_mode = Some("keep_both".to_string());
+                    req.reconcile_token = Some(tok);
+                    req.distinct_reason = Some(format!("merged from {src_id}"));
+                    res = op_record(&dst_v, dst_id, &dst.root_path, &dst.default_branch, &req, cfg);
+                }
+            }
+        }
+        match res {
+            Ok(out) if !out.memory_id.is_empty() => {
+                if matches!(out.action.as_str(), "duplicate_exact" | "duplicate_conflict") {
+                    *deduped += 1;
+                } else {
+                    *migrated += 1;
+                }
+                id_map.insert(orig_id, out.memory_id);
+            }
+            Ok(out) => {
+                failed.push(serde_json::json!({
+                    "id": orig_id,
+                    "title": orig_title,
+                    "error": format!("unexpected record action={}", out.action),
+                }));
+            }
+            Err(err) => {
+                failed.push(serde_json::json!({
+                    "id": orig_id,
+                    "title": orig_title,
+                    "error": format!("{}: {err}", err.code().as_str()),
+                }));
+            }
+        }
+    };
+
+    for m in pass1 {
+        migrate_one(m, None, &mut id_map, &mut migrated, &mut deduped, &mut failed);
+    }
+    let mut pending = pass2;
+    for _round in 0..8 {
+        if pending.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        let mut progressed = false;
+        for m in pending {
+            let ready = match m.memory.supersedes_id.as_deref() {
+                None => true,
+                Some(sup) => id_map.contains_key(sup) || dst_v.get_memory(sup)?.is_some(),
+            };
+            if !ready {
+                next.push(m);
+                continue;
+            }
+            let remapped = m.memory.supersedes_id.as_deref().map(|sup| {
+                id_map
+                    .get(sup)
+                    .cloned()
+                    .unwrap_or_else(|| sup.to_string())
+            });
+            migrate_one(m, remapped, &mut id_map, &mut migrated, &mut deduped, &mut failed);
+            progressed = true;
+        }
+        pending = next;
+        if !progressed {
+            break;
+        }
+    }
+    for m in pending {
+        failed.push(serde_json::json!({
+            "id": m.memory.id,
+            "title": m.memory.title,
+            "error": format!(
+                "unresolved supersedes_id dependency '{}'",
+                m.memory.supersedes_id.unwrap_or_default()
+            ),
+        }));
+    }
+
+    let (pending_wal, _) = src_v.pending_wal_stats(src_id).unwrap_or((0, 0));
     drop(src_v);
-    let trashed = if src_vp.exists() {
-        Some(move_to_trash(&src_vp)?.display().to_string())
+
+    let aborted_trash = !failed.is_empty() || pending_wal > 0;
+    let trashed = if !aborted_trash && src_vp.exists() {
+        let p = Some(move_to_trash(&src_vp)?.display().to_string());
+        rt.delete_project(src_id)?;
+        p
     } else {
         None
     };
-    rt.delete_project(src_id)?;
 
     Ok(serde_json::json!({
         "src_project_id": src_id,
         "dst_project_id": dst_id,
         "migrated": migrated,
-        "skipped": skipped,
+        "deduped": deduped,
+        "failed_count": failed.len(),
+        "failed": failed,
+        "pending_wal_left": pending_wal,
+        "aborted_trash": aborted_trash,
         "trashed_src_vault": trashed,
     }))
 }
 
-/// Remove unqualified project vaults (empty dir, missing dir, or container parent dir)
-/// by moving their DBs to `~/.Trash` via `move_to_trash` and unregistering from `runtime.db`.
+/// Remove unqualified project vaults using the shared `is_qualified_project_dir` predicate,
+/// moving their DBs to `~/.Trash` via `move_to_trash` and unregistering from `runtime.db`.
 pub fn cmd_project_prune_unqualified(
     layout: &DataLayout,
     dry_run: bool,
@@ -90,12 +203,7 @@ pub fn cmd_project_prune_unqualified(
     let mut pruned = Vec::new();
     for p in projects {
         let rp = Path::new(&p.root_path);
-        let qualified = rp.is_dir()
-            && !is_container_parent_dir(rp)
-            && (rp.join(".git").exists()
-                || rp.join(".ag-memory-root").exists()
-                || has_project_manifest(rp));
-        if qualified {
+        if is_qualified_project_dir(rp) {
             continue;
         }
         let vp = layout.vaults_dir().join(&p.vault_file);

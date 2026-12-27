@@ -571,3 +571,102 @@ fn ac18_ac20_unarchive_vs_restore_and_gitleaks_scans_cold_archived() {
         );
     }
 }
+
+#[test]
+fn regression_cli_global_scope_flags_and_import_superseded_closure() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".ag-memory-root"), "").unwrap();
+    let ws = repo.to_str().unwrap();
+
+    let _ = run_json(&data_dir, &["init"]);
+    let _ = run_json(&data_dir, &["sweep", "--scope", "global"]);
+    let dg = run_json(&data_dir, &["diagnose", "--scope", "global", "--days", "7"]);
+    assert_eq!(dg["vaults"].as_array().unwrap().len(), 1);
+    assert_eq!(dg["vaults"][0]["project_id"], "__global__");
+    let gn = run_json(&data_dir, &["gc-now", "--scope", "global", "--dry-run"]);
+    assert_eq!(gn["dry_run"], true);
+    assert_eq!(gn["scope"], "global");
+    let _ = run_json(&data_dir, &["gc-prune", "--scope", "global"]);
+    let _ = run_json(&data_dir, &["stats", "--scope", "global"]);
+    let _ = run_json(&data_dir, &["logs", "--scope", "global"]);
+
+    // Export superseded parent + active child chain and import into fresh vault
+    let rec1 = run_json(
+        &data_dir,
+        &[
+            "record",
+            "--workspace",
+            ws,
+            "--kind",
+            "decision",
+            "--title",
+            "Closure parent v1",
+            "--summary",
+            "Initial closure decision",
+            "--why",
+            "First step",
+            "--aliases",
+            "closure parent v1",
+        ],
+    );
+    let p_id = rec1["memory_id"].as_str().unwrap().to_string();
+    let rec2 = run_json(
+        &data_dir,
+        &[
+            "record",
+            "--workspace",
+            ws,
+            "--kind",
+            "decision",
+            "--title",
+            "Closure child v2",
+            "--summary",
+            "Follow-up closure decision",
+            "--why",
+            "Supersedes v1",
+            "--aliases",
+            "closure child v2",
+        ],
+    );
+    let c_id = rec2["memory_id"].as_str().unwrap().to_string();
+    let layout = DataLayout::new(data_dir.clone());
+    let rt = RuntimeStore::open_ro(&layout.runtime_db()).unwrap().unwrap();
+    let proj = rt.list_projects().unwrap().into_iter().next().unwrap();
+    let vp = layout.vaults_dir().join(&proj.vault_file);
+    drop(rt);
+    {
+        let vs = VaultStore::open_rw(&vp).unwrap();
+        vs.conn()
+            .execute(
+                "UPDATE memories SET status = 'superseded', superseded_by = ?1 WHERE id = ?2",
+                [c_id.as_str(), p_id.as_str()],
+            )
+            .unwrap();
+        vs.conn()
+            .execute(
+                "UPDATE memories SET supersedes_id = ?1 WHERE id = ?2",
+                [p_id.as_str(), c_id.as_str()],
+            )
+            .unwrap();
+        vs.conn()
+            .execute(
+                "DELETE FROM memory_search_index WHERE memory_id = ?1",
+                [p_id.as_str()],
+            )
+            .unwrap();
+    }
+    let exp = dir.path().join("sup_closure.json");
+    let _ = run_json(&data_dir, &["export", "--workspace", ws, "--out", exp.to_str().unwrap()]);
+
+    let data_dst = dir.path().join("data_dst");
+    let _ = run_json(&data_dst, &["init"]);
+    let imp = run_json(
+        &data_dst,
+        &["import", "--workspace", ws, "--file", exp.to_str().unwrap()],
+    );
+    assert_eq!(imp["imported"], 2, "expected parent+child imported: {imp}");
+    assert_eq!(imp["failed_count"], 0, "unexpected import failures: {imp}");
+}

@@ -276,4 +276,58 @@ fn mcp_v9_qualification_restore_dream_and_pin_immutable() {
         .code(),
         ErrorCode::PinnedImmutable
     );
+
+    // Regression: record(project_id="__global__") persists scope="global",
+    // search(project_id="__global__") does not duplicate hits, and gc_ops honors scope="global".
+    let grec = dispatch_tool(
+        &ctx,
+        "record",
+        &json!({
+            "project_id": "__global__",
+            "kind": "convention",
+            "title": "Global scope parity rule",
+            "summary": "Verify project_id=__global__ resolves scope to global",
+            "why_context": "Regression check",
+            "search_aliases": "global_parity_token"
+        }),
+        &cancel,
+    )
+    .unwrap();
+    let gid = grec["memory_id"].as_str().unwrap().to_string();
+    let gget = dispatch_tool(
+        &ctx,
+        "get",
+        &json!({ "ids": [gid], "scope": "global" }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(gget["memories"][0]["scope"], "global");
+
+    let gsearch = dispatch_tool(
+        &ctx,
+        "search",
+        &json!({ "project_id": "__global__", "query": "global_parity_token" }),
+        &cancel,
+    )
+    .unwrap();
+    let hits = gsearch["hits"].as_array().unwrap();
+    let dup_cnt = hits.iter().filter(|h| h["id"] == gid.as_str()).count();
+    assert_eq!(dup_cnt, 1, "global hit must not be duplicated: {gsearch}");
+
+    let gsweep = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "action": "tier0_sweep", "scope": "global" }),
+        &cancel,
+    )
+    .unwrap();
+    assert!(gsweep.get("checked").is_some());
+    let gprune = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "action": "gc_prune", "scope": "global" }),
+        &cancel,
+    )
+    .unwrap();
+    assert!(gprune.get("pruned_idempotency").is_some());
 }

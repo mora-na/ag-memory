@@ -553,38 +553,52 @@ pub fn op_record_with_options(
             now,
         };
 
-        // Mark superseded target atomically BEFORE inserting to avoid idx_mem_active_hash collision
-        if req.status == MemoryStatus::Active {
-            if let Some(ref sup_id) = eff_sup_id {
-                let admin_ok = i64::from(ag_mem_store::is_pin_admin_active());
-                let updated = if let Some(exp_rev) = req.expected_revision {
-                    v.conn().execute(
-                        "UPDATE memories
-                         SET status = 'superseded', superseded_by = ?1, valid_until = ?2,
-                             revision = revision + 1, updated_at = ?2
-                         WHERE id = ?3 AND revision = ?4 AND status = 'active' AND (pinned = 0 OR ?5 = 1)",
-                        params![new_id, now, sup_id, exp_rev, admin_ok],
-                    )
-                } else {
-                    v.conn().execute(
-                        "UPDATE memories
-                         SET status = 'superseded', superseded_by = ?1, valid_until = ?2,
-                             revision = revision + 1, updated_at = ?2
-                         WHERE id = ?3 AND status = 'active' AND (pinned = 0 OR ?4 = 1)",
-                        params![new_id, now, sup_id, admin_ok],
-                    )
-                }
-                .map_err(|e| map_sqlite_err("mark_superseded", e))?;
-                if updated == 0 {
-                    return Err(AppError::coded(
-                        ErrorCode::ConflictRevisionMismatch,
-                        format!("CAS supersede failed for {sup_id}"),
-                    ));
-                }
+        // Three-step atomic supersede inside write tx:
+        // 1) Flip old row to 'superseded' first to release idx_mem_active_hash WITHOUT setting superseded_by yet.
+        // 2) Insert new_id row.
+        // 3) Backfill superseded_by = new_id on old row (satisfies FOREIGN KEY superseded_by -> memories(id)).
+        let supersede_target = if req.status == MemoryStatus::Active {
+            eff_sup_id.clone()
+        } else {
+            None
+        };
+        if let Some(ref sup_id) = supersede_target {
+            let admin_ok = i64::from(ag_mem_store::is_pin_admin_active());
+            let updated = if let Some(exp_rev) = req.expected_revision {
+                v.conn().execute(
+                    "UPDATE memories
+                     SET status = 'superseded', valid_until = ?1,
+                         revision = revision + 1, updated_at = ?1
+                     WHERE id = ?2 AND revision = ?3 AND status = 'active' AND (pinned = 0 OR ?4 = 1)",
+                    params![now, sup_id, exp_rev, admin_ok],
+                )
+            } else {
+                v.conn().execute(
+                    "UPDATE memories
+                     SET status = 'superseded', valid_until = ?1,
+                         revision = revision + 1, updated_at = ?1
+                     WHERE id = ?2 AND status = 'active' AND (pinned = 0 OR ?3 = 1)",
+                    params![now, sup_id, admin_ok],
+                )
+            }
+            .map_err(|e| map_sqlite_err("mark_superseded", e))?;
+            if updated == 0 {
+                return Err(AppError::coded(
+                    ErrorCode::ConflictRevisionMismatch,
+                    format!("CAS supersede failed for {sup_id}"),
+                ));
             }
         }
 
         let created = v.insert_memory(&input)?;
+        if let Some(ref sup_id) = supersede_target {
+            v.conn()
+                .execute(
+                    "UPDATE memories SET superseded_by = ?1 WHERE id = ?2",
+                    params![created.memory.id, sup_id],
+                )
+                .map_err(|e| map_sqlite_err("backfill_superseded_by", e))?;
+        }
         let action = if req.status == MemoryStatus::Conflict {
             "conflict_created"
         } else {

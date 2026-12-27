@@ -5,7 +5,7 @@ use ag_mem_store::{
     OpenProfile, RuntimeStore, VaultStore,
 };
 use ag_mem_text::SynonymsStore;
-use ag_mem_types::{now_ts, AppResult, DataLayout, MemoryStatus, CONFIG_VERSION, SCHEMA_VERSION};
+use ag_mem_types::{now_ts, AppResult, DataLayout, CONFIG_VERSION, SCHEMA_VERSION};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::time::Duration;
@@ -545,23 +545,22 @@ fn dump_vault_for_gitleaks(vp: &Path, out: &mut String) {
     let Ok(Some(v)) = VaultStore::open_with_profile_ro(vp, OpenProfile::AdminRo) else {
         return;
     };
-    for st in [
-        MemoryStatus::Active,
-        MemoryStatus::ColdArchived,
-        MemoryStatus::Conflict,
-        MemoryStatus::Archived,
-        MemoryStatus::Superseded,
-    ] {
-        if let Ok(rows) = v.list_memories_by_status(None, st, 50_000) {
-            for m in rows {
+    if let Ok(mut stmt) = v.conn().prepare(
+        "SELECT id, title, summary, why_context, body, search_aliases FROM memories ORDER BY doc_id ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        }) {
+            for (id, title, summary, why, body, aliases) in rows.flatten() {
                 out.push_str(&format!(
-                    "{} | {} | {} | {} | {} | {}\n",
-                    m.memory.id,
-                    m.memory.title,
-                    m.memory.summary,
-                    m.memory.why_context,
-                    m.memory.body,
-                    m.memory.search_aliases,
+                    "{id} | {title} | {summary} | {why} | {body} | {aliases}\n"
                 ));
             }
         }

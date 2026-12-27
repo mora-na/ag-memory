@@ -114,6 +114,8 @@ enum Commands {
         #[arg(long)]
         project_id: Option<String>,
         #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
         force: bool,
         #[arg(long)]
         dry_run: bool,
@@ -124,6 +126,8 @@ enum Commands {
         workspace: Option<String>,
         #[arg(long)]
         project_id: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
         #[arg(long, default_value_t = 14)]
         days: i64,
     },
@@ -319,6 +323,8 @@ enum Commands {
         workspace: Option<String>,
         #[arg(long)]
         project_id: Option<String>,
+        #[arg(long, default_value = "project")]
+        scope: String,
         #[arg(long)]
         mark_gc_complete: bool,
     },
@@ -405,6 +411,8 @@ enum Commands {
         workspace: Option<String>,
         #[arg(long)]
         project_id: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
     },
     /// Run online SQLite backup of global and project vaults
     Backup {
@@ -528,10 +536,41 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
         Commands::GcNow {
             workspace,
             project_id,
+            scope,
             force,
             dry_run,
         } => {
             let cfg = layout.load_config_strict()?;
+            let sc_opt = scope
+                .as_deref()
+                .map(|s| Scope::from_str(s).map_err(AppError::invalid))
+                .transpose()?;
+            if sc_opt == Some(Scope::Global) || project_id.as_deref() == Some(GLOBAL_PROJECT_ID) {
+                if dry_run {
+                    return Ok(serde_json::json!({
+                        "dry_run": true,
+                        "scope": "global",
+                        "project_id": GLOBAL_PROJECT_ID,
+                        "mode": "tier0_sweep_only",
+                    }));
+                }
+                let gv = VaultStore::open_rw(&layout.global_vault_db())?;
+                let rep = run_tier0_sweep(
+                    &gv,
+                    None,
+                    GLOBAL_PROJECT_ID,
+                    "",
+                    "*",
+                    &cfg,
+                    cfg.drift.gc_sweep_deadline_sec * 1000,
+                    false,
+                )?;
+                return Ok(serde_json::json!({
+                    "scope": "global",
+                    "project_id": GLOBAL_PROJECT_ID,
+                    "sweep": rep,
+                }));
+            }
             let target_pid = if workspace.is_some() || project_id.is_some() {
                 let (_, _, vp, pid) = resolve_target(
                     layout,
@@ -607,10 +646,17 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
         Commands::Diagnose {
             workspace,
             project_id,
+            scope,
             days,
         } => {
             let cfg = layout.load_config_checked().0;
-            let pid = if workspace.is_some() || project_id.is_some() {
+            let sc_opt = scope
+                .as_deref()
+                .map(|s| Scope::from_str(s).map_err(AppError::invalid))
+                .transpose()?;
+            let pid = if sc_opt == Some(Scope::Global) {
+                Some(GLOBAL_PROJECT_ID.to_string())
+            } else if workspace.is_some() || project_id.is_some() {
                 Some(
                     resolve_target(
                         layout,
@@ -850,7 +896,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
         } => {
             let cfg = layout.load_config_checked().0;
             let sc = Scope::from_str(&scope).map_err(AppError::invalid)?;
-            let (_, wctx, vp, pid) = resolve_target(
+            let (resolved_scope, wctx, vp, pid) = resolve_target(
                 layout,
                 workspace.as_deref(),
                 project_id.as_deref(),
@@ -876,7 +922,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                     query: query.clone(),
                     current_branch: branch,
                     default_branch: def_branch,
-                    include_cross_branch: sc == Scope::Global,
+                    include_cross_branch: resolved_scope == Scope::Global,
                     limit,
                     project_slug: slug,
                     enable_typo_fallback: true,
@@ -884,7 +930,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 };
                 hits = search_vault(&v, &pid, &opts, &cfg, Some(&syns), now_ts())?;
             }
-            if sc == Scope::Project {
+            if resolved_scope == Scope::Project {
                 if let Some(gv) = VaultStore::open_ro(&layout.global_vault_db())? {
                     let g_opts = SearchOptions {
                         query,
@@ -964,7 +1010,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
             let cfg = layout.load_config_strict()?;
             let sc = Scope::from_str(&scope).map_err(AppError::invalid)?;
             let k = MemoryKind::from_str(&kind).map_err(AppError::invalid)?;
-            let (_, wctx, vp, pid) = resolve_target(
+            let (resolved_scope, wctx, vp, pid) = resolve_target(
                 layout,
                 workspace.as_deref(),
                 project_id.as_deref(),
@@ -978,9 +1024,9 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 .as_ref()
                 .map(|c| c.default_branch.as_str())
                 .unwrap_or("main");
-            let norm_sb = normalize_scope_branch(sc, None, raw_branch, def_branch);
+            let norm_sb = normalize_scope_branch(resolved_scope, None, raw_branch, def_branch);
             let req = RecordRequest {
-                scope: sc,
+                scope: resolved_scope,
                 kind: k,
                 status: MemoryStatus::Active,
                 pinned: false,
@@ -1094,26 +1140,38 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
         Commands::Sweep {
             workspace,
             project_id,
+            scope,
             mark_gc_complete,
         } => {
             let cfg = layout.load_config_strict()?;
-            let (_, wctx, vp, pid) = resolve_target(
+            let sc = Scope::from_str(&scope).map_err(AppError::invalid)?;
+            let (resolved_scope, wctx, vp, pid) = resolve_target(
                 layout,
                 workspace.as_deref(),
                 project_id.as_deref(),
-                Scope::Project,
+                sc,
                 false,
             )?;
             let root_path = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
-            let def_br = wctx
-                .as_ref()
-                .map(|c| c.default_branch.as_str())
-                .unwrap_or("main");
+            let def_br = if resolved_scope == Scope::Global {
+                "*"
+            } else {
+                wctx.as_ref()
+                    .map(|c| c.default_branch.as_str())
+                    .unwrap_or("main")
+            };
             let vault = VaultStore::open_rw(&vp)?;
-            let rt = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::AdminRw)?;
+            let rt_opt = if resolved_scope == Scope::Global {
+                None
+            } else {
+                Some(RuntimeStore::open_with_profile_rw(
+                    &layout.runtime_db(),
+                    OpenProfile::AdminRw,
+                )?)
+            };
             let rep = run_tier0_sweep(
                 &vault,
-                Some(&rt),
+                rt_opt.as_ref(),
                 &pid,
                 root_path,
                 def_br,
@@ -1267,9 +1325,16 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
         Commands::GcPrune {
             workspace,
             project_id,
+            scope,
         } => {
             let cfg = layout.load_config_strict()?;
-            let pid = if workspace.is_some() || project_id.is_some() {
+            let sc_opt = scope
+                .as_deref()
+                .map(|s| Scope::from_str(s).map_err(AppError::invalid))
+                .transpose()?;
+            let pid = if sc_opt == Some(Scope::Global) {
+                Some(GLOBAL_PROJECT_ID.to_string())
+            } else if workspace.is_some() || project_id.is_some() {
                 let (_, _, _, p) = resolve_target(
                     layout,
                     workspace.as_deref(),

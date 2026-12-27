@@ -303,29 +303,76 @@ pub fn op_resolve_conflict(
                     target_sup.clone()
                 };
                 let eff_pin = !companion_relocate && target_is_pinned && keep_pin;
+                let next_kind = res.kind.unwrap_or(cf.memory.kind);
+                let next_title = res.title.unwrap_or(cf.memory.title.clone());
+                let next_summary = res.summary.unwrap_or(cf.memory.summary.clone());
+                let next_why = res.why_context.unwrap_or(cf.memory.why_context.clone());
+                let next_body = res.body.unwrap_or(cf.memory.body.clone());
+                let next_paths = res.paths.unwrap_or(cf.memory.paths.clone());
+                let next_symbols = res.symbols.unwrap_or(cf.memory.symbols.clone());
+                let next_branch = res
+                    .scope_branch
+                    .or_else(|| Some(cf.memory.scope_branch.clone()));
+
+                if companion_relocate {
+                    if let Some(ref sup_id) = target_sup {
+                        if let Some(t) = v.get_memory(sup_id)? {
+                            let gated_body = match crate::quality_gate::apply_interactive_body_gate(
+                                &next_title,
+                                &next_summary,
+                                &next_why,
+                                &next_body,
+                                &next_paths,
+                                &next_symbols,
+                            ) {
+                                crate::quality_gate::BodyGateVerdict::Accept { body, .. } => body,
+                                crate::quality_gate::BodyGateVerdict::Reject { .. } => {
+                                    next_body.clone()
+                                }
+                            };
+                            let new_hash = VaultStore::compute_content_hash(
+                                next_kind,
+                                &next_title,
+                                &next_summary,
+                                &gated_body,
+                            );
+                            let norm_branch = ag_mem_store::normalize_scope_branch(
+                                cf.memory.scope,
+                                next_branch.as_deref(),
+                                &t.memory.scope_branch,
+                                default_branch,
+                            );
+                            if new_hash == t.memory.content_hash
+                                && norm_branch == t.memory.scope_branch
+                            {
+                                return Err(AppError::invalid(
+                                    "relocate_scope on a pinned target requires changing scope_branch or content (kind/title/summary/body) to avoid active hash collision",
+                                ));
+                            }
+                        }
+                    }
+                }
 
                 let req = RecordRequest {
                     scope: cf.memory.scope,
-                    kind: res.kind.unwrap_or(cf.memory.kind),
+                    kind: next_kind,
                     status: MemoryStatus::Active,
                     pinned: eff_pin,
                     origin: cf.memory.origin,
-                    title: res.title.unwrap_or(cf.memory.title.clone()),
-                    summary: res.summary.unwrap_or(cf.memory.summary.clone()),
-                    why_context: res.why_context.unwrap_or(cf.memory.why_context.clone()),
-                    body: res.body.unwrap_or(cf.memory.body.clone()),
+                    title: next_title,
+                    summary: next_summary,
+                    why_context: next_why,
+                    body: next_body,
                     search_aliases: res
                         .search_aliases
                         .unwrap_or(cf.memory.search_aliases.clone()),
-                    paths: res.paths.unwrap_or(cf.memory.paths.clone()),
-                    symbols: res.symbols.unwrap_or(cf.memory.symbols.clone()),
+                    paths: next_paths,
+                    symbols: next_symbols,
                     tags: res.tags.unwrap_or(cf.memory.tags.clone()),
                     importance: res.importance.unwrap_or(cf.memory.importance),
                     confidence: 0.9,
                     supersedes_id: eff_sup.clone(),
-                    scope_branch: res
-                        .scope_branch
-                        .or_else(|| Some(cf.memory.scope_branch.clone())),
+                    scope_branch: next_branch,
                     reconcile_mode: if eff_sup.is_some() {
                         Some("supersede".to_string())
                     } else {

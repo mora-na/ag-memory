@@ -1179,6 +1179,12 @@ impl RuntimeStore {
             .conn
             .execute("DELETE FROM pending_cmds WHERE created_at < ?1", [cutoff])
             .map_err(|e| map_sqlite_err("prune_pending_cmds", e))?;
+        let _ = self.conn.execute(
+            "DELETE FROM runtime_meta
+             WHERE key LIKE 'compact_cur:%'
+               AND substr(key, 13) NOT IN (SELECT conv_hash FROM session_seen)",
+            [],
+        );
         Ok((ss, pc))
     }
 

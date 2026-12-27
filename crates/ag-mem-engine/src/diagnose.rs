@@ -1,7 +1,4 @@
-use ag_mem_store::{
-    has_project_manifest, is_container_parent_dir, RuntimeStore, TelemetryStore, VaultStore,
-    WorkspacePolicy,
-};
+use ag_mem_store::{RuntimeStore, TelemetryStore, VaultStore, WorkspacePolicy};
 use ag_mem_types::{now_ts, AppResult, Config, DataLayout, GLOBAL_PROJECT_ID};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -156,11 +153,7 @@ pub fn op_diagnose(
                 }
             }
             let rp = Path::new(&p.root_path);
-            let qualified = rp.is_dir()
-                && !is_container_parent_dir(rp)
-                && (rp.join(".git").exists()
-                    || rp.join(".ag-memory-root").exists()
-                    || has_project_manifest(rp));
+            let qualified = ag_mem_store::is_qualified_project_dir(rp);
             if !qualified {
                 unqualified_project_vaults.push(json!({
                     "project_id": p.project_id,

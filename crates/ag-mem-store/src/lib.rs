@@ -26,7 +26,8 @@ pub use fs_sec::{
 pub use git_ctx::{
     allowed_workspaces_from_env, canonical_remote_hash_from_url, ctx_from_project_record,
     detect_git_renames_batch, git_show_file_at_ref, has_project_manifest, is_branch_merged,
-    is_branch_merged_3layer, is_container_parent_dir, is_workspace_allowed, local_branch_exists,
+    is_branch_merged_3layer, is_container_parent_dir, is_qualified_project_dir,
+    is_workspace_allowed, local_branch_exists,
     normalize_git_remote_url, normalize_rel_path, normalize_scope_branch,
     read_canonical_remote_hash_for_root, resolve_contained_path, resolve_workspace,
     resolve_workspace_with_mode, strip_comments_by_ext, ResolveMode, WorkspaceContext,

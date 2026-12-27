@@ -39,16 +39,35 @@ fn resolve_cron_tz(cfg: &Config) -> Option<String> {
 }
 
 /// Parent-prefix deduplication: if parent path `A` covers child path `B`, keep only `A`.
+/// Canonicalizes existing paths and walks up to the nearest existing ancestor for non-existent paths.
 pub fn dedup_parent_prefix_paths<I: IntoIterator<Item = String>>(paths: I) -> Vec<String> {
+    let canonicalize_best_effort = |s: &str| -> String {
+        let p = Path::new(s);
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            return canon.to_string_lossy().trim_end_matches('/').to_string();
+        }
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = p;
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                suffix.push(name.to_os_string());
+            }
+            if let Ok(canon) = std::fs::canonicalize(parent) {
+                let mut rebuilt = canon;
+                for seg in suffix.into_iter().rev() {
+                    rebuilt.push(seg);
+                }
+                return rebuilt.to_string_lossy().trim_end_matches('/').to_string();
+            }
+            cur = parent;
+        }
+        s.to_string()
+    };
     let mut norm: Vec<String> = paths
         .into_iter()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            std::fs::canonicalize(&s)
-                .map(|p| p.to_string_lossy().trim_end_matches('/').to_string())
-                .unwrap_or(s)
-        })
+        .map(|s| canonicalize_best_effort(&s))
         .collect();
     norm.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     norm.dedup();

@@ -110,7 +110,7 @@ pub fn op_inspect_filtered(
         }
     }
 
-    let resolved_pid = if matches!(action, "diagnose" | "metrics" | "gc_runs") {
+    let resolved_pid = if matches!(action, "diagnose" | "metrics" | "gc_runs" | "stats" | "logs") {
         if scope == Some(Scope::Global) {
             Some(GLOBAL_PROJECT_ID.to_string())
         } else if workspace_path.is_some() || project_id.is_some() {
@@ -145,7 +145,7 @@ pub fn op_inspect_filtered(
                         days,
                         level,
                         component,
-                        project_id,
+                        resolved_pid.as_deref(),
                         allowed_pids.as_deref(),
                         limit,
                     )?
@@ -167,7 +167,7 @@ pub fn op_inspect_filtered(
                     if let Some(c) = cancel {
                         c.attach_handle(t.get_interrupt_handle())?;
                     }
-                    t.collect_stats(days, project_id, allowed_pids.as_deref())?
+                    t.collect_stats(days, resolved_pid.as_deref(), allowed_pids.as_deref())?
                 }
                 None => serde_json::json!({ "days": days, "total_events": 0 }),
             };

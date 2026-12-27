@@ -22,7 +22,7 @@ pub(super) fn tool_record(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
     .map_err(AppError::invalid)?;
     let ws = args.get("workspace_path").and_then(Value::as_str);
     let pid_arg = args.get("project_id").and_then(Value::as_str);
-    let (_, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, scope, true)?;
+    let (resolved_scope, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, scope, true)?;
     check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
 
     let kind = MemoryKind::from_str(
@@ -44,14 +44,14 @@ pub(super) fn tool_record(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
         .map(|c| c.default_branch.as_str())
         .unwrap_or("main");
     let norm_branch = normalize_scope_branch(
-        scope,
+        resolved_scope,
         args.get("scope_branch").and_then(Value::as_str),
         raw_branch,
         def_branch,
     );
 
     let req = RecordRequest {
-        scope,
+        scope: resolved_scope,
         kind,
         status,
         pinned: false,
@@ -271,27 +271,42 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
         .ok_or_else(|| AppError::invalid("action is required"))?;
     let ws = args.get("workspace_path").and_then(Value::as_str);
     let pid_arg = args.get("project_id").and_then(Value::as_str);
+    let sc = args
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(|s| Scope::from_str(s).map_err(AppError::invalid))
+        .transpose()?
+        .unwrap_or(Scope::Project);
 
     match action {
         "tier0_sweep" => {
-            let (_, wctx, vp, pid) =
-                resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
+            let (res_sc, wctx, vp, pid) =
+                resolve_target(&ctx.layout, ws, pid_arg, sc, false)?;
             check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
             let root_path = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
-            let def_br = wctx
-                .as_ref()
-                .map(|c| c.default_branch.as_str())
-                .unwrap_or("main");
+            let def_br = if res_sc == Scope::Global {
+                "*"
+            } else {
+                wctx.as_ref()
+                    .map(|c| c.default_branch.as_str())
+                    .unwrap_or("main")
+            };
             let mark_complete = args
                 .get("mark_gc_complete")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
-            let rt =
-                RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
+            let rt_opt = if res_sc == Scope::Global {
+                None
+            } else {
+                Some(RuntimeStore::open_with_profile_rw(
+                    &ctx.layout.runtime_db(),
+                    OpenProfile::McpRw,
+                )?)
+            };
             let rep = run_tier0_sweep(
                 &vault,
-                Some(&rt),
+                rt_opt.as_ref(),
                 &pid,
                 root_path,
                 def_br,
@@ -455,9 +470,11 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             Ok(res)
         }
         "gc_prune" => {
-            let target_pid = if ws.is_some() || pid_arg.is_some() {
+            let target_pid = if sc == Scope::Global {
+                Some(ag_mem_types::GLOBAL_PROJECT_ID.to_string())
+            } else if ws.is_some() || pid_arg.is_some() {
                 let (_, wctx, _, pid) =
-                    resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
+                    resolve_target(&ctx.layout, ws, pid_arg, sc, false)?;
                 check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
                 Some(pid)
             } else {

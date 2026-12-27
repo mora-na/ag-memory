@@ -91,10 +91,12 @@ pub(super) fn tool_search(
     let mut resolved_pid = String::new();
     let mut resolved_slug = String::new();
 
+    let mut resolved_scope_out = scope;
     if scope == Scope::Project {
         let ws = args.get("workspace_path").and_then(Value::as_str);
         let pid_arg = args.get("project_id").and_then(Value::as_str);
-        let (_, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
+        let (res_sc, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
+        resolved_scope_out = res_sc;
         check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
         let slug = wctx
             .as_ref()
@@ -153,7 +155,8 @@ pub(super) fn tool_search(
         }
     }
 
-    if scope == Scope::Global || include_global {
+    let already_searched_global = scope == Scope::Project && resolved_scope_out == Scope::Global;
+    if !already_searched_global && (scope == Scope::Global || include_global) {
         if let Some(mut gv) = ctx.ro_pool.checkout(&ctx.layout.global_vault_db())? {
             cancel.attach_handle(gv.get_interrupt_handle())?;
             let g_opts = SearchOptions {

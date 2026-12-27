@@ -410,11 +410,22 @@ pub fn handle_pre_invocation_with_issue(
         }
     }
 
-    // Evaluate 4 /compact signals (S1–S4)
+    // Evaluate 4 /compact signals (S1–S4) using a dedicated compact cursor in runtime_meta
+    // so PreInvocation NEVER clobbers pending_cmds' session_seen.(transcript_inode, transcript_offset).
     let s1_compact_cmd = trimmed_in.to_ascii_lowercase().starts_with("/compact");
     let transcript_path = payload.transcript_path.as_deref().unwrap_or("");
+    let compact_key = format!("compact_cur:{chash}");
+    let (prev_c_ino, prev_c_off) = rt_ro
+        .as_ref()
+        .and_then(|rt| rt.get_meta(&compact_key).ok().flatten())
+        .and_then(|val| {
+            let (a, b) = val.split_once(':')?;
+            Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?))
+        })
+        .unwrap_or((0, 0));
     let (new_ino, new_off, s2_transcript_rollback, s3_compact_event) =
-        detect_transcript_compact(transcript_path, s.transcript_inode, s.transcript_offset);
+        detect_transcript_compact(transcript_path, prev_c_ino, prev_c_off);
+    let compact_cursor_dirty = new_ino != prev_c_ino || new_off != prev_c_off;
     let s2_step_rollback = cur_steps > 0 && s.last_initial_steps > 0 && cur_steps < s.last_initial_steps;
     let s2_rollback = s2_step_rollback || s2_transcript_rollback;
 
@@ -439,11 +450,12 @@ pub fn handle_pre_invocation_with_issue(
         s.last_initial_steps = cur_steps;
         state_dirty = true;
     }
-    if new_ino != s.transcript_inode || new_off != s.transcript_offset {
-        s.transcript_inode = new_ino;
-        s.transcript_offset = new_off;
-        state_dirty = true;
-    }
+
+    let save_compact_cursor = |rt_rw: &RuntimeStore| {
+        if compact_cursor_dirty {
+            let _ = rt_rw.set_meta(&compact_key, &format!("{new_ino}:{new_off}"));
+        }
+    };
 
     // Fast epoch check before rendering the index map
     let gv_opt = VaultStore::open_with_profile_ro(&layout.global_vault_db(), OpenProfile::HookRo)?;
@@ -459,12 +471,15 @@ pub fn handle_pre_invocation_with_issue(
 
     let should_render = force_reinject || critical_changed || epoch_changed;
     if !should_render {
-        if state_dirty {
+        if state_dirty || compact_cursor_dirty {
             if let Ok(rt_rw) =
                 RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
             {
-                s.updated_at = now;
-                let _ = rt_rw.upsert_session_seen(&s);
+                if state_dirty {
+                    s.updated_at = now;
+                    let _ = rt_rw.upsert_session_seen(&s);
+                }
+                save_compact_cursor(&rt_rw);
             }
         }
         return Ok(HookRunMeta {
@@ -480,12 +495,15 @@ pub fn handle_pre_invocation_with_issue(
 
     // Debounce ordinary index_epoch changes unless >= 300s OR >= 3 turns elapsed
     if !force_reinject && !critical_changed && epoch_changed && time_delta < 300 && turn_delta < 3 {
-        if state_dirty {
+        if state_dirty || compact_cursor_dirty {
             if let Ok(rt_rw) =
                 RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
             {
-                s.updated_at = now;
-                let _ = rt_rw.upsert_session_seen(&s);
+                if state_dirty {
+                    s.updated_at = now;
+                    let _ = rt_rw.upsert_session_seen(&s);
+                }
+                save_compact_cursor(&rt_rw);
             }
         }
         return Ok(HookRunMeta {
@@ -520,6 +538,7 @@ pub fn handle_pre_invocation_with_issue(
             RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
         {
             let _ = rt_rw.upsert_session_seen(&s);
+            save_compact_cursor(&rt_rw);
         }
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
@@ -561,6 +580,7 @@ pub fn handle_pre_invocation_with_issue(
     if let Ok(rt_rw) = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
     {
         let _ = rt_rw.upsert_session_seen(&s);
+        save_compact_cursor(&rt_rw);
     }
 
     let _unused: HashSet<String> = HashSet::new();
