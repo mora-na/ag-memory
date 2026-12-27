@@ -37,7 +37,6 @@ pub enum MemoryKind {
     Architecture,
     Convention,
     Runbook,
-    Episode,
 }
 
 impl MemoryKind {
@@ -48,7 +47,6 @@ impl MemoryKind {
             Self::Architecture => "architecture",
             Self::Convention => "convention",
             Self::Runbook => "runbook",
-            Self::Episode => "episode",
         }
     }
 }
@@ -62,46 +60,17 @@ impl FromStr for MemoryKind {
             "architecture" => Ok(Self::Architecture),
             "convention" => Ok(Self::Convention),
             "runbook" => Ok(Self::Runbook),
-            "episode" => Ok(Self::Episode),
             other => Err(format!("invalid kind: {other}")),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-pub enum MemoryLayer {
-    #[serde(rename = "L1_EPISODIC")]
-    L1Episodic,
-    #[serde(rename = "L2_SEMANTIC")]
-    #[default]
-    L2Semantic,
-}
-
-impl MemoryLayer {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::L1Episodic => "L1_EPISODIC",
-            Self::L2Semantic => "L2_SEMANTIC",
-        }
-    }
-}
-
-impl FromStr for MemoryLayer {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim() {
-            "L1_EPISODIC" => Ok(Self::L1Episodic),
-            "L2_SEMANTIC" | "" => Ok(Self::L2Semantic),
-            other => Err(format!("invalid layer: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryStatus {
     #[default]
     Active,
+    ColdArchived,
     Archived,
     Superseded,
     Conflict,
@@ -111,6 +80,7 @@ impl MemoryStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::ColdArchived => "cold_archived",
             Self::Archived => "archived",
             Self::Superseded => "superseded",
             Self::Conflict => "conflict",
@@ -123,6 +93,7 @@ impl FromStr for MemoryStatus {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "active" | "" => Ok(Self::Active),
+            "cold_archived" => Ok(Self::ColdArchived),
             "archived" => Ok(Self::Archived),
             "superseded" => Ok(Self::Superseded),
             "conflict" => Ok(Self::Conflict),
@@ -136,18 +107,33 @@ impl FromStr for MemoryStatus {
 pub enum DriftStatus {
     #[default]
     Ok,
+    SymbolModified,
     FileModified,
     PathMissing,
     SymbolMissing,
+    UnverifiedTtl,
 }
 
 impl DriftStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::SymbolModified => "symbol_modified",
             Self::FileModified => "file_modified",
             Self::PathMissing => "path_missing",
             Self::SymbolMissing => "symbol_missing",
+            Self::UnverifiedTtl => "unverified_ttl",
+        }
+    }
+
+    pub fn severity(&self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::UnverifiedTtl => 1,
+            Self::FileModified => 2,
+            Self::SymbolModified => 3,
+            Self::SymbolMissing => 4,
+            Self::PathMissing => 5,
         }
     }
 }
@@ -157,12 +143,59 @@ impl FromStr for DriftStatus {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "ok" | "" => Ok(Self::Ok),
+            "symbol_modified" => Ok(Self::SymbolModified),
             "file_modified" => Ok(Self::FileModified),
             "path_missing" => Ok(Self::PathMissing),
             "symbol_missing" => Ok(Self::SymbolMissing),
+            "unverified_ttl" => Ok(Self::UnverifiedTtl),
             other => Err(format!("invalid drift_status: {other}")),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorKind {
+    SymbolBlock,
+    ConfigKey,
+    FileStripped,
+    DirListing,
+}
+
+impl AnchorKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SymbolBlock => "symbol_block",
+            Self::ConfigKey => "config_key",
+            Self::FileStripped => "file_stripped",
+            Self::DirListing => "dir_listing",
+        }
+    }
+}
+
+impl FromStr for AnchorKind {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "symbol_block" => Ok(Self::SymbolBlock),
+            "config_key" => Ok(Self::ConfigKey),
+            "file_stripped" => Ok(Self::FileStripped),
+            "dir_listing" => Ok(Self::DirListing),
+            other => Err(format!("invalid anchor_kind: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryAnchorRecord {
+    pub anchor_id: i64,
+    pub memory_id: String,
+    pub rel_path: String,
+    pub symbol_name: String,
+    pub anchor_kind: AnchorKind,
+    pub block_hash: String,
+    pub line_hint: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,7 +244,9 @@ pub enum MemoryOrigin {
     CliHuman,
     #[default]
     McpAgent,
+    #[serde(alias = "dream_flash")]
     GcFlash,
+    #[serde(alias = "dream_pro")]
     GcPro,
     Import,
 }
@@ -234,20 +269,12 @@ impl FromStr for MemoryOrigin {
         match s.trim().to_ascii_lowercase().as_str() {
             "cli_human" => Ok(Self::CliHuman),
             "mcp_agent" | "" => Ok(Self::McpAgent),
-            "gc_flash" => Ok(Self::GcFlash),
-            "gc_pro" => Ok(Self::GcPro),
+            "gc_flash" | "dream_flash" => Ok(Self::GcFlash),
+            "gc_pro" | "dream_pro" => Ok(Self::GcPro),
             "import" => Ok(Self::Import),
             other => Err(format!("invalid origin: {other}")),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum QueryMode {
-    #[default]
-    PrecisionQuery,
-    NaturalPrompt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -279,33 +306,6 @@ impl FromStr for GcTriggerMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingSurfacedItem {
-    pub seq: i64,
-    pub project_id: String,
-    pub memory_id: String,
-    pub trace_id: String,
-    pub ts: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PreGateCandidate {
-    pub id: String,
-    pub scope: String,
-    pub raw_undampened: f64,
-    pub score: f64,
-    pub coverage: f64,
-    pub domain_weight: f64,
-    #[serde(default)]
-    pub hit_count: i64,
-    pub surfaced_count: i64,
-    pub useful_count: i64,
-    pub implicit_adopt_count: i64,
-    pub pinned: bool,
-    pub prev_surfaced: bool,
-    pub blocked_by: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRecord {
     pub doc_id: i64,
     pub id: String,
@@ -313,11 +313,14 @@ pub struct MemoryRecord {
     pub scope: Scope,
     pub scope_branch: String,
     pub kind: MemoryKind,
-    pub layer: MemoryLayer,
     pub status: MemoryStatus,
     pub pinned: bool,
     #[serde(default)]
     pub origin: MemoryOrigin,
+    #[serde(default = "default_module_scope")]
+    pub module_scope: String,
+    #[serde(default = "default_revision")]
+    pub revision: i64,
     pub title: String,
     pub summary: String,
     pub why_context: String,
@@ -329,9 +332,25 @@ pub struct MemoryRecord {
     pub importance: i64,
     pub confidence: f64,
     pub supersedes_id: Option<String>,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub distinct_reason: String,
+    #[serde(default)]
+    pub valid_from: i64,
+    #[serde(default)]
+    pub valid_until: i64,
     pub content_hash: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+fn default_module_scope() -> String {
+    "_project".to_string()
+}
+
+fn default_revision() -> i64 {
+    1
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -340,15 +359,13 @@ pub struct MemoryStateRecord {
     pub drift_status: DriftStatus,
     pub drifted_since: i64,
     pub verified_at: i64,
-    pub verified_binding: String,
     pub hit_count: i64,
-    pub surfaced_count: i64,
     pub useful_count: i64,
     pub dismissed_count: i64,
-    pub implicit_adopt_count: i64,
     pub last_hit_at: i64,
-    pub last_surfaced_at: i64,
     pub last_feedback_at: i64,
+    pub cold_archived_at: i64,
+    pub cold_archive_reason: String,
     pub pin_proposed_at: i64,
     pub pin_proposal_reason: String,
 }
@@ -358,6 +375,16 @@ pub struct MemoryFull {
     #[serde(flatten)]
     pub memory: MemoryRecord,
     pub state: MemoryStateRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileTicketRecord {
+    pub token: String,
+    pub project_id: String,
+    pub content_hash: String,
+    pub candidate_ids: Vec<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +424,8 @@ pub struct ProjectRecord {
     pub slug: String,
     pub root_path: String,
     pub remote_hash: String,
+    #[serde(default)]
+    pub canonical_remote_hash: String,
     pub default_branch: String,
     pub vault_file: String,
     pub pending_wal_count: i64,
@@ -419,31 +448,26 @@ pub struct SessionSeenRecord {
     pub project_id: String,
     pub is_isolated_gate: bool,
     pub isolation_state: String,
-    pub pins_injected: bool,
-    #[serde(default)]
-    pub pins_checked: bool,
-    #[serde(default)]
     pub has_file_edits: bool,
-    pub surfaced_ids: Vec<String>,
-    pub adopted_ids: Vec<String>,
-    pub last_surfaced_at: i64,
-    #[serde(default = "default_next_surfaced_seq")]
-    pub next_surfaced_seq: i64,
-    #[serde(default)]
-    pub pending_surfaced: Vec<PendingSurfacedItem>,
-    #[serde(default)]
-    pub last_recall_trace_id: String,
     pub user_why: String,
     pub user_why_seq: i64,
     pub flushed_why_seq: i64,
     pub last_failed_cats: Vec<String>,
-    pub last_query_hash: String,
-    pub last_topic_tokens: Vec<String>,
-    pub last_search_inv: i64,
-    pub last_inject_inv: i64,
-    pub recall_inject_count: i64,
     pub transcript_inode: i64,
     pub transcript_offset: i64,
+    pub session_turn_seq: i64,
+    pub last_user_input_hash: String,
+    pub last_index_epoch: i64,
+    pub last_critical_epoch: i64,
+    pub last_index_hash: String,
+    pub last_index_turn: i64,
+    pub last_index_step: i64,
+    pub last_index_ts: i64,
+    pub last_initial_steps: i64,
+    pub needs_index_reinject: bool,
+    pub queried_paths: Vec<String>,
+    pub last_conclusion_hash: String,
+    pub conclusion_emit_count: i64,
     pub updated_at: i64,
 }
 
@@ -483,8 +507,13 @@ pub struct SearchHit {
     pub project_id: String,
     pub slug: String,
     pub kind: MemoryKind,
-    pub layer: MemoryLayer,
+    #[serde(default)]
+    pub status: MemoryStatus,
     pub scope_branch: String,
+    #[serde(default = "default_module_scope")]
+    pub module_scope: String,
+    #[serde(default = "default_revision")]
+    pub revision: i64,
     pub pinned: bool,
     pub title: String,
     pub summary: String,
@@ -530,8 +559,15 @@ pub struct TelemetryEvent {
     pub details_json: String,
 }
 
-fn default_next_surfaced_seq() -> i64 {
-    1
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ToolMetricRecord {
+    pub id: i64,
+    pub ts: i64,
+    pub project_id: String,
+    pub slug: String,
+    pub conv_hash: String,
+    pub metric_type: String,
+    pub detail_json: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -548,127 +584,11 @@ pub struct GcStateRecord {
     pub dispatched_at: i64,
     pub dispatch_pending_before: i64,
     pub dispatch_committed_before: i64,
+    #[serde(default)]
+    pub dispatch_reason: String,
+    #[serde(default)]
+    pub dispatch_work_digest: String,
     pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LearnedVocabEntry {
-    pub term: String,
-    pub kind: String,
-    pub fts_atoms_json: String,
-    pub target_clauses_json: String,
-    pub support_count: i64,
-    pub positive_hits: i64,
-    pub negative_hits: i64,
-    pub precision_ema: f64,
-    pub source: String,
-    pub status: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TuningPolicyRecord {
-    pub scope_id: String,
-    pub state: String,
-    pub active_lane: String,
-    pub active_version: i64,
-    pub active_params_json: String,
-    pub candidate_version: i64,
-    pub candidate_key: String,
-    pub candidate_params_json: String,
-    pub previous_params_json: String,
-    pub locked_keys_json: String,
-    pub profile_json: String,
-    pub canary_traffic_pct: i64,
-    pub canary_started_at: i64,
-    pub canary_traces: i64,
-    pub control_traces: i64,
-    pub baseline_objective: f64,
-    pub candidate_objective: f64,
-    pub cooldown_until: i64,
-    pub rollback_count: i64,
-    pub consecutive_rollbacks: i64,
-    pub last_proposal_reason: String,
-    pub last_transition_reason: String,
-    pub updated_at: i64,
-}
-
-impl TuningPolicyRecord {
-    pub fn default_for(scope_id: &str, now: i64) -> Self {
-        Self {
-            scope_id: scope_id.to_string(),
-            state: "observing".to_string(),
-            active_lane: "none".to_string(),
-            active_version: 0,
-            active_params_json: "{}".to_string(),
-            candidate_version: 0,
-            candidate_key: String::new(),
-            candidate_params_json: "{}".to_string(),
-            previous_params_json: "{}".to_string(),
-            locked_keys_json: "[]".to_string(),
-            profile_json: "{}".to_string(),
-            canary_traffic_pct: 20,
-            canary_started_at: 0,
-            canary_traces: 0,
-            control_traces: 0,
-            baseline_objective: 0.0,
-            candidate_objective: 0.0,
-            cooldown_until: 0,
-            rollback_count: 0,
-            consecutive_rollbacks: 0,
-            last_proposal_reason: String::new(),
-            last_transition_reason: String::new(),
-            updated_at: now,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RecallTraceRecord {
-    pub trace_id: String,
-    pub ts: i64,
-    pub source: String,
-    pub project_id: String,
-    pub slug: String,
-    pub conv_hash: String,
-    pub turn_num: i64,
-    pub turns_since_last_inject: i64,
-    pub topic_jaccard_vs_prev: f64,
-    pub query_hash: String,
-    pub query_len_chars: i64,
-    pub cjk_ratio: f64,
-    pub slot_count: i64,
-    pub domain_weight_total: f64,
-    pub unmatched_bigram_ratio: f64,
-    pub path_hint_count: i64,
-    pub candidate_count: i64,
-    pub injected_count: i64,
-    pub staging_injected_count: i64,
-    pub top_score: f64,
-    pub top_cov: f64,
-    pub top_dom_w: f64,
-    pub gate_outcome: String,
-    pub latency_ms: f64,
-    pub policy_version: i64,
-    pub arm: String,
-    pub injected_ids_json: String,
-    pub pre_gate_top_json: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RecallOutcomeRecord {
-    pub id: i64,
-    pub ts: i64,
-    pub trace_id: String,
-    pub project_id: String,
-    pub memory_id: String,
-    pub conv_hash: String,
-    pub outcome_type: String,
-    pub root_cause: String,
-    pub latency_to_outcome_sec: i64,
-    pub weight: f64,
-    pub details_json: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -687,7 +607,6 @@ pub struct GcRunRecord {
     pub swept_projects: i64,
     pub did_prune: bool,
     pub did_backup: bool,
-    pub did_optimize: bool,
     pub spawned: bool,
     pub conversation_id: String,
     pub duration_ms: f64,

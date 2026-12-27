@@ -39,6 +39,7 @@ pub fn cmd_set_pin(
             [memory_id],
         );
     }
+    let _ = vault.bump_index_epoch(true);
     Ok(serde_json::json!({
         "memory_id": memory_id,
         "pinned": pinned,

@@ -1,7 +1,7 @@
 use super::{CancelToken, McpContext};
-use ag_mem_engine::op_inspect_filtered;
+use ag_mem_engine::{op_inspect_filtered, render_index_map};
 use ag_mem_store::{OpenProfile, RuntimeStore};
-use ag_mem_types::{AppError, AppResult, ErrorCode, Scope, GLOBAL_PROJECT_ID};
+use ag_mem_types::{now_ts, AppError, AppResult, ErrorCode, Scope, GLOBAL_PROJECT_ID};
 use serde_json::{json, Value};
 
 pub fn handle_resource_read(ctx: &McpContext, uri: &str, cancel: &CancelToken) -> AppResult<Value> {
@@ -40,51 +40,21 @@ fn handle_resource_read_inner(
 
     if let Some(rest) = uri.strip_prefix("memory://project/") {
         if let Some((pid, leaf)) = rest.split_once('/') {
-            // Support memory://project/__global__/pinned|status directly
             if pid == GLOBAL_PROJECT_ID {
                 return match leaf {
-                    "pinned" => {
-                        let vp = ctx.layout.global_vault_db();
-                        let pins = if let Some(mut v) = ctx.ro_pool.checkout(&vp)? {
-                            cancel.attach_handle(v.get_interrupt_handle())?;
-                            let r = v.list_pinned(GLOBAL_PROJECT_ID, 20);
-                            if cancel.is_cancelled() {
-                                v.mark_drop();
-                            }
-                            r?
-                        } else {
-                            Vec::new()
-                        };
-                        let text = serde_json::to_string_pretty(&json!({
-                            "trust": "data-only",
-                            "project_id": GLOBAL_PROJECT_ID,
-                            "pinned": pins,
-                        }))?;
-                        Ok(json!({
-                            "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
-                        }))
-                    }
-                    "status" => {
+                    "index" => {
                         let cfg = ctx.config_store.load();
-                        let st = op_inspect_filtered(
-                            &ctx.layout,
+                        let gv = ctx.ro_pool.checkout(&ctx.layout.global_vault_db())?;
+                        let rendered = render_index_map(
+                            None,
+                            None,
+                            "global",
+                            gv.as_deref(),
                             &cfg,
-                            "status",
-                            None,
-                            None,
-                            Some(Scope::Global),
-                            &ctx.policy,
-                            Some(&ctx.synonyms),
-                            false,
-                            7,
-                            None,
-                            None,
-                            50,
-                            Some(cancel),
+                            now_ts(),
                         )?;
-                        let text = serde_json::to_string_pretty(&st)?;
                         Ok(json!({
-                            "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+                            "contents": [{ "uri": uri, "mimeType": "text/plain", "text": rendered.xml }]
                         }))
                     }
                     "diagnose" => {
@@ -134,48 +104,21 @@ fn handle_resource_read_inner(
             ctx.policy.check_path(&proj.root_path)?;
 
             return match leaf {
-                "pinned" => {
-                    let vp = ctx.layout.vaults_dir().join(&proj.vault_file);
-                    let pins = if let Some(mut v) = ctx.ro_pool.checkout(&vp)? {
-                        cancel.attach_handle(v.get_interrupt_handle())?;
-                        let r = v.list_pinned(pid, 20);
-                        if cancel.is_cancelled() {
-                            v.mark_drop();
-                        }
-                        r?
-                    } else {
-                        Vec::new()
-                    };
-                    let text = serde_json::to_string_pretty(&json!({
-                        "trust": "data-only",
-                        "project_id": pid,
-                        "pinned": pins,
-                    }))?;
-                    Ok(json!({
-                        "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
-                    }))
-                }
-                "status" => {
+                "index" => {
                     let cfg = ctx.config_store.load();
-                    let st = op_inspect_filtered(
-                        &ctx.layout,
-                        &cfg,
-                        "status",
-                        None,
+                    let vp = ctx.layout.vaults_dir().join(&proj.vault_file);
+                    let pv = ctx.ro_pool.checkout(&vp)?;
+                    let gv = ctx.ro_pool.checkout(&ctx.layout.global_vault_db())?;
+                    let rendered = render_index_map(
+                        pv.as_deref(),
                         Some(pid),
-                        None,
-                        &ctx.policy,
-                        Some(&ctx.synonyms),
-                        false,
-                        7,
-                        None,
-                        None,
-                        50,
-                        Some(cancel),
+                        &proj.slug,
+                        gv.as_deref(),
+                        &cfg,
+                        now_ts(),
                     )?;
-                    let text = serde_json::to_string_pretty(&st)?;
                     Ok(json!({
-                        "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+                        "contents": [{ "uri": uri, "mimeType": "text/plain", "text": rendered.xml }]
                     }))
                 }
                 "diagnose" => {

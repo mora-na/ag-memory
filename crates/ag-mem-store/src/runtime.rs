@@ -6,11 +6,11 @@ use crate::schema::{
     OpenProfile,
 };
 use crate::vault::map_sqlite_err;
-use ag_mem_types::{
-    AppError, AppResult, ErrorCode, PendingCmdRecord, PendingSurfacedItem, ProjectRecord,
-    ProjectRootRecord, SessionSeenRecord, TuningPolicyRecord,
-};
 pub use ag_mem_types::GcStateRecord;
+use ag_mem_types::{
+    AppError, AppResult, ErrorCode, PendingCmdRecord, ProjectRecord, ProjectRootRecord,
+    SessionSeenRecord,
+};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,6 @@ pub struct RuntimeStore {
     path: PathBuf,
 }
 
-/// Thread-reentrant, cross-thread-exclusive RAII lease guard backed by `coord_leases`.
 pub struct CoordLeaseGuard<'a> {
     runtime: &'a RuntimeStore,
     lease_name: String,
@@ -118,7 +117,7 @@ impl RuntimeStore {
         &self.path
     }
 
-    // === runtime_meta KV API (replaces legacy gc_state global/notice pseudo-keys) ===
+    // === runtime_meta KV API ===
     pub fn get_meta(&self, key: &str) -> AppResult<Option<String>> {
         self.conn
             .query_row(
@@ -152,23 +151,41 @@ impl RuntimeStore {
         self.set_meta(key, &value.to_string())
     }
 
-    /// Upsert project + `project_roots` binding without clobbering a live primary checkout with a linked worktree.
+    /// 4-tier zero-split lookup for a workspace context:
+    /// 1. `project_roots.root_path == ctx.root_path`
+    /// 2. `projects.canonical_remote_hash == ctx.canonical_remote_hash` (non-empty)
+    /// 3. `projects.project_id == ctx.project_id`
+    pub fn find_existing_project_for_ctx(
+        &self,
+        ctx: &WorkspaceContext,
+    ) -> AppResult<Option<ProjectRecord>> {
+        if let Some(p) = self.get_project_by_root(&ctx.root_path)? {
+            return Ok(Some(p));
+        }
+        if !ctx.canonical_remote_hash.is_empty() {
+            if let Some(p) = self.get_project_by_canonical_remote(&ctx.canonical_remote_hash)? {
+                return Ok(Some(p));
+            }
+        }
+        self.get_project_by_id(&ctx.project_id)
+    }
+
+    /// Upsert project + `project_roots` binding using 4-tier zero-split resolution so moving a repo
+    /// or switching SSH<->HTTPS never creates a split Vault.
     pub fn upsert_project(&self, ctx: &WorkspaceContext, now: i64) -> AppResult<ProjectRecord> {
+        let mut target_pid = ctx.project_id.clone();
         self.conn
             .execute_batch("BEGIN IMMEDIATE;")
             .map_err(|e| map_sqlite_err("upsert_proj_begin", e))?;
         let res = (|| -> AppResult<()> {
-            let existing: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT root_path FROM projects WHERE project_id = ?1",
-                    [&ctx.project_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| map_sqlite_err("upsert_proj_lookup", e))?;
+            // 4-tier lookup inside write transaction
+            let matched = self.find_existing_project_for_ctx(ctx)?;
+            if let Some(ref existing) = matched {
+                target_pid = existing.project_id.clone();
+            }
 
-            let should_update_root = match existing {
+            let existing_root: Option<String> = matched.as_ref().map(|p| p.root_path.clone());
+            let should_update_root = match existing_root {
                 None => true,
                 Some(ref prev_root) => {
                     if prev_root == &ctx.root_path || !Path::new(prev_root).exists() {
@@ -192,20 +209,22 @@ impl RuntimeStore {
             self.conn
                 .execute(
                     "INSERT INTO projects(
-                        project_id, slug, root_path, remote_hash, default_branch,
+                        project_id, slug, root_path, remote_hash, canonical_remote_hash, default_branch,
                         vault_file, pending_wal_count, oldest_pending_ts, last_seen_at, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?7)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?8)
                     ON CONFLICT(project_id) DO UPDATE SET
                         slug = excluded.slug,
-                        root_path = CASE WHEN ?8 = 1 THEN excluded.root_path ELSE projects.root_path END,
+                        root_path = CASE WHEN ?9 = 1 THEN excluded.root_path ELSE projects.root_path END,
                         remote_hash = CASE WHEN excluded.remote_hash != '' THEN excluded.remote_hash ELSE projects.remote_hash END,
+                        canonical_remote_hash = CASE WHEN excluded.canonical_remote_hash != '' THEN excluded.canonical_remote_hash ELSE projects.canonical_remote_hash END,
                         default_branch = excluded.default_branch,
                         last_seen_at = excluded.last_seen_at",
                     params![
-                        ctx.project_id,
+                        target_pid,
                         ctx.slug,
                         ctx.root_path,
                         ctx.remote_hash,
+                        ctx.canonical_remote_hash,
                         ctx.default_branch,
                         ctx.vault_file,
                         now,
@@ -224,7 +243,7 @@ impl RuntimeStore {
                         last_seen_at = excluded.last_seen_at",
                     params![
                         ctx.root_path,
-                        ctx.project_id,
+                        target_pid,
                         if ctx.is_worktree { 1i64 } else { 0i64 },
                         now,
                     ],
@@ -244,7 +263,7 @@ impl RuntimeStore {
             }
         }
 
-        self.get_project_by_id(&ctx.project_id)?.ok_or_else(|| {
+        self.get_project_by_id(&target_pid)?.ok_or_else(|| {
             AppError::coded(ErrorCode::IndexIntegrityError, "project upsert missing")
         })
     }
@@ -252,8 +271,9 @@ impl RuntimeStore {
     pub fn get_project_by_id(&self, project_id: &str) -> AppResult<Option<ProjectRecord>> {
         self.conn
             .query_row(
-                "SELECT project_id, slug, root_path, remote_hash, default_branch, vault_file,
-                        pending_wal_count, oldest_pending_ts, last_seen_at, created_at
+                "SELECT project_id, slug, root_path, remote_hash, canonical_remote_hash,
+                        default_branch, vault_file, pending_wal_count, oldest_pending_ts,
+                        last_seen_at, created_at
                  FROM projects WHERE project_id = ?1",
                 [project_id],
                 row_to_project,
@@ -262,13 +282,34 @@ impl RuntimeStore {
             .map_err(|e| map_sqlite_err("get_project_by_id", e))
     }
 
-    /// Resolve project via `project_roots JOIN projects`, falling back to `projects.root_path`.
+    pub fn get_project_by_canonical_remote(
+        &self,
+        canon_hash: &str,
+    ) -> AppResult<Option<ProjectRecord>> {
+        if canon_hash.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT project_id, slug, root_path, remote_hash, canonical_remote_hash,
+                        default_branch, vault_file, pending_wal_count, oldest_pending_ts,
+                        last_seen_at, created_at
+                 FROM projects WHERE canonical_remote_hash = ?1
+                 ORDER BY last_seen_at DESC LIMIT 1",
+                [canon_hash],
+                row_to_project,
+            )
+            .optional()
+            .map_err(|e| map_sqlite_err("get_project_by_canon_remote", e))
+    }
+
     pub fn get_project_by_root(&self, root_path: &str) -> AppResult<Option<ProjectRecord>> {
         let joined = self
             .conn
             .query_row(
-                "SELECT p.project_id, p.slug, p.root_path, p.remote_hash, p.default_branch, p.vault_file,
-                        p.pending_wal_count, p.oldest_pending_ts, p.last_seen_at, p.created_at
+                "SELECT p.project_id, p.slug, p.root_path, p.remote_hash, p.canonical_remote_hash,
+                        p.default_branch, p.vault_file, p.pending_wal_count, p.oldest_pending_ts,
+                        p.last_seen_at, p.created_at
                  FROM project_roots pr
                  JOIN projects p ON p.project_id = pr.project_id
                  WHERE pr.root_path = ?1",
@@ -282,14 +323,23 @@ impl RuntimeStore {
         }
         self.conn
             .query_row(
-                "SELECT project_id, slug, root_path, remote_hash, default_branch, vault_file,
-                        pending_wal_count, oldest_pending_ts, last_seen_at, created_at
+                "SELECT project_id, slug, root_path, remote_hash, canonical_remote_hash,
+                        default_branch, vault_file, pending_wal_count, oldest_pending_ts,
+                        last_seen_at, created_at
                  FROM projects WHERE root_path = ?1",
                 [root_path],
                 row_to_project,
             )
             .optional()
             .map_err(|e| map_sqlite_err("get_project_by_root", e))
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> AppResult<usize> {
+        let n = self
+            .conn
+            .execute("DELETE FROM projects WHERE project_id = ?1", [project_id])
+            .map_err(|e| map_sqlite_err("delete_project", e))?;
+        Ok(n)
     }
 
     pub fn list_project_roots(&self, project_id: &str) -> AppResult<Vec<ProjectRootRecord>> {
@@ -319,8 +369,6 @@ impl RuntimeStore {
         Ok(out)
     }
 
-    /// Find a readable live root for `project_id` ordered by `(is_worktree ASC, last_seen_at DESC)`.
-    /// When `allow_promote == true` and the chosen root differs from `projects.root_path`, updates primary root.
     pub fn resolve_live_root(
         &self,
         project_id: &str,
@@ -374,7 +422,6 @@ impl RuntimeStore {
         }
         let mut deleted = 0usize;
         for (rp, pid) in to_del {
-            // Keep at least the current projects.root_path row if no other root exists
             let is_primary: bool = self
                 .conn
                 .query_row(
@@ -408,8 +455,9 @@ impl RuntimeStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT project_id, slug, root_path, remote_hash, default_branch, vault_file,
-                        pending_wal_count, oldest_pending_ts, last_seen_at, created_at
+                "SELECT project_id, slug, root_path, remote_hash, canonical_remote_hash,
+                        default_branch, vault_file, pending_wal_count, oldest_pending_ts,
+                        last_seen_at, created_at
                  FROM projects ORDER BY last_seen_at DESC",
             )
             .map_err(|e| map_sqlite_err("list_projects_prep", e))?;
@@ -441,22 +489,108 @@ impl RuntimeStore {
         Ok(())
     }
 
+    // === session_seen (v9 slimmed: 3-Zone Index Map + /compact 4-signal + Zone-3 prefetch tracking) ===
     pub fn get_session_seen(&self, conv_hash: &str) -> AppResult<Option<SessionSeenRecord>> {
         self.conn
             .query_row(
-                "SELECT conv_hash, project_id, is_isolated_gate, isolation_state, pins_injected,
-                        pins_checked, has_file_edits,
-                        surfaced_ids_json, adopted_ids_json, last_surfaced_at, user_why,
-                        user_why_seq, flushed_why_seq, last_failed_cats_json, last_query_hash,
-                        last_topic_tokens, last_search_inv, last_inject_inv, recall_inject_count,
-                        transcript_inode, transcript_offset, updated_at,
-                        next_surfaced_seq, pending_surfaced_json, last_recall_trace_id
+                "SELECT conv_hash, project_id, is_isolated_gate, isolation_state, has_file_edits,
+                        user_why, user_why_seq, flushed_why_seq, last_failed_cats_json,
+                        transcript_inode, transcript_offset,
+                        session_turn_seq, last_user_input_hash,
+                        last_index_epoch, last_critical_epoch, last_index_hash,
+                        last_index_turn, last_index_step, last_index_ts,
+                        last_initial_steps, needs_index_reinject,
+                        queried_paths_json, last_conclusion_hash, conclusion_emit_count,
+                        updated_at
                  FROM session_seen WHERE conv_hash = ?1",
                 [conv_hash],
                 row_to_session_seen,
             )
             .optional()
             .map_err(|e| map_sqlite_err("get_session_seen", e))
+    }
+
+    pub fn upsert_session_seen(&self, s: &SessionSeenRecord) -> AppResult<()> {
+        let failed_json = serde_json::to_string(&s.last_failed_cats)?;
+        let queried_json = serde_json::to_string(&s.queried_paths)?;
+        self.conn
+            .execute(
+                "INSERT INTO session_seen(
+                    conv_hash, project_id, is_isolated_gate, isolation_state, has_file_edits,
+                    user_why, user_why_seq, flushed_why_seq, last_failed_cats_json,
+                    transcript_inode, transcript_offset,
+                    session_turn_seq, last_user_input_hash,
+                    last_index_epoch, last_critical_epoch, last_index_hash,
+                    last_index_turn, last_index_step, last_index_ts,
+                    last_initial_steps, needs_index_reinject,
+                    queried_paths_json, last_conclusion_hash, conclusion_emit_count,
+                    updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9,
+                    ?10, ?11,
+                    ?12, ?13,
+                    ?14, ?15, ?16,
+                    ?17, ?18, ?19,
+                    ?20, ?21,
+                    ?22, ?23, ?24,
+                    ?25
+                 )
+                 ON CONFLICT(conv_hash) DO UPDATE SET
+                    project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE session_seen.project_id END,
+                    is_isolated_gate = excluded.is_isolated_gate,
+                    isolation_state = excluded.isolation_state,
+                    has_file_edits = MAX(session_seen.has_file_edits, excluded.has_file_edits),
+                    user_why = CASE WHEN excluded.user_why != '' THEN excluded.user_why ELSE session_seen.user_why END,
+                    user_why_seq = MAX(session_seen.user_why_seq, excluded.user_why_seq),
+                    flushed_why_seq = MAX(session_seen.flushed_why_seq, excluded.flushed_why_seq),
+                    last_failed_cats_json = excluded.last_failed_cats_json,
+                    transcript_inode = excluded.transcript_inode,
+                    transcript_offset = excluded.transcript_offset,
+                    session_turn_seq = excluded.session_turn_seq,
+                    last_user_input_hash = excluded.last_user_input_hash,
+                    last_index_epoch = excluded.last_index_epoch,
+                    last_critical_epoch = excluded.last_critical_epoch,
+                    last_index_hash = excluded.last_index_hash,
+                    last_index_turn = excluded.last_index_turn,
+                    last_index_step = excluded.last_index_step,
+                    last_index_ts = excluded.last_index_ts,
+                    last_initial_steps = excluded.last_initial_steps,
+                    needs_index_reinject = excluded.needs_index_reinject,
+                    queried_paths_json = excluded.queried_paths_json,
+                    last_conclusion_hash = excluded.last_conclusion_hash,
+                    conclusion_emit_count = excluded.conclusion_emit_count,
+                    updated_at = excluded.updated_at",
+                params![
+                    s.conv_hash,
+                    s.project_id,
+                    i64::from(s.is_isolated_gate),
+                    s.isolation_state,
+                    i64::from(s.has_file_edits),
+                    s.user_why,
+                    s.user_why_seq,
+                    s.flushed_why_seq,
+                    failed_json,
+                    s.transcript_inode,
+                    s.transcript_offset,
+                    s.session_turn_seq,
+                    s.last_user_input_hash,
+                    s.last_index_epoch,
+                    s.last_critical_epoch,
+                    s.last_index_hash,
+                    s.last_index_turn,
+                    s.last_index_step,
+                    s.last_index_ts,
+                    s.last_initial_steps,
+                    i64::from(s.needs_index_reinject),
+                    queried_json,
+                    s.last_conclusion_hash,
+                    s.conclusion_emit_count,
+                    s.updated_at,
+                ],
+            )
+            .map_err(|e| map_sqlite_err("upsert_session_seen", e))?;
+        Ok(())
     }
 
     pub fn get_session_has_file_edits(&self, conv_hash: &str) -> AppResult<bool> {
@@ -486,23 +620,6 @@ impl RuntimeStore {
         Ok(())
     }
 
-    pub fn mark_session_pins_checked(&self, conv_hash: &str, injected: bool, now: i64) -> AppResult<()> {
-        let inj = i64::from(injected);
-        self.conn
-            .execute(
-                "INSERT INTO session_seen(conv_hash, isolation_state, pins_injected, pins_checked, updated_at)
-                 VALUES (?1, 'root', ?2, 1, ?3)
-                 ON CONFLICT(conv_hash) DO UPDATE SET
-                    isolation_state = 'root',
-                    pins_injected = MAX(session_seen.pins_injected, excluded.pins_injected),
-                    pins_checked = 1,
-                    updated_at = excluded.updated_at",
-                params![conv_hash, inj, now],
-            )
-            .map_err(|e| map_sqlite_err("mark_session_pins_checked", e))?;
-        Ok(())
-    }
-
     pub fn mark_session_isolated(&self, conv_hash: &str, state: &str, now: i64) -> AppResult<()> {
         self.conn
             .execute(
@@ -518,296 +635,79 @@ impl RuntimeStore {
         Ok(())
     }
 
-    pub fn mark_session_pins_injected(&self, conv_hash: &str, now: i64) -> AppResult<()> {
-        self.mark_session_pins_checked(conv_hash, true, now)
-    }
-
-    /// Atomic `BEGIN IMMEDIATE` read-modify-write for `PreInvocation` recall state:
-    /// decouples the 60-item `surfaced_ids_json` dedup ring from the monotonic
-    /// `pending_surfaced_json` flush queue (hard cap 128), preventing truncation-induced drift.
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_session_recall_atomic(
-        &self,
-        conv_hash: &str,
-        project_id: &str,
-        newly_surfaced: &[(String, String)], // (memory_id, target_project_id_or___global__)
-        newly_staging_ids: &[String],
-        trace_id: &str,
-        user_why: &str,
-        query_hash: &str,
-        new_topic_tokens: &[String],
-        inv_num: i64,
-        did_inject: bool,
-        now: i64,
-    ) -> AppResult<()> {
-        const DEDUP_RING_CAP: usize = 60;
-        const PENDING_QUEUE_CAP: usize = 128;
-
-        let topic_json = if new_topic_tokens.is_empty() {
-            String::new()
-        } else {
-            serde_json::to_string(new_topic_tokens)?
-        };
-
-        self.conn
-            .execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|e| map_sqlite_err("upsert_recall_begin", e))?;
-        let res = (|| -> AppResult<()> {
-            let existing: Option<(String, i64, String, String)> = self
-                .conn
-                .query_row(
-                    "SELECT surfaced_ids_json, next_surfaced_seq, pending_surfaced_json, last_recall_trace_id
-                     FROM session_seen WHERE conv_hash = ?1",
-                    [conv_hash],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_err(|e| map_sqlite_err("upsert_recall_read", e))?;
-
-            let (mut surfaced, mut next_seq, mut pending, prev_trace_id) = match existing {
-                Some((sj, ns, pj, tid)) => (
-                    serde_json::from_str::<Vec<String>>(&sj).unwrap_or_default(),
-                    ns.max(1),
-                    serde_json::from_str::<Vec<PendingSurfacedItem>>(&pj).unwrap_or_default(),
-                    tid,
-                ),
-                None => (Vec::new(), 1i64, Vec::new(), String::new()),
-            };
-
-            if did_inject {
-                for (mid, target_pid) in newly_surfaced {
-                    if !surfaced.contains(mid) {
-                        surfaced.push(mid.clone());
-                    }
-                    if mid.starts_with("M-") {
-                        pending.push(PendingSurfacedItem {
-                            seq: next_seq,
-                            project_id: target_pid.clone(),
-                            memory_id: mid.clone(),
-                            trace_id: trace_id.to_string(),
-                            ts: now,
-                        });
-                        next_seq += 1;
-                    }
-                }
-                for sid in newly_staging_ids {
-                    if !surfaced.contains(sid) {
-                        surfaced.push(sid.clone());
-                    }
-                }
-                if surfaced.len() > DEDUP_RING_CAP {
-                    let start = surfaced.len() - DEDUP_RING_CAP;
-                    surfaced = surfaced.split_off(start);
-                }
-                if pending.len() > PENDING_QUEUE_CAP {
-                    let start = pending.len() - PENDING_QUEUE_CAP;
-                    pending = pending.split_off(start);
-                }
-            }
-
-            let surfaced_json = serde_json::to_string(&surfaced)?;
-            let pending_json = serde_json::to_string(&pending)?;
-            let effective_trace_id = if did_inject && !trace_id.is_empty() {
-                trace_id.to_string()
-            } else {
-                prev_trace_id
-            };
-            let inject_inv = if did_inject { inv_num } else { -1 };
-            let inject_inc = if did_inject { 1i64 } else { 0i64 };
-            let surf_ts = if did_inject { now } else { 0 };
-
-            self.conn
-                .execute(
-                    "INSERT INTO session_seen(
-                        conv_hash, project_id, is_isolated_gate, isolation_state, surfaced_ids_json, last_surfaced_at,
-                        next_surfaced_seq, pending_surfaced_json, last_recall_trace_id,
-                        user_why, user_why_seq, flushed_why_seq, last_query_hash, last_topic_tokens,
-                        last_search_inv, last_inject_inv, recall_inject_count, updated_at
-                    ) VALUES (
-                        ?1, ?2, 0, 'root', ?3, ?4,
-                        ?5, ?6, ?7,
-                        ?8, CASE WHEN ?8 != '' THEN 1 ELSE 0 END, 0, ?9,
-                        CASE WHEN ?10 != '' THEN ?10 ELSE '[]' END,
-                        ?11, ?12, ?13, ?14
-                    )
-                    ON CONFLICT(conv_hash) DO UPDATE SET
-                        project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE session_seen.project_id END,
-                        isolation_state = CASE WHEN session_seen.is_isolated_gate = 0 THEN 'root' ELSE session_seen.isolation_state END,
-                        surfaced_ids_json = CASE WHEN ?15 = 1 THEN excluded.surfaced_ids_json ELSE session_seen.surfaced_ids_json END,
-                        last_surfaced_at = CASE WHEN ?15 = 1 THEN ?14 ELSE session_seen.last_surfaced_at END,
-                        next_surfaced_seq = CASE WHEN ?15 = 1 THEN excluded.next_surfaced_seq ELSE session_seen.next_surfaced_seq END,
-                        pending_surfaced_json = CASE WHEN ?15 = 1 THEN excluded.pending_surfaced_json ELSE session_seen.pending_surfaced_json END,
-                        last_recall_trace_id = CASE WHEN ?15 = 1 AND excluded.last_recall_trace_id != '' THEN excluded.last_recall_trace_id ELSE session_seen.last_recall_trace_id END,
-                        user_why = CASE WHEN ?8 != '' AND ?8 != session_seen.user_why THEN ?8 ELSE session_seen.user_why END,
-                        user_why_seq = CASE WHEN ?8 != '' AND ?8 != session_seen.user_why THEN session_seen.user_why_seq + 1 ELSE session_seen.user_why_seq END,
-                        last_query_hash = CASE WHEN ?9 != '' THEN ?9 ELSE session_seen.last_query_hash END,
-                        last_topic_tokens = CASE WHEN ?10 != '' THEN ?10 ELSE session_seen.last_topic_tokens END,
-                        last_search_inv = MAX(session_seen.last_search_inv, ?11),
-                        last_inject_inv = CASE WHEN ?13 = 1 THEN ?11 ELSE session_seen.last_inject_inv END,
-                        recall_inject_count = session_seen.recall_inject_count + ?13,
-                        updated_at = ?14",
-                    params![
-                        conv_hash,
-                        project_id,
-                        surfaced_json,
-                        surf_ts,
-                        next_seq,
-                        pending_json,
-                        effective_trace_id,
-                        user_why,
-                        query_hash,
-                        topic_json,
-                        inv_num,
-                        inject_inv,
-                        inject_inc,
-                        now,
-                        if did_inject { 1i64 } else { 0i64 },
-                    ],
-                )
-                .map_err(|e| map_sqlite_err("upsert_recall_write", e))?;
-            Ok(())
-        })();
-
-        match res {
-            Ok(()) => self
-                .conn
-                .execute_batch("COMMIT;")
-                .map_err(|e| map_sqlite_err("upsert_recall_commit", e)),
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(e)
-            }
-        }
-    }
-
-    /// Backwards-compatible convenience wrapper (used by existing unit tests).
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_session_recall(
-        &self,
-        conv_hash: &str,
-        project_id: &str,
-        surfaced_ids: &[String],
-        did_surface_now: bool,
-        user_why: &str,
-        query_hash: &str,
-        new_topic_tokens: &[String],
-        inv_num: i64,
-        did_inject: bool,
-        now: i64,
-    ) -> AppResult<()> {
-        let formal: Vec<(String, String)> = surfaced_ids
-            .iter()
-            .filter(|id| id.starts_with("M-"))
-            .map(|id| (id.clone(), project_id.to_string()))
-            .collect();
-        let staging: Vec<String> = surfaced_ids
-            .iter()
-            .filter(|id| !id.starts_with("M-"))
-            .cloned()
-            .collect();
-        self.upsert_session_recall_atomic(
-            conv_hash,
-            project_id,
-            &formal,
-            &staging,
-            "",
-            user_why,
-            query_hash,
-            new_topic_tokens,
-            inv_num,
-            did_inject || did_surface_now,
-            now,
-        )
-    }
-
-    pub fn list_sessions_with_pending_surfaced(
-        &self,
-        limit: usize,
-    ) -> AppResult<Vec<(String, Vec<PendingSurfacedItem>)>> {
-        let mut stmt = self
-            .conn()
-            .prepare(
-                "SELECT conv_hash, pending_surfaced_json FROM session_seen
-                 WHERE pending_surfaced_json != '[]' AND pending_surfaced_json != ''
-                 LIMIT ?1",
-            )
-            .map_err(|e| map_sqlite_err("list_pend_surf_prep", e))?;
-        let rows = stmt
-            .query_map([limit.clamp(1, 500) as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| map_sqlite_err("list_pend_surf_q", e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (ch, json) = r.map_err(|e| map_sqlite_err("list_pend_surf_row", e))?;
-            let items: Vec<PendingSurfacedItem> = serde_json::from_str(&json).unwrap_or_default();
-            if !items.is_empty() {
-                out.push((ch, items));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Atomic `BEGIN IMMEDIATE` diff-remove of flushed `seq`s from `pending_surfaced_json`.
-    /// Concurrent `PreInvocation` appends with higher `seq` are strictly preserved.
-    pub fn ack_pending_surfaced_seqs(
-        &self,
-        conv_hash: &str,
-        flushed_seqs: &[i64],
-        now: i64,
-    ) -> AppResult<()> {
-        if flushed_seqs.is_empty() {
+    pub fn record_session_user_why(&self, conv_hash: &str, user_why: &str, now: i64) -> AppResult<()> {
+        if user_why.trim().is_empty() {
             return Ok(());
         }
-        let flushed_set: HashSet<i64> = flushed_seqs.iter().copied().collect();
+        self.conn
+            .execute(
+                "INSERT INTO session_seen(conv_hash, user_why, user_why_seq, updated_at)
+                 VALUES (?1, ?2, 1, ?3)
+                 ON CONFLICT(conv_hash) DO UPDATE SET
+                    user_why = CASE WHEN ?2 != session_seen.user_why THEN ?2 ELSE session_seen.user_why END,
+                    user_why_seq = CASE WHEN ?2 != session_seen.user_why THEN session_seen.user_why_seq + 1 ELSE session_seen.user_why_seq END,
+                    updated_at = ?3",
+                params![conv_hash, user_why, now],
+            )
+            .map_err(|e| map_sqlite_err("record_session_user_why", e))?;
+        Ok(())
+    }
+
+    pub fn merge_queried_paths(&self, conv_hash: &str, new_paths: &[String], now: i64) -> AppResult<()> {
+        if new_paths.is_empty() {
+            return Ok(());
+        }
         self.conn
             .execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|e| map_sqlite_err("ack_surf_begin", e))?;
+            .map_err(|e| map_sqlite_err("merge_qpaths_begin", e))?;
         let res = (|| -> AppResult<()> {
-            let cur_json: Option<String> = self
+            let existing: Option<String> = self
                 .conn
                 .query_row(
-                    "SELECT pending_surfaced_json FROM session_seen WHERE conv_hash = ?1",
+                    "SELECT queried_paths_json FROM session_seen WHERE conv_hash = ?1",
                     [conv_hash],
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(|e| map_sqlite_err("ack_surf_read", e))?;
-            let Some(json) = cur_json else {
-                return Ok(());
-            };
-            let items: Vec<PendingSurfacedItem> = serde_json::from_str(&json).unwrap_or_default();
-            let remaining: Vec<PendingSurfacedItem> = items
+                .map_err(|e| map_sqlite_err("merge_qpaths_read", e))?;
+            let mut set: HashSet<String> = existing
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default()
                 .into_iter()
-                .filter(|it| !flushed_set.contains(&it.seq))
                 .collect();
-            let new_json = serde_json::to_string(&remaining)?;
+            for p in new_paths {
+                let t = p.trim();
+                if !t.is_empty() {
+                    set.insert(t.to_string());
+                }
+            }
+            let mut merged: Vec<String> = set.into_iter().collect();
+            merged.sort();
+            merged.truncate(128);
+            let json = serde_json::to_string(&merged)?;
             self.conn
                 .execute(
-                    "UPDATE session_seen SET pending_surfaced_json = ?1, updated_at = MAX(updated_at, ?2) WHERE conv_hash = ?3",
-                    params![new_json, now, conv_hash],
+                    "INSERT INTO session_seen(conv_hash, queried_paths_json, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(conv_hash) DO UPDATE SET
+                        queried_paths_json = excluded.queried_paths_json,
+                        updated_at = excluded.updated_at",
+                    params![conv_hash, json, now],
                 )
-                .map_err(|e| map_sqlite_err("ack_surf_upd", e))?;
+                .map_err(|e| map_sqlite_err("merge_qpaths_write", e))?;
             Ok(())
         })();
         match res {
             Ok(()) => self
                 .conn
                 .execute_batch("COMMIT;")
-                .map_err(|e| map_sqlite_err("ack_surf_commit", e)),
+                .map_err(|e| map_sqlite_err("merge_qpaths_commit", e)),
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK;");
                 Err(e)
             }
         }
-    }
-
-    pub fn count_pending_surfaced_total(&self) -> AppResult<usize> {
-        let mut total = 0usize;
-        for (_, items) in self.list_sessions_with_pending_surfaced(500)? {
-            total += items.len();
-        }
-        Ok(total)
     }
 
     pub fn peek_pending_user_why(&self, conv_hash: &str) -> AppResult<Option<(String, i64)>> {
@@ -840,66 +740,6 @@ impl RuntimeStore {
             )
             .map_err(|e| map_sqlite_err("ack_user_why_flushed", e))?;
         Ok(())
-    }
-
-    /// Atomic `BEGIN IMMEDIATE` union merge of `adopted_ids` (zero concurrent overwrite).
-    pub fn merge_adopted_ids(
-        &self,
-        conv_hash: &str,
-        new_ids: &[String],
-        now: i64,
-    ) -> AppResult<()> {
-        if new_ids.is_empty() {
-            return Ok(());
-        }
-        self.conn
-            .execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|e| map_sqlite_err("merge_adopt_begin", e))?;
-        let res = (|| -> AppResult<()> {
-            let existing_json: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT adopted_ids_json FROM session_seen WHERE conv_hash = ?1",
-                    [conv_hash],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| map_sqlite_err("merge_adopt_read", e))?;
-            let mut set: HashSet<String> = existing_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            for id in new_ids {
-                set.insert(id.clone());
-            }
-            let mut merged: Vec<String> = set.into_iter().collect();
-            merged.sort();
-            merged.truncate(60);
-            let json = serde_json::to_string(&merged)?;
-            self.conn
-                .execute(
-                    "INSERT INTO session_seen(conv_hash, adopted_ids_json, updated_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(conv_hash) DO UPDATE SET
-                        adopted_ids_json = excluded.adopted_ids_json,
-                        updated_at = excluded.updated_at",
-                    params![conv_hash, json, now],
-                )
-                .map_err(|e| map_sqlite_err("merge_adopt_write", e))?;
-            Ok(())
-        })();
-        match res {
-            Ok(()) => self
-                .conn
-                .execute_batch("COMMIT;")
-                .map_err(|e| map_sqlite_err("merge_adopt_commit", e)),
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(e)
-            }
-        }
     }
 
     pub fn update_transcript_cursor(
@@ -943,7 +783,7 @@ impl RuntimeStore {
         Ok(())
     }
 
-    // === pending_cmds (4-state FSM: pending | backgrounded | acked | expired) ===
+    // === pending_cmds ===
     #[allow(clippy::too_many_arguments)]
     pub fn insert_pending_cmd(
         &self,
@@ -1005,9 +845,8 @@ impl RuntimeStore {
         &self,
         cmd_key: &str,
         task_id: &str,
-        now: i64,
+        _now: i64,
     ) -> AppResult<()> {
-        let _ = now;
         self.conn
             .execute(
                 "UPDATE pending_cmds
@@ -1098,7 +937,7 @@ impl RuntimeStore {
         Ok(())
     }
 
-    // === coord_leases (thread-reentrant + cross-thread-exclusive + PID-reuse safe) ===
+    // === coord_leases ===
     pub fn try_acquire_coord_lease_guard(
         &self,
         lease_name: &str,
@@ -1232,7 +1071,7 @@ impl RuntimeStore {
         Ok(())
     }
 
-    // === gc_state (Schema v8: real projects FK, sweep absorbed, pseudo-keys moved to runtime_meta) ===
+    // === gc_state ===
     pub fn get_gc_state(&self, project_id: &str) -> AppResult<GcStateRecord> {
         let row = self
             .conn
@@ -1240,7 +1079,8 @@ impl RuntimeStore {
                 "SELECT project_id, last_gc_at, last_sweep_at, last_sweep_outcome,
                         fail_count, next_retry_at, last_outcome,
                         dispatch_state, dispatch_conv_id, dispatched_at,
-                        dispatch_pending_before, dispatch_committed_before, updated_at
+                        dispatch_pending_before, dispatch_committed_before,
+                        dispatch_reason, dispatch_work_digest, updated_at
                  FROM gc_state WHERE project_id = ?1",
                 [project_id],
                 row_to_gc_state,
@@ -1261,7 +1101,8 @@ impl RuntimeStore {
                 "SELECT project_id, last_gc_at, last_sweep_at, last_sweep_outcome,
                         fail_count, next_retry_at, last_outcome,
                         dispatch_state, dispatch_conv_id, dispatched_at,
-                        dispatch_pending_before, dispatch_committed_before, updated_at
+                        dispatch_pending_before, dispatch_committed_before,
+                        dispatch_reason, dispatch_work_digest, updated_at
                  FROM gc_state WHERE dispatch_state = 'dispatched'",
             )
             .map_err(|e| map_sqlite_err("list_dispatched_prep", e))?;
@@ -1288,8 +1129,9 @@ impl RuntimeStore {
                     project_id, last_gc_at, last_sweep_at, last_sweep_outcome,
                     fail_count, next_retry_at, last_outcome,
                     dispatch_state, dispatch_conv_id, dispatched_at,
-                    dispatch_pending_before, dispatch_committed_before, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                    dispatch_pending_before, dispatch_committed_before,
+                    dispatch_reason, dispatch_work_digest, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                 ON CONFLICT(project_id) DO UPDATE SET
                     last_gc_at = excluded.last_gc_at,
                     last_sweep_at = excluded.last_sweep_at,
@@ -1302,6 +1144,8 @@ impl RuntimeStore {
                     dispatched_at = excluded.dispatched_at,
                     dispatch_pending_before = excluded.dispatch_pending_before,
                     dispatch_committed_before = excluded.dispatch_committed_before,
+                    dispatch_reason = excluded.dispatch_reason,
+                    dispatch_work_digest = excluded.dispatch_work_digest,
                     updated_at = excluded.updated_at",
                 params![
                     st.project_id,
@@ -1316,122 +1160,12 @@ impl RuntimeStore {
                     st.dispatched_at,
                     st.dispatch_pending_before,
                     st.dispatch_committed_before,
+                    st.dispatch_reason,
+                    st.dispatch_work_digest,
                     st.updated_at,
                 ],
             )
             .map_err(|e| map_sqlite_err("save_gc_state", e))?;
-        Ok(())
-    }
-
-    // === tuning_policies (7-State Optimizer FSM) ===
-    pub fn get_tuning_policy(&self, scope_id: &str) -> AppResult<Option<TuningPolicyRecord>> {
-        self.conn
-            .query_row(
-                "SELECT scope_id, state, active_lane, active_version, active_params_json,
-                        candidate_version, candidate_key, candidate_params_json, previous_params_json,
-                        locked_keys_json, profile_json, canary_traffic_pct, canary_started_at,
-                        canary_traces, control_traces, baseline_objective, candidate_objective,
-                        cooldown_until, rollback_count, consecutive_rollbacks,
-                        last_proposal_reason, last_transition_reason, updated_at
-                 FROM tuning_policies WHERE scope_id = ?1",
-                [scope_id],
-                row_to_tuning_policy,
-            )
-            .optional()
-            .map_err(|e| map_sqlite_err("get_tuning_policy", e))
-    }
-
-    pub fn list_tuning_policies(&self) -> AppResult<Vec<TuningPolicyRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT scope_id, state, active_lane, active_version, active_params_json,
-                        candidate_version, candidate_key, candidate_params_json, previous_params_json,
-                        locked_keys_json, profile_json, canary_traffic_pct, canary_started_at,
-                        canary_traces, control_traces, baseline_objective, candidate_objective,
-                        cooldown_until, rollback_count, consecutive_rollbacks,
-                        last_proposal_reason, last_transition_reason, updated_at
-                 FROM tuning_policies ORDER BY updated_at DESC",
-            )
-            .map_err(|e| map_sqlite_err("list_tuning_prep", e))?;
-        let rows = stmt
-            .query_map([], row_to_tuning_policy)
-            .map_err(|e| map_sqlite_err("list_tuning_q", e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| map_sqlite_err("list_tuning_row", e))?);
-        }
-        Ok(out)
-    }
-
-    pub fn save_tuning_policy(&self, p: &TuningPolicyRecord) -> AppResult<()> {
-        self.conn
-            .execute(
-                "INSERT INTO tuning_policies(
-                    scope_id, state, active_lane, active_version, active_params_json,
-                    candidate_version, candidate_key, candidate_params_json, previous_params_json,
-                    locked_keys_json, profile_json, canary_traffic_pct, canary_started_at,
-                    canary_traces, control_traces, baseline_objective, candidate_objective,
-                    cooldown_until, rollback_count, consecutive_rollbacks,
-                    last_proposal_reason, last_transition_reason, updated_at
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9,
-                    ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20,
-                    ?21, ?22, ?23
-                )
-                ON CONFLICT(scope_id) DO UPDATE SET
-                    state = excluded.state,
-                    active_lane = excluded.active_lane,
-                    active_version = excluded.active_version,
-                    active_params_json = excluded.active_params_json,
-                    candidate_version = excluded.candidate_version,
-                    candidate_key = excluded.candidate_key,
-                    candidate_params_json = excluded.candidate_params_json,
-                    previous_params_json = excluded.previous_params_json,
-                    locked_keys_json = excluded.locked_keys_json,
-                    profile_json = excluded.profile_json,
-                    canary_traffic_pct = excluded.canary_traffic_pct,
-                    canary_started_at = excluded.canary_started_at,
-                    canary_traces = excluded.canary_traces,
-                    control_traces = excluded.control_traces,
-                    baseline_objective = excluded.baseline_objective,
-                    candidate_objective = excluded.candidate_objective,
-                    cooldown_until = excluded.cooldown_until,
-                    rollback_count = excluded.rollback_count,
-                    consecutive_rollbacks = excluded.consecutive_rollbacks,
-                    last_proposal_reason = excluded.last_proposal_reason,
-                    last_transition_reason = excluded.last_transition_reason,
-                    updated_at = excluded.updated_at",
-                params![
-                    p.scope_id,
-                    p.state,
-                    p.active_lane,
-                    p.active_version.max(0),
-                    p.active_params_json,
-                    p.candidate_version.max(0),
-                    p.candidate_key,
-                    p.candidate_params_json,
-                    p.previous_params_json,
-                    p.locked_keys_json,
-                    p.profile_json,
-                    p.canary_traffic_pct.clamp(5, 50),
-                    p.canary_started_at,
-                    p.canary_traces.max(0),
-                    p.control_traces.max(0),
-                    p.baseline_objective,
-                    p.candidate_objective,
-                    p.cooldown_until,
-                    p.rollback_count.max(0),
-                    p.consecutive_rollbacks.max(0),
-                    p.last_proposal_reason,
-                    p.last_transition_reason,
-                    p.updated_at,
-                ],
-            )
-            .map_err(|e| map_sqlite_err("save_tuning_policy", e))?;
         Ok(())
     }
 
@@ -1463,12 +1197,13 @@ fn row_to_project(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecord> {
         slug: r.get(1)?,
         root_path: r.get(2)?,
         remote_hash: r.get(3)?,
-        default_branch: r.get(4)?,
-        vault_file: r.get(5)?,
-        pending_wal_count: r.get(6)?,
-        oldest_pending_ts: r.get(7)?,
-        last_seen_at: r.get(8)?,
-        created_at: r.get(9)?,
+        canonical_remote_hash: r.get(4)?,
+        default_branch: r.get(5)?,
+        vault_file: r.get(6)?,
+        pending_wal_count: r.get(7)?,
+        oldest_pending_ts: r.get(8)?,
+        last_seen_at: r.get(9)?,
+        created_at: r.get(10)?,
     })
 }
 
@@ -1486,70 +1221,41 @@ fn row_to_gc_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<GcStateRecord> {
         dispatched_at: r.get(9)?,
         dispatch_pending_before: r.get(10)?,
         dispatch_committed_before: r.get(11)?,
-        updated_at: r.get(12)?,
-    })
-}
-
-fn row_to_tuning_policy(r: &rusqlite::Row<'_>) -> rusqlite::Result<TuningPolicyRecord> {
-    Ok(TuningPolicyRecord {
-        scope_id: r.get(0)?,
-        state: r.get(1)?,
-        active_lane: r.get(2)?,
-        active_version: r.get(3)?,
-        active_params_json: r.get(4)?,
-        candidate_version: r.get(5)?,
-        candidate_key: r.get(6)?,
-        candidate_params_json: r.get(7)?,
-        previous_params_json: r.get(8)?,
-        locked_keys_json: r.get(9)?,
-        profile_json: r.get(10)?,
-        canary_traffic_pct: r.get(11)?,
-        canary_started_at: r.get(12)?,
-        canary_traces: r.get(13)?,
-        control_traces: r.get(14)?,
-        baseline_objective: r.get(15)?,
-        candidate_objective: r.get(16)?,
-        cooldown_until: r.get(17)?,
-        rollback_count: r.get(18)?,
-        consecutive_rollbacks: r.get(19)?,
-        last_proposal_reason: r.get(20)?,
-        last_transition_reason: r.get(21)?,
-        updated_at: r.get(22)?,
+        dispatch_reason: r.get(12)?,
+        dispatch_work_digest: r.get(13)?,
+        updated_at: r.get(14)?,
     })
 }
 
 fn row_to_session_seen(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSeenRecord> {
-    let surf_json: String = r.get(7)?;
-    let adopt_json: String = r.get(8)?;
-    let failed_json: String = r.get(13)?;
-    let topic_json: String = r.get(15)?;
-    let pending_surf_json: String = r.get(23)?;
+    let failed_json: String = r.get(8)?;
+    let queried_json: String = r.get(21)?;
     Ok(SessionSeenRecord {
         conv_hash: r.get(0)?,
         project_id: r.get(1)?,
         is_isolated_gate: r.get::<_, i64>(2)? != 0,
         isolation_state: r.get(3)?,
-        pins_injected: r.get::<_, i64>(4)? != 0,
-        pins_checked: r.get::<_, i64>(5)? != 0,
-        has_file_edits: r.get::<_, i64>(6)? != 0,
-        surfaced_ids: serde_json::from_str(&surf_json).unwrap_or_default(),
-        adopted_ids: serde_json::from_str(&adopt_json).unwrap_or_default(),
-        last_surfaced_at: r.get(9)?,
-        next_surfaced_seq: r.get::<_, i64>(22)?.max(1),
-        pending_surfaced: serde_json::from_str(&pending_surf_json).unwrap_or_default(),
-        last_recall_trace_id: r.get(24)?,
-        user_why: r.get(10)?,
-        user_why_seq: r.get(11)?,
-        flushed_why_seq: r.get(12)?,
+        has_file_edits: r.get::<_, i64>(4)? != 0,
+        user_why: r.get(5)?,
+        user_why_seq: r.get(6)?,
+        flushed_why_seq: r.get(7)?,
         last_failed_cats: serde_json::from_str(&failed_json).unwrap_or_default(),
-        last_query_hash: r.get(14)?,
-        last_topic_tokens: serde_json::from_str(&topic_json).unwrap_or_default(),
-        last_search_inv: r.get(16)?,
-        last_inject_inv: r.get(17)?,
-        recall_inject_count: r.get(18)?,
-        transcript_inode: r.get(19)?,
-        transcript_offset: r.get(20)?,
-        updated_at: r.get(21)?,
+        transcript_inode: r.get(9)?,
+        transcript_offset: r.get(10)?,
+        session_turn_seq: r.get(11)?,
+        last_user_input_hash: r.get(12)?,
+        last_index_epoch: r.get(13)?,
+        last_critical_epoch: r.get(14)?,
+        last_index_hash: r.get(15)?,
+        last_index_turn: r.get(16)?,
+        last_index_step: r.get(17)?,
+        last_index_ts: r.get(18)?,
+        last_initial_steps: r.get(19)?,
+        needs_index_reinject: r.get::<_, i64>(20)? != 0,
+        queried_paths: serde_json::from_str(&queried_json).unwrap_or_default(),
+        last_conclusion_hash: r.get(22)?,
+        conclusion_emit_count: r.get(23)?,
+        updated_at: r.get(24)?,
     })
 }
 

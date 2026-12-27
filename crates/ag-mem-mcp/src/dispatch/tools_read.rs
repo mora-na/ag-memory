@@ -1,16 +1,13 @@
 use super::{check_project_allowed, CancelToken, DispatchTelemetryMeta, McpContext};
 use ag_mem_engine::{
     op_get_ro, op_inspect_filtered, resolve_target, search_staging_scoped_with_paths,
-    search_vault_with_trace, SearchOptions,
+    search_vault_with_diagnostics, SearchOptions,
 };
-use ag_mem_store::TelemetryStore;
 use ag_mem_types::{
-    now_ts, sha256_hex, AppError, AppResult, Config, ErrorCode, MemoryKind, MemoryLayer,
-    PreGateCandidate, QueryMode, RecallOutcomeRecord, RecallTraceRecord, Scope,
-    GLOBAL_PROJECT_ID, GLOBAL_SLUG,
+    now_ts, AppError, AppResult, Config, ErrorCode, MemoryKind, MemoryStatus, Scope,
+    ToolMetricRecord, GLOBAL_PROJECT_ID, GLOBAL_SLUG,
 };
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::str::FromStr;
 
 pub(super) fn tool_search(
@@ -34,6 +31,14 @@ pub(super) fn tool_search(
         .get("include_staging")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let include_cold = args
+        .get("include_cold")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let module_scope = args
+        .get("module_scope")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -64,11 +69,6 @@ pub(super) fn tool_search(
                 .collect()
         })
         .unwrap_or_default();
-    let layer = args
-        .get("layer")
-        .and_then(Value::as_str)
-        .map(|s| MemoryLayer::from_str(s).map_err(AppError::invalid))
-        .transpose()?;
     let now = now_ts();
     let since_ts = args.get("since_ts").and_then(Value::as_i64).or_else(|| {
         args.get("since_days")
@@ -115,10 +115,10 @@ pub(super) fn tool_search(
             cancel.attach_handle(pv.get_interrupt_handle())?;
             let opts = SearchOptions {
                 query: query.clone(),
-                mode: QueryMode::PrecisionQuery,
                 paths: paths.clone(),
+                module_scope: module_scope.clone(),
                 kinds: kinds.clone(),
-                layer,
+                include_cold,
                 since_ts,
                 before_ts,
                 sort_by: sort_by.clone(),
@@ -129,15 +129,7 @@ pub(super) fn tool_search(
                 project_slug: slug.clone(),
                 enable_typo_fallback: true,
             };
-            let sres = search_vault_with_trace(
-                &pv,
-                &pid,
-                &opts,
-                cfg,
-                Some(&ctx.synonyms),
-                Some(pv.learned_vocab()),
-                now,
-            );
+            let sres = search_vault_with_diagnostics(&pv, &pid, &opts, cfg, Some(&ctx.synonyms), now);
             let st_res = if sres.is_ok() && include_staging && !query.trim().is_empty() {
                 search_staging_scoped_with_paths(
                     &pv,
@@ -166,10 +158,10 @@ pub(super) fn tool_search(
             cancel.attach_handle(gv.get_interrupt_handle())?;
             let g_opts = SearchOptions {
                 query: query.clone(),
-                mode: QueryMode::PrecisionQuery,
                 paths,
+                module_scope: None,
                 kinds,
-                layer,
+                include_cold,
                 since_ts,
                 before_ts,
                 sort_by: sort_by.clone(),
@@ -180,15 +172,8 @@ pub(super) fn tool_search(
                 project_slug: GLOBAL_SLUG.to_string(),
                 enable_typo_fallback: true,
             };
-            let gres = search_vault_with_trace(
-                &gv,
-                GLOBAL_PROJECT_ID,
-                &g_opts,
-                cfg,
-                Some(&ctx.synonyms),
-                Some(gv.learned_vocab()),
-                now,
-            );
+            let gres =
+                search_vault_with_diagnostics(&gv, GLOBAL_PROJECT_ID, &g_opts, cfg, Some(&ctx.synonyms), now);
             if cancel.is_cancelled() {
                 gv.mark_drop();
             }
@@ -211,48 +196,43 @@ pub(super) fn tool_search(
     }
     hits.truncate(limit);
 
-    let hit_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
     if resolved_pid.is_empty() {
         resolved_pid = GLOBAL_PROJECT_ID.to_string();
         resolved_slug = GLOBAL_SLUG.to_string();
     }
-    ctx.recent_searches.record(&resolved_pid, now, hit_ids.clone());
-    let trace_id = format!("M-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let conv_hash = args
-        .get("_meta")
-        .and_then(|m| m.get("conversationId"))
-        .and_then(Value::as_str)
-        .map(ag_mem_types::conv_hash)
-        .unwrap_or_default();
-    ctx.telemetry.log_recall_trace(&RecallTraceRecord {
-        trace_id: trace_id.clone(),
+    let cold_hits = hits
+        .iter()
+        .filter(|h| h.status == MemoryStatus::ColdArchived)
+        .count();
+
+    ctx.telemetry.log_tool_metric(&ToolMetricRecord {
         ts: now,
-        source: "mcp_search".to_string(),
         project_id: resolved_pid.clone(),
         slug: resolved_slug.clone(),
-        conv_hash,
-        query_hash: sha256_hex(query.trim().as_bytes()).chars().take(24).collect(),
-        query_len_chars: query.chars().count() as i64,
-        candidate_count: hits.len() as i64,
-        injected_count: hits.len() as i64,
-        staging_injected_count: staging.len() as i64,
-        top_score: hits.first().map_or(0.0, |h| h.score),
-        top_cov: hits.first().map_or(0.0, |h| h.coverage),
-        top_dom_w: hits.first().map_or(0.0, |h| h.domain_weight),
-        gate_outcome: if hits.is_empty() && staging.is_empty() {
-            "mcp_empty".to_string()
-        } else {
-            "mcp_hits".to_string()
-        },
-        injected_ids_json: serde_json::to_string(&hit_ids).unwrap_or_else(|_| "[]".to_string()),
-        pre_gate_top_json: "[]".to_string(),
-        arm: "control".to_string(),
-        ..RecallTraceRecord::default()
+        metric_type: "mcp_search".to_string(),
+        detail_json: json!({
+            "hit_count": hits.len(),
+            "staging_count": staging.len(),
+            "cold_hits": cold_hits,
+            "module_scope": module_scope,
+        })
+        .to_string(),
+        ..ToolMetricRecord::default()
     });
+    if cold_hits > 0 {
+        ctx.telemetry.log_tool_metric(&ToolMetricRecord {
+            ts: now,
+            project_id: resolved_pid.clone(),
+            slug: resolved_slug.clone(),
+            metric_type: "cold_hit".to_string(),
+            detail_json: json!({ "count": cold_hits }).to_string(),
+            ..ToolMetricRecord::default()
+        });
+    }
+
     meta.project_id = resolved_pid;
     meta.slug = resolved_slug;
     meta.hit_count = hits.len();
-    meta.trace_id = Some(trace_id);
     meta.outcome = if hits.is_empty() { "mcp_empty" } else { "mcp_hits" }.to_string();
 
     Ok(json!({
@@ -286,12 +266,12 @@ pub(super) fn tool_get(
             .unwrap_or("project"),
     )
     .map_err(AppError::invalid)?;
-    let (mut pv_opt, root_path) = if scope == Scope::Project
+    let (mut pv_opt, root_path, resolved_pid) = if scope == Scope::Project
         && (args.get("workspace_path").is_some() || args.get("project_id").is_some())
     {
         let ws = args.get("workspace_path").and_then(Value::as_str);
         let pid_arg = args.get("project_id").and_then(Value::as_str);
-        let (_, wctx, vp, _) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
+        let (_, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
         let rp = wctx
             .as_ref()
             .map(|c| c.root_path.clone())
@@ -306,9 +286,9 @@ pub(super) fn tool_get(
         } else {
             None
         };
-        (pv, rp)
+        (pv, rp, pid)
     } else {
-        (None, String::new())
+        (None, String::new(), GLOBAL_PROJECT_ID.to_string())
     };
 
     let mut gv_opt = if ctx.layout.global_vault_db().exists() {
@@ -338,191 +318,21 @@ pub(super) fn tool_get(
     }
     let (mut val, hit_targets) = res?;
     let now = now_ts();
-    let resolved_pid = if scope == Scope::Global {
-        GLOBAL_PROJECT_ID.to_string()
-    } else if let Some(p) = args.get("project_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        p.to_string()
-    } else if !root_path.is_empty() {
-        resolve_target(&ctx.layout, Some(&root_path), None, Scope::Project, false)
-            .map(|(_, _, _, pid)| pid)
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
     meta.project_id = resolved_pid.clone();
     meta.hit_count = hit_targets.len();
 
     if !hit_targets.is_empty() {
         ctx.hit_buffer.record(hit_targets.clone(), now);
         ctx.hit_buffer.overlay_get_json(&mut val, &hit_targets);
-        attribute_mcp_get_outcomes(ctx, &resolved_pid, args, &val, &hit_targets, now);
+        ctx.telemetry.log_tool_metric(&ToolMetricRecord {
+            ts: now,
+            project_id: resolved_pid,
+            metric_type: "mcp_get".to_string(),
+            detail_json: json!({ "count": hit_targets.len() }).to_string(),
+            ..ToolMetricRecord::default()
+        });
     }
     Ok(val)
-}
-
-/// Two-Tier production-ready attribution (zero dependency on `conversation_id`):
-/// - Tier 1: explicit `_meta.conversationId` exact match if host supplies it.
-/// - Tier 2: 300s `recall_traces` lookup (cross-project for `__global__`) + 120s
-///   `RecentMcpSearchCache` + multi-tab ambiguity guard (`>=2` concurrent sessions -> `trace_id=""`).
-fn memory_created_after(get_val: &Value, memory_id: &str, ts: i64) -> bool {
-    get_val
-        .get("memories")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|m| m.get("id").and_then(Value::as_str) == Some(memory_id))
-        })
-        .and_then(|m| m.get("created_at").and_then(Value::as_i64))
-        .is_some_and(|created_at| created_at > ts)
-}
-
-fn attribute_mcp_get_outcomes(
-    ctx: &McpContext,
-    project_id: &str,
-    args: &Value,
-    get_val: &Value,
-    hit_targets: &[(std::path::PathBuf, String)],
-    now: i64,
-) {
-    let explicit_conv = args
-        .get("_meta")
-        .and_then(|m| m.get("conversationId"))
-        .and_then(Value::as_str)
-        .map(ag_mem_types::conv_hash);
-
-    let Ok(Some(tel_ro)) = TelemetryStore::open_ro(&ctx.layout.telemetry_db()) else {
-        return;
-    };
-    let since_300 = now - 300;
-    let is_global_scope = project_id == GLOBAL_PROJECT_ID || project_id.is_empty();
-    let traces = tel_ro
-        .query_recent_hook_traces(
-            if is_global_scope { None } else { Some(project_id) },
-            since_300,
-            64,
-        )
-        .unwrap_or_default();
-
-    for (_, mid) in hit_targets {
-        if !mid.starts_with("M-") {
-            continue;
-        }
-        let scoped_traces: Vec<_> = if let Some(ref ch) = explicit_conv {
-            traces.iter().filter(|t| &t.conv_hash == ch).collect()
-        } else {
-            traces.iter().collect()
-        };
-        let active_convs: HashSet<&str> = scoped_traces
-            .iter()
-            .filter(|t| !t.conv_hash.is_empty())
-            .map(|t| t.conv_hash.as_str())
-            .collect();
-
-        // Check unique injected match -> `mcp_get_click`
-        let inj_matches: Vec<_> = scoped_traces
-            .iter()
-            .filter(|t| {
-                let inj: Vec<String> =
-                    serde_json::from_str(&t.injected_ids_json).unwrap_or_default();
-                inj.iter().any(|id| id == mid)
-            })
-            .collect();
-
-        if !inj_matches.is_empty() {
-            let distinct_convs: HashSet<&str> = inj_matches
-                .iter()
-                .filter(|t| !t.conv_hash.is_empty())
-                .map(|t| t.conv_hash.as_str())
-                .collect();
-            if distinct_convs.len() == 1 || (distinct_convs.is_empty() && inj_matches.len() == 1) {
-                let t = inj_matches[0];
-                ctx.telemetry.log_recall_outcome(&RecallOutcomeRecord {
-                    ts: now,
-                    trace_id: t.trace_id.clone(),
-                    project_id: t.project_id.clone(),
-                    memory_id: mid.clone(),
-                    conv_hash: t.conv_hash.clone(),
-                    outcome_type: "mcp_get_click".to_string(),
-                    root_cause: "none".to_string(),
-                    latency_to_outcome_sec: (now - t.ts).max(0),
-                    weight: 1.0,
-                    details_json: "{}".to_string(),
-                    ..RecallOutcomeRecord::default()
-                });
-            } else if distinct_convs.len() >= 2 {
-                ctx.telemetry.log_recall_outcome(&RecallOutcomeRecord {
-                    ts: now,
-                    trace_id: String::new(),
-                    project_id: project_id.to_string(),
-                    memory_id: mid.clone(),
-                    conv_hash: String::new(),
-                    outcome_type: "mcp_get_click".to_string(),
-                    root_cause: "none".to_string(),
-                    latency_to_outcome_sec: 0,
-                    weight: 0.0,
-                    details_json: json!({ "ambiguous_concurrent_sessions": distinct_convs.len() })
-                        .to_string(),
-                    ..RecallOutcomeRecord::default()
-                });
-            }
-            continue;
-        }
-
-        // Check rescue_search via 120s RecentMcpSearchCache
-        let from_recent_search = ctx.recent_searches.contains_recent(project_id, mid, now)
-            || ctx
-                .recent_searches
-                .contains_recent(GLOBAL_PROJECT_ID, mid, now);
-        if from_recent_search {
-            if active_convs.len() == 1 {
-                if let Some(t) = scoped_traces.first() {
-                    let pre_cands: Vec<PreGateCandidate> =
-                        serde_json::from_str(&t.pre_gate_top_json).unwrap_or_default();
-                    let in_pre_gate = pre_cands.iter().any(|c| &c.id == mid);
-                    let root_cause = if in_pre_gate
-                        || matches!(
-                            t.gate_outcome.as_str(),
-                            "skipped_cooldown" | "skipped_same_topic" | "skipped_max_injections"
-                        ) {
-                        "gate_filtered"
-                    } else if memory_created_after(get_val, mid, t.ts) {
-                        "corpus_missing_or_stale"
-                    } else {
-                        "lexical_or_vocab_gap"
-                    };
-                    ctx.telemetry.log_recall_outcome(&RecallOutcomeRecord {
-                        ts: now,
-                        trace_id: t.trace_id.clone(),
-                        project_id: t.project_id.clone(),
-                        memory_id: mid.clone(),
-                        conv_hash: t.conv_hash.clone(),
-                        outcome_type: "rescue_search".to_string(),
-                        root_cause: root_cause.to_string(),
-                        latency_to_outcome_sec: (now - t.ts).max(0),
-                        weight: 1.0,
-                        details_json: "{}".to_string(),
-                        ..RecallOutcomeRecord::default()
-                    });
-                }
-            } else if active_convs.len() >= 2 {
-                // Multi-tab ambiguity guard: record with EMPTY trace_id so optimizer strictly excludes it
-                ctx.telemetry.log_recall_outcome(&RecallOutcomeRecord {
-                    ts: now,
-                    trace_id: String::new(),
-                    project_id: project_id.to_string(),
-                    memory_id: mid.clone(),
-                    conv_hash: String::new(),
-                    outcome_type: "rescue_search".to_string(),
-                    root_cause: "none".to_string(),
-                    latency_to_outcome_sec: 0,
-                    weight: 0.0,
-                    details_json: json!({ "ambiguous_concurrent_sessions": active_convs.len() })
-                        .to_string(),
-                    ..RecallOutcomeRecord::default()
-                });
-            }
-        }
-    }
 }
 
 pub(super) fn tool_inspect(

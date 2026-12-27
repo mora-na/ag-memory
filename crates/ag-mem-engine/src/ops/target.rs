@@ -1,5 +1,6 @@
 use ag_mem_store::{
-    ctx_from_project_record, normalize_rel_path, resolve_workspace, RuntimeStore, WorkspaceContext,
+    ctx_from_project_record, normalize_rel_path, resolve_workspace_with_mode, ResolveMode,
+    RuntimeStore, WorkspaceContext,
 };
 use ag_mem_text::{contains_secret, is_secret_path, tokenize_query};
 use ag_mem_types::{
@@ -8,13 +9,33 @@ use ag_mem_types::{
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-/// Resolve target scope & workspace context from `(workspace_path, project_id, scope)`.
+/// Resolve target scope & workspace context with `ResolveMode::ExplicitMcp`.
 pub fn resolve_target(
     layout: &DataLayout,
     workspace_path: Option<&str>,
     project_id: Option<&str>,
     scope: Scope,
     create_project_if_missing: bool,
+) -> AppResult<(Scope, Option<WorkspaceContext>, PathBuf, String)> {
+    resolve_target_with_mode(
+        layout,
+        workspace_path,
+        project_id,
+        scope,
+        create_project_if_missing,
+        ResolveMode::ExplicitMcp,
+    )
+}
+
+/// Resolve target scope & workspace context enforcing `ProjectRootQualificationGate`
+/// and 4-tier `canonical_remote_hash` lookup (fixing split-vault creation).
+pub fn resolve_target_with_mode(
+    layout: &DataLayout,
+    workspace_path: Option<&str>,
+    project_id: Option<&str>,
+    scope: Scope,
+    create_project_if_missing: bool,
+    mode: ResolveMode,
 ) -> AppResult<(Scope, Option<WorkspaceContext>, PathBuf, String)> {
     if scope == Scope::Global {
         return Ok((
@@ -60,10 +81,10 @@ pub fn resolve_target(
             )
         })?;
 
-    let ctx = resolve_workspace(ws, Some(ws)).ok_or_else(|| {
+    let ctx = resolve_workspace_with_mode(ws, Some(ws), mode)?.ok_or_else(|| {
         AppError::coded(
-            ErrorCode::MissingScope,
-            format!("unable to resolve valid workspace: {ws}"),
+            ErrorCode::NonProjectWorkspace,
+            format!("workspace is not a qualified project root: {ws}"),
         )
     })?;
 
@@ -72,12 +93,13 @@ pub fn resolve_target(
         let rt = RuntimeStore::open_rw(&layout.runtime_db())?;
         let proj = rt.upsert_project(&ctx, now)?;
         let vf = proj.vault_file.clone();
-        (ctx, vf)
+        let mut c = ctx;
+        c.project_id = proj.project_id;
+        c.slug = proj.slug;
+        c.vault_file = vf.clone();
+        (c, vf)
     } else if let Some(rt) = RuntimeStore::open_ro(&layout.runtime_db())? {
-        if let Some(proj) = rt.get_project_by_id(&ctx.project_id)? {
-            let vf = proj.vault_file.clone();
-            (ctx, vf)
-        } else if let Some(proj) = rt.get_project_by_root(&ctx.root_path)? {
+        if let Some(proj) = rt.find_existing_project_for_ctx(&ctx)? {
             let vf = proj.vault_file.clone();
             let mut c = ctx;
             c.project_id = proj.project_id;

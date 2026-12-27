@@ -3,16 +3,174 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveMode {
+    AutoHook,
+    ExplicitMcp,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceContext {
     pub project_id: String,
     pub slug: String,
     pub root_path: String,
     pub remote_hash: String,
+    pub canonical_remote_hash: String,
     pub branch: String,
     pub default_branch: String,
     pub vault_file: String,
     pub is_worktree: bool,
+}
+
+const PROJECT_MANIFESTS: &[&str] = &[
+    ".ag-memory-root",
+    "Cargo.toml",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "package.json",
+    "pnpm-workspace.yaml",
+    "pyproject.toml",
+    "go.mod",
+    "Makefile",
+    "CMakeLists.txt",
+    "composer.json",
+    "Gemfile",
+    "deno.json",
+    "flake.nix",
+];
+
+/// Normalize a Git remote URL (SCP or URI style) into canonical `host[:port]/org/repo` form.
+/// Returns `None` for local paths or `file://` URLs.
+pub fn normalize_git_remote_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("file://")
+    {
+        return None;
+    }
+
+    let (scheme, rest) = if let Some((sc, r)) = s.split_once("://") {
+        (Some(sc.to_ascii_lowercase()), r)
+    } else if let Some((user_host, path)) = s.split_once(':') {
+        // SCP-style: [user@]host:org/repo[.git]
+        if user_host.contains('/') || user_host.is_empty() || path.is_empty() {
+            return None;
+        }
+        let host = user_host
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(user_host)
+            .to_ascii_lowercase();
+        let path_norm = normalize_remote_path(&host, path);
+        if host.is_empty() || path_norm.is_empty() {
+            return None;
+        }
+        return Some(format!("{host}/{path_norm}"));
+    } else {
+        return None;
+    };
+
+    if matches!(scheme.as_deref(), Some("file")) {
+        return None;
+    }
+
+    let (authority, path_part) = rest.split_once('/')?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let (host_raw, port_opt) = if let Some((h, p)) = host_port.rsplit_once(':') {
+        if p.chars().all(|c| c.is_ascii_digit()) {
+            (h, Some(p))
+        } else {
+            (host_port, None)
+        }
+    } else {
+        (host_port, None)
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let keep_port = match (scheme.as_deref(), port_opt) {
+        (Some("https"), Some("443"))
+        | (Some("http"), Some("80"))
+        | (Some("ssh"), Some("22"))
+        | (Some("git"), Some("9418")) => None,
+        (_, p) => p,
+    };
+    let path_norm = normalize_remote_path(&host, path_part);
+    if path_norm.is_empty() {
+        return None;
+    }
+    if let Some(port) = keep_port {
+        Some(format!("{host}:{port}/{path_norm}"))
+    } else {
+        Some(format!("{host}/{path_norm}"))
+    }
+}
+
+fn normalize_remote_path(host_lower: &str, raw_path: &str) -> String {
+    let mut p = raw_path.trim().trim_matches('/').to_string();
+    if p.len() >= 4 && p[p.len() - 4..].eq_ignore_ascii_case(".git") {
+        p.truncate(p.len() - 4);
+    }
+    p = p.trim_matches('/').to_string();
+    if matches!(
+        host_lower,
+        "github.com" | "gitlab.com" | "gitee.com" | "bitbucket.org" | "dev.azure.com"
+    ) {
+        p = p.to_ascii_lowercase();
+    }
+    p
+}
+
+pub fn canonical_remote_hash_from_url(raw: &str) -> String {
+    normalize_git_remote_url(raw)
+        .map(|canon| sha256_hex(canon.as_bytes()).chars().take(16).collect())
+        .unwrap_or_default()
+}
+
+/// Returns true if `dir` looks like a container parent directory (no `.git`, no `.ag-memory-root`,
+/// and >= 2 immediate subdirectories containing `.git`).
+pub fn is_container_parent_dir(dir: &Path) -> bool {
+    if dir.join(".git").exists() || dir.join(".ag-memory-root").exists() {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut git_children = 0usize;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() && p.join(".git").exists() {
+            git_children += 1;
+            if git_children >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if `dir` has an explicit non-git project manifest marker.
+pub fn has_project_manifest(dir: &Path) -> bool {
+    PROJECT_MANIFESTS.iter().any(|m| dir.join(m).exists())
+}
+
+/// Read `canonical_remote_hash` directly from a project root's `.git/config` (pure FS).
+pub fn read_canonical_remote_hash_for_root(root_path: &str) -> String {
+    let p = Path::new(root_path);
+    let Some((_, _, _, _, canon_hash, _, _)) = resolve_git_meta(p) else {
+        return String::new();
+    };
+    canon_hash
 }
 
 /// Fail-closed workspace restriction policy.
@@ -515,14 +673,15 @@ fn read_default_branch_fast(common_dir: &Path, gitconfig: Option<&str>) -> Strin
     "main".to_string()
 }
 
-fn resolve_git_meta(real_probe: &Path) -> Option<(PathBuf, PathBuf, String, String, String, bool)> {
+fn resolve_git_meta(
+    real_probe: &Path,
+) -> Option<(PathBuf, PathBuf, String, String, String, String, bool)> {
     let (top, dot_git, is_bare) = find_git_entry(real_probe)?;
     let dirs = resolve_git_dir_pure_fs(&top, &dot_git, is_bare)?;
     let real_top = std::fs::canonicalize(&top).unwrap_or(top);
     let real_common = std::fs::canonicalize(&dirs.common_dir).unwrap_or(dirs.common_dir.clone());
     // Compute identity_root:
     // - Normal & linked worktrees whose common_dir ends in `.git` -> common_dir.parent()
-    //   (100% compatible with existing v5 main checkout `project_id`, shared across all linked worktrees!)
     // - Bare repos -> common_dir
     let identity_root = if !is_bare
         && real_common
@@ -549,18 +708,37 @@ fn resolve_git_meta(real_probe: &Path) -> Option<(PathBuf, PathBuf, String, Stri
     } else {
         sha256_hex(remote.as_bytes()).chars().take(16).collect()
     };
+    let canon_hash = canonical_remote_hash_from_url(&remote);
     let def_br = read_default_branch_fast(&dirs.common_dir, gitconfig.as_deref());
-    Some((real_top, identity_root, br, rhash, def_br, dirs.is_worktree))
+    Some((
+        real_top,
+        identity_root,
+        br,
+        rhash,
+        canon_hash,
+        def_br,
+        dirs.is_worktree,
+    ))
 }
 
-pub fn resolve_workspace(target_path: &str, fallback_ws: Option<&str>) -> Option<WorkspaceContext> {
+/// Resolve workspace enforcing `ProjectRootQualificationGate`.
+/// - `AutoHook`: returns `Ok(None)` for unqualified/empty/container dirs (degrade to global-only).
+/// - `ExplicitMcp`: returns `Err(ErrorCode::NonProjectWorkspace)` for unqualified/empty/container dirs.
+pub fn resolve_workspace_with_mode(
+    target_path: &str,
+    fallback_ws: Option<&str>,
+    mode: ResolveMode,
+) -> AppResult<Option<WorkspaceContext>> {
     let raw = if !target_path.trim().is_empty() {
         target_path.trim()
     } else {
-        fallback_ws?.trim()
+        match fallback_ws {
+            Some(fb) => fb.trim(),
+            None => return Ok(None),
+        }
     };
     if raw.is_empty() {
-        return None;
+        return Ok(None);
     }
     let p = {
         let cand = Path::new(raw);
@@ -579,40 +757,66 @@ pub fn resolve_workspace(target_path: &str, fallback_ws: Option<&str>) -> Option
     } else if p.exists() {
         &p
     } else {
-        let fb = fallback_ws?;
+        let Some(fb) = fallback_ws else {
+            return Ok(None);
+        };
         let fbp = Path::new(fb);
         if fbp.exists() {
             fbp
         } else {
-            return None;
+            return Ok(None);
         }
     };
 
-    let real_probe = std::fs::canonicalize(probe).ok()?;
+    let Ok(real_probe) = std::fs::canonicalize(probe) else {
+        return Ok(None);
+    };
     if is_excluded_workspace(&real_probe) {
-        return None;
+        return Ok(None);
     }
 
-    let (root_path, identity_root, branch, remote_hash, default_branch, is_worktree) =
-        if let Some(meta) = resolve_git_meta(&real_probe) {
-            meta
-        } else {
-            let chosen_root = fallback_ws
-                .and_then(|fb| std::fs::canonicalize(fb).ok())
-                .filter(|fb_real| !is_excluded_workspace(fb_real) && real_probe.starts_with(fb_real))
-                .unwrap_or(real_probe);
-            (
-                chosen_root.clone(),
-                chosen_root,
-                "*".to_string(),
-                String::new(),
-                "main".to_string(),
-                false,
-            )
-        };
+    let (
+        root_path,
+        identity_root,
+        branch,
+        remote_hash,
+        canonical_remote_hash,
+        default_branch,
+        is_worktree,
+    ) = if let Some(meta) = resolve_git_meta(&real_probe) {
+        meta
+    } else {
+        let chosen_root = fallback_ws
+            .and_then(|fb| std::fs::canonicalize(fb).ok())
+            .filter(|fb_real| !is_excluded_workspace(fb_real) && real_probe.starts_with(fb_real))
+            .unwrap_or(real_probe);
+        // ProjectRootQualificationGate: non-git dirs MUST have an explicit project manifest
+        // and MUST NOT be a container parent dir holding >= 2 git repos.
+        if is_container_parent_dir(&chosen_root) || !has_project_manifest(&chosen_root) {
+            return match mode {
+                ResolveMode::AutoHook => Ok(None),
+                ResolveMode::ExplicitMcp => Err(AppError::coded(
+                    ErrorCode::NonProjectWorkspace,
+                    format!(
+                        "directory is not a qualified project root (no .git or project manifest): {}. Use scope='global' or run `ag-memory init-project`.",
+                        chosen_root.display()
+                    ),
+                )),
+            };
+        }
+        (
+            chosen_root.clone(),
+            chosen_root,
+            "*".to_string(),
+            String::new(),
+            String::new(),
+            "main".to_string(),
+            false,
+        )
+    };
 
     if is_excluded_workspace(&root_path) {
-        return None;
+        return Ok(None);
     }
 
     let root_str = root_path.to_string_lossy().to_string();
@@ -623,24 +827,32 @@ pub fn resolve_workspace(target_path: &str, fallback_ws: Option<&str>) -> Option
         .unwrap_or_else(|| "project".to_string());
     let clean_slug = sanitize_slug(&raw_slug);
 
-    let seed = if !remote_hash.is_empty() {
-        format!("remote:{remote_hash}:{id_root_str}")
+    // Path-independent v9 project_id when canonical remote exists!
+    let seed = if !canonical_remote_hash.is_empty() {
+        format!("remote_v9:{canonical_remote_hash}")
     } else {
-        format!("path:{id_root_str}")
+        format!("path_v9:{id_root_str}")
     };
     let project_id: String = sha256_hex(seed.as_bytes()).chars().take(16).collect();
     let vault_file = DataLayout::project_vault_filename(&clean_slug, &project_id);
 
-    Some(WorkspaceContext {
+    Ok(Some(WorkspaceContext {
         project_id,
         slug: clean_slug,
         root_path: root_str,
         remote_hash,
+        canonical_remote_hash,
         branch,
         default_branch,
         vault_file,
         is_worktree,
-    })
+    }))
+}
+
+pub fn resolve_workspace(target_path: &str, fallback_ws: Option<&str>) -> Option<WorkspaceContext> {
+    resolve_workspace_with_mode(target_path, fallback_ws, ResolveMode::AutoHook)
+        .ok()
+        .flatten()
 }
 
 fn canonicalize_or_normalize(p: &Path) -> PathBuf {
@@ -926,83 +1138,161 @@ fn strip_html_comments(text: &str) -> String {
     out
 }
 
-pub fn compute_verified_binding(root_path: &str, paths: &[String]) -> String {
-    if root_path.is_empty() || paths.is_empty() {
-        return String::new();
-    }
-    let root = Path::new(root_path);
-    let mut parts: Vec<String> = Vec::new();
-    let mut sorted_paths: Vec<&String> = paths.iter().collect();
-    sorted_paths.sort();
-    sorted_paths.dedup();
-    for rel in sorted_paths.into_iter().take(16) {
-        let Some(full) = resolve_contained_path(root, rel) else {
-            parts.push(format!("{rel}:outside"));
-            continue;
-        };
-        if full.is_file() {
-            if let Ok(bytes) = std::fs::read(&full) {
-                let h_input = if bytes.len() <= 512 * 1024 {
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
-                        let ext = full
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        strip_comments_by_ext(&ext, text).into_bytes()
-                    } else {
-                        bytes
-                    }
-                } else {
-                    bytes
-                };
-                let h: String = sha256_hex(&h_input).chars().take(16).collect();
-                parts.push(format!("{rel}:{h}"));
-            }
-        } else if full.is_dir() {
-            let mut entries: Vec<String> = Vec::new();
-            if let Ok(rd) = std::fs::read_dir(&full) {
-                for ent in rd.flatten() {
-                    let name = ent.file_name().to_string_lossy().to_string();
-                    if matches!(name.as_str(), ".git" | "target" | "node_modules" | "dist") {
-                        continue;
-                    }
-                    entries.push(name);
+/// Bounded cold-path `git` command helper (timeout 2s).
+fn run_git_bounded(root: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            entries.sort();
-            let h: String = sha256_hex(entries.join("\n").as_bytes())
-                .chars()
-                .take(16)
-                .collect();
-            parts.push(format!("{rel}:dir:{h}"));
-        } else {
-            parts.push(format!("{rel}:missing"));
+            Err(_) => return None,
         }
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        sha256_hex(parts.join("\n").as_bytes())
-            .chars()
-            .take(24)
-            .collect()
     }
 }
 
+/// Cold-path git rename detection (`git log --diff-filter=R -M80% --name-status`).
+/// Returns map of `old_path -> (similarity_pct, new_path)`.
+pub fn detect_git_renames_batch(
+    root_path: &str,
+    max_commits: usize,
+) -> std::collections::HashMap<String, (u8, String)> {
+    let mut map = std::collections::HashMap::new();
+    let n_arg = format!("-n{}", max_commits.clamp(1, 200));
+    let Some(out) = run_git_bounded(
+        Path::new(root_path),
+        &["log", &n_arg, "--diff-filter=R", "-M80%", "--name-status", "--format=%H"],
+    ) else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        let Some(status) = parts.next() else {
+            continue;
+        };
+        if let Some(pct_str) = status.strip_prefix('R') {
+            let pct = pct_str.parse::<u8>().unwrap_or(80);
+            if let (Some(old_p), Some(new_p)) = (parts.next(), parts.next()) {
+                map.entry(old_p.to_string()).or_insert((pct, new_p.to_string()));
+            }
+        }
+    }
+    map
+}
+
+/// Cold-path read of a file at `<git_ref>:<rel_path>` (capped at 64 KiB).
+pub fn git_show_file_at_ref(root_path: &str, git_ref: &str, rel_path: &str) -> Option<String> {
+    let spec = format!("{git_ref}:{rel_path}");
+    let out = run_git_bounded(Path::new(root_path), &["show", &spec])?;
+    if !out.status.success() || out.stdout.len() > 64 * 1024 {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// Layer 1: normal merge check (`merge-base --is-ancestor`).
 pub fn is_branch_merged(root_path: &str, branch: &str, default_branch: &str) -> bool {
     if branch.is_empty() || branch == "*" || branch == default_branch || branch == "HEAD" {
         return false;
     }
+    run_git_bounded(
+        Path::new(root_path),
+        &["merge-base", "--is-ancestor", branch, default_branch],
+    )
+    .is_some_and(|o| o.status.success())
+}
+
+/// 3-Layer Squash / Rebase merge check with divergence proof:
+/// - L1: `merge-base --is-ancestor branch default`
+/// - L2: local branch deleted (`refs/heads/<br>` & `packed-refs` absent) -> caller checks citations on default
+/// - L3a: `git cherry default branch` non-empty and every line starts with `- ` (rebased)
+/// - L3b: divergence proof `!git diff --quiet <mb> <br> -- <paths>` AND `git diff --quiet <default> <br> -- <paths>` (squashed)
+pub fn is_branch_merged_3layer(
+    root_path: &str,
+    branch: &str,
+    default_branch: &str,
+    paths: &[String],
+) -> bool {
+    if branch.is_empty() || branch == "*" || branch == default_branch || branch == "HEAD" {
+        return false;
+    }
+    if is_branch_merged(root_path, branch, default_branch) {
+        return true;
+    }
     let root = Path::new(root_path);
-    Command::new("git")
-        .args(["merge-base", "--is-ancestor", branch, default_branch])
-        .current_dir(root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    // L3a: Rebased commits check (non-empty and all `- `)
+    if let Some(cherry) = run_git_bounded(root, &["cherry", default_branch, branch]) {
+        if cherry.status.success() {
+            let txt = String::from_utf8_lossy(&cherry.stdout);
+            let lines: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
+            if !lines.is_empty() && lines.iter().all(|l| l.starts_with("- ")) {
+                return true;
+            }
+        }
+    }
+    // L3b: Squashed check WITH mandatory divergence proof!
+    if !paths.is_empty() {
+        let Some(mb_out) = run_git_bounded(root, &["merge-base", default_branch, branch]) else {
+            return false;
+        };
+        if !mb_out.status.success() {
+            return false;
+        }
+        let mb = String::from_utf8_lossy(&mb_out.stdout).trim().to_string();
+        if mb.is_empty() {
+            return false;
+        }
+        let mut div_args: Vec<&str> = vec!["diff", "--quiet", &mb, branch, "--"];
+        let mut eq_args: Vec<&str> = vec!["diff", "--quiet", default_branch, branch, "--"];
+        for p in paths.iter().take(12) {
+            div_args.push(p.as_str());
+            eq_args.push(p.as_str());
+        }
+        let diverged = run_git_bounded(root, &div_args)
+            .is_some_and(|o| o.status.code() == Some(1));
+        if diverged {
+            let matches_default = run_git_bounded(root, &eq_args)
+                .is_some_and(|o| o.status.success());
+            if matches_default {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pure FS check whether `refs/heads/<branch>` still exists locally.
+pub fn local_branch_exists(root_path: &str, branch: &str) -> bool {
+    let rp = Path::new(root_path);
+    let dot_git = rp.join(".git");
+    let (target, is_bare) = if dot_git.exists() {
+        (dot_git, false)
+    } else if is_bare_git_dir(rp) {
+        (rp.to_path_buf(), true)
+    } else {
+        return false;
+    };
+    let Some(dirs) = resolve_git_dir_pure_fs(rp, &target, is_bare) else {
+        return false;
+    };
+    ref_exists_in_common_dir(&dirs.common_dir, &format!("refs/heads/{branch}"))
 }
 
 pub fn ctx_from_project_record(rec: &ProjectRecord) -> WorkspaceContext {
@@ -1031,6 +1321,7 @@ pub fn ctx_from_project_record(rec: &ProjectRecord) -> WorkspaceContext {
         slug: rec.slug.clone(),
         root_path: rec.root_path.clone(),
         remote_hash: rec.remote_hash.clone(),
+        canonical_remote_hash: rec.canonical_remote_hash.clone(),
         branch,
         default_branch: rec.default_branch.clone(),
         vault_file: rec.vault_file.clone(),

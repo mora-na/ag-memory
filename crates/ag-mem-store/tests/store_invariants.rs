@@ -3,7 +3,7 @@ use ag_mem_store::{
     RuntimeStore, TelemetryStore, VaultStore,
 };
 use ag_mem_types::{
-    now_ts, DataLayout, ErrorCode, MemoryKind, MemoryLayer, MemoryOrigin, MemoryStatus, Scope,
+    now_ts, DataLayout, ErrorCode, MemoryKind, MemoryOrigin, MemoryStatus, Scope,
 };
 use rusqlite::params;
 use std::os::unix::fs::symlink;
@@ -15,10 +15,11 @@ fn sample_mem(id: &str, pinned: bool, title: &str) -> NewMemoryInput {
         scope: Scope::Project,
         scope_branch: "main".to_string(),
         kind: MemoryKind::Gotcha,
-        layer: MemoryLayer::L2Semantic,
         status: MemoryStatus::Active,
         pinned,
         origin: MemoryOrigin::McpAgent,
+        module_scope: "_project".to_string(),
+        module_scopes: vec![("_project".to_string(), true)],
         title: title.to_string(),
         summary: "Summary for SQLite row 锁 testing".to_string(),
         why_context: "Found during stress test".to_string(),
@@ -30,7 +31,8 @@ fn sample_mem(id: &str, pinned: bool, title: &str) -> NewMemoryInput {
         importance: 4,
         confidence: 0.9,
         supersedes_id: None,
-        verified_binding: String::new(),
+        distinct_reason: String::new(),
+        anchors: Vec::new(),
         now: now_ts(),
     }
 }
@@ -705,42 +707,60 @@ fn ro_authorizer_new_triggers_fts_parity_and_ancestor_audit() {
     std::fs::create_dir_all(&target_git).unwrap();
     std::fs::write(target_git.join("HEAD"), "ref: refs/heads/secret\n").unwrap();
     std::fs::write(fake_wt.join(".git"), format!("gitdir: {}\n", target_git.display())).unwrap();
+    // Forged gitdir MUST be rejected as unqualified (or if marked .ag-memory-root, yields branch="*")
+    assert!(ag_mem_store::resolve_workspace(fake_wt.to_str().unwrap(), None).is_none());
+    std::fs::write(fake_wt.join(".ag-memory-root"), "").unwrap();
     let ctx = ag_mem_store::resolve_workspace(fake_wt.to_str().unwrap(), None).unwrap();
     assert_eq!(ctx.branch, "*", "forged gitdir without reverse link must be rejected");
 }
 
 #[test]
-fn language_aware_binding_ignores_comments() {
+fn remote_url_normalization_and_project_root_qualification_gate() {
+    let a = ag_mem_store::normalize_git_remote_url("git@github.com:Org/Repo.git");
+    let b = ag_mem_store::normalize_git_remote_url("https://github.com/org/repo");
+    let c = ag_mem_store::normalize_git_remote_url("ssh://git@github.com:22/Org/Repo.git");
+    assert_eq!(a.as_deref(), Some("github.com/org/repo"));
+    assert_eq!(a, b);
+    assert_eq!(b, c);
+    assert!(ag_mem_store::normalize_git_remote_url("file:///tmp/repo").is_none());
+    assert!(ag_mem_store::normalize_git_remote_url("/tmp/repo").is_none());
+
+    // Empty dir (like /Users/panpan/work/projects/gemini) MUST fail qualification gate
     let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("demo.rs");
-    std::fs::write(&f, "fn main() {\n    let x = 1; // comment A\n}\n").unwrap();
-    let b1 = ag_mem_store::compute_verified_binding(dir.path().to_str().unwrap(), &["demo.rs".into()]);
-    std::fs::write(&f, "fn main() {\n    // header comment B\n    let x = 1;\n}\n").unwrap();
-    let b2 = ag_mem_store::compute_verified_binding(dir.path().to_str().unwrap(), &["demo.rs".into()]);
-    assert_eq!(b1, b2, "comment-only edit in .rs must not change verified binding");
+    let empty = dir.path().join("empty_ws");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(empty.join(".DS_Store"), "").unwrap();
+    assert!(ag_mem_store::resolve_workspace(empty.to_str().unwrap(), None).is_none());
+    let err = ag_mem_store::resolve_workspace_with_mode(
+        empty.to_str().unwrap(),
+        None,
+        ag_mem_store::ResolveMode::ExplicitMcp,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NonProjectWorkspace);
 
-    // Rust attribute #[cfg(test)] is NOT a comment and MUST change binding!
-    std::fs::write(&f, "#[cfg(test)]\nfn main() {\n    let x = 1;\n}\n").unwrap();
-    let b3 = ag_mem_store::compute_verified_binding(dir.path().to_str().unwrap(), &["demo.rs".into()]);
-    assert_ne!(b1, b3, "Rust attribute #[...] must not be stripped as comment");
+    // Container parent dir holding >= 2 git repos MUST be rejected
+    let container = dir.path().join("projects");
+    std::fs::create_dir_all(container.join("r1/.git")).unwrap();
+    std::fs::create_dir_all(container.join("r2/.git")).unwrap();
+    assert!(ag_mem_store::resolve_workspace(container.to_str().unwrap(), None).is_none());
 
-    // String-literal URL must NOT be truncated at `//`!
-    let url_code = "let u = \"https://example.com/api\"; let y = 1;\n";
-    let stripped = ag_mem_store::strip_comments_by_ext("rs", url_code);
-    assert!(stripped.contains("https://example.com/api") && stripped.contains("let y = 1;"), "got {stripped:?}");
+    // Explicit .ag-memory-root marker qualifies directory
+    std::fs::write(empty.join(".ag-memory-root"), "").unwrap();
+    assert!(ag_mem_store::resolve_workspace(empty.to_str().unwrap(), None).is_some());
 }
 
 #[test]
-fn migrate_v7_to_v8_preserves_data_cleans_gc_state_and_enforces_fk() {
+fn migrate_v8_to_v9_12_step_safe_preserves_data_and_drops_legacy() {
     let dir = tempfile::tempdir().unwrap();
-    let layout = DataLayout::new(dir.path().join("mig_root"));
+    let layout = DataLayout::new(dir.path().join("mig_v9"));
     std::fs::create_dir_all(layout.vaults_dir()).unwrap();
     let vp = layout.project_vault_db("demo", "p1");
     {
         let conn = rusqlite::Connection::open(&vp).unwrap();
         conn.execute_batch(
             "CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-             INSERT INTO vault_meta VALUES ('schema_version', '7');
+             INSERT INTO vault_meta VALUES ('schema_version', '8');
              CREATE TABLE memories (
                 doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 id TEXT NOT NULL UNIQUE,
@@ -751,6 +771,7 @@ fn migrate_v7_to_v8_preserves_data_cleans_gc_state_and_enforces_fk() {
                 layer TEXT NOT NULL CHECK (layer IN ('L1_EPISODIC', 'L2_SEMANTIC')),
                 status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'superseded', 'conflict')),
                 pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+                origin TEXT NOT NULL DEFAULT 'mcp_agent',
                 title TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 why_context TEXT NOT NULL DEFAULT '',
@@ -794,21 +815,22 @@ fn migrate_v7_to_v8_preserves_data_cleans_gc_state_and_enforces_fk() {
              ) STRICT;
              CREATE VIRTUAL TABLE memories_fts USING fts5(idx_core, idx_alias, idx_detail, content='memory_search_index', content_rowid='doc_id', tokenize='unicode61 tokenchars ''_''');
              CREATE VIRTUAL TABLE memories_fts_vocab USING fts5vocab(memories_fts, row);
-             CREATE TABLE gc_leases (
-                lease_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, owner_pid INTEGER NOT NULL,
-                proc_start_us INTEGER NOT NULL DEFAULT 0,
-                model_tier TEXT NOT NULL DEFAULT 'flash', event_ids_json TEXT NOT NULL DEFAULT '[]',
-                status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
-             ) STRICT;
-             CREATE TABLE wal_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
-                scope_branch TEXT NOT NULL DEFAULT '*', event_type TEXT NOT NULL, tool_name TEXT NOT NULL DEFAULT '',
-                target_paths_json TEXT NOT NULL DEFAULT '[]', payload_json TEXT NOT NULL DEFAULT '{}',
-                processed_state TEXT NOT NULL DEFAULT 'pending', lease_id TEXT, created_at INTEGER NOT NULL
-             ) STRICT;
-             INSERT INTO memories(doc_id,id,project_id,scope,scope_branch,kind,layer,status,pinned,title,summary,content_hash,created_at,updated_at)
-                VALUES (7,'M-pin0001','p1','project','*','decision','L2_SEMANTIC','active',1,'Pinned rule','Keep invariants','h1',100,100);
-             INSERT INTO memory_state(memory_id,hit_count,verified_at) VALUES ('M-pin0001',42,100);",
+             CREATE TRIGGER trg_msi_ai AFTER INSERT ON memory_search_index BEGIN
+                INSERT INTO memories_fts(rowid, idx_core, idx_alias, idx_detail) VALUES (NEW.doc_id, NEW.idx_core, NEW.idx_alias, NEW.idx_detail);
+             END;
+             CREATE TRIGGER trg_msi_ad AFTER DELETE ON memory_search_index BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, idx_core, idx_alias, idx_detail) VALUES ('delete', OLD.doc_id, OLD.idx_core, OLD.idx_alias, OLD.idx_detail);
+             END;
+             CREATE TABLE vault_learned_vocab (term TEXT PRIMARY KEY) STRICT;
+             INSERT INTO vault_learned_vocab VALUES ('噪音词');
+             INSERT INTO memories(doc_id,id,project_id,scope,scope_branch,kind,layer,status,pinned,origin,title,summary,content_hash,created_at,updated_at)
+                VALUES (7,'M-pin0001','p1','project','*','decision','L2_SEMANTIC','active',1,'cli_human','Pinned rule','Keep invariants','h1',100,100);
+             INSERT INTO memory_state(memory_id,hit_count,verified_at) VALUES ('M-pin0001',42,100);
+             INSERT INTO memory_search_index VALUES (7,'M-pin0001','pinned rule','','keep invariants',X'',X'');
+             INSERT INTO memories(doc_id,id,project_id,scope,scope_branch,kind,layer,status,pinned,origin,title,summary,content_hash,created_at,updated_at)
+                VALUES (8,'M-ep00001','p1','project','*','episode','L1_EPISODIC','active',0,'mcp_agent','Old episode','Legacy L1','h2',101,101);
+             INSERT INTO memory_state(memory_id,hit_count,verified_at) VALUES ('M-ep00001',0,101);
+             INSERT INTO memory_search_index VALUES (8,'M-ep00001','old episode','','legacy',X'',X'');",
         )
         .unwrap();
     }
@@ -817,7 +839,7 @@ fn migrate_v7_to_v8_preserves_data_cleans_gc_state_and_enforces_fk() {
         let conn = rusqlite::Connection::open(&rt_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE runtime_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-             INSERT INTO runtime_meta VALUES ('schema_version', '7');
+             INSERT INTO runtime_meta VALUES ('schema_version', '8');
              CREATE TABLE projects (
                 project_id TEXT PRIMARY KEY, slug TEXT NOT NULL, root_path TEXT NOT NULL,
                 remote_hash TEXT NOT NULL DEFAULT '', default_branch TEXT NOT NULL DEFAULT 'main',
@@ -832,33 +854,22 @@ fn migrate_v7_to_v8_preserves_data_cleans_gc_state_and_enforces_fk() {
              CREATE TABLE session_seen (
                 conv_hash TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '',
                 is_isolated_gate INTEGER NOT NULL DEFAULT 0, isolation_state TEXT NOT NULL DEFAULT 'unknown',
-                pins_injected INTEGER NOT NULL DEFAULT 0, pins_checked INTEGER NOT NULL DEFAULT 0,
-                has_file_edits INTEGER NOT NULL DEFAULT 0,
-                surfaced_ids_json TEXT NOT NULL DEFAULT '[]', adopted_ids_json TEXT NOT NULL DEFAULT '[]',
-                last_surfaced_at INTEGER NOT NULL DEFAULT 0, user_why TEXT NOT NULL DEFAULT '',
+                has_file_edits INTEGER NOT NULL DEFAULT 0, user_why TEXT NOT NULL DEFAULT '',
                 user_why_seq INTEGER NOT NULL DEFAULT 0, flushed_why_seq INTEGER NOT NULL DEFAULT 0,
-                last_failed_cats_json TEXT NOT NULL DEFAULT '[]', last_query_hash TEXT NOT NULL DEFAULT '',
-                last_topic_tokens TEXT NOT NULL DEFAULT '[]', last_search_inv INTEGER NOT NULL DEFAULT -1,
-                last_inject_inv INTEGER NOT NULL DEFAULT -1, recall_inject_count INTEGER NOT NULL DEFAULT 0,
+                last_failed_cats_json TEXT NOT NULL DEFAULT '[]',
                 transcript_inode INTEGER NOT NULL DEFAULT 0, transcript_offset INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
              ) STRICT;
              CREATE TABLE gc_state (
-                project_id TEXT PRIMARY KEY, last_gc_at INTEGER NOT NULL DEFAULT 0,
-                last_backup_at INTEGER NOT NULL DEFAULT 0, last_prune_at INTEGER NOT NULL DEFAULT 0,
-                fail_count INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0,
-                last_outcome TEXT NOT NULL DEFAULT '', dispatch_state TEXT NOT NULL DEFAULT 'idle',
-                dispatch_conv_id TEXT NOT NULL DEFAULT '', dispatched_at INTEGER NOT NULL DEFAULT 0,
-                dispatch_pending_before INTEGER NOT NULL DEFAULT 0, dispatch_committed_before INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL
+                project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
+                last_gc_at INTEGER NOT NULL DEFAULT 0, last_sweep_at INTEGER NOT NULL DEFAULT 0,
+                last_sweep_outcome TEXT NOT NULL DEFAULT '', fail_count INTEGER NOT NULL DEFAULT 0,
+                next_retry_at INTEGER NOT NULL DEFAULT 0, last_outcome TEXT NOT NULL DEFAULT '',
+                dispatch_state TEXT NOT NULL DEFAULT 'idle', dispatch_conv_id TEXT NOT NULL DEFAULT '',
+                dispatched_at INTEGER NOT NULL DEFAULT 0, dispatch_pending_before INTEGER NOT NULL DEFAULT 0,
+                dispatch_committed_before INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
              ) STRICT;
-             INSERT INTO projects VALUES ('p1','demo','/tmp/demo','','main','demo-p1.db',0,0,100,100);
-             INSERT INTO gc_state VALUES ('__global_gate__',0,500,600,0,0,'idle','','',0,0,0,700);
-             INSERT INTO gc_state VALUES ('__pending_cmd_expire__',0,0,0,0,0,'ok','','',0,0,0,650);
-             INSERT INTO gc_state VALUES ('maint_notice:__global__',0,0,0,0,0,'notified','','',0,0,0,660);
-             INSERT INTO gc_state VALUES ('sweep:p1',0,0,0,0,0,'ok','','',0,0,0,680);
-             INSERT INTO gc_state VALUES ('orphan_proj',99,0,0,0,0,'ok','','',0,0,0,111);
-             INSERT INTO gc_state VALUES ('p1',400,0,0,0,0,'ok','idle','',0,0,0,690);",
+             CREATE TABLE tuning_policies (scope_id TEXT PRIMARY KEY) STRICT;",
         )
         .unwrap();
     }
@@ -867,148 +878,68 @@ fn migrate_v7_to_v8_preserves_data_cleans_gc_state_and_enforces_fk() {
         let conn = rusqlite::Connection::open(&tel_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE telemetry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-             INSERT INTO telemetry_meta VALUES ('schema_version', '7');
-             CREATE TABLE events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
-                component TEXT NOT NULL, action TEXT NOT NULL, level TEXT NOT NULL DEFAULT 'info',
-                project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '',
-                conv_hash TEXT NOT NULL DEFAULT '', duration_ms REAL NOT NULL DEFAULT 0.0,
-                outcome TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
-                details_json TEXT NOT NULL DEFAULT '{}'
+             INSERT INTO telemetry_meta VALUES ('schema_version', '8');
+             CREATE TABLE recall_traces (trace_id TEXT PRIMARY KEY) STRICT;
+             CREATE TABLE recall_outcomes (id INTEGER PRIMARY KEY) STRICT;
+             CREATE TABLE gc_runs (
+                run_id TEXT PRIMARY KEY, ts INTEGER NOT NULL, trigger_mode TEXT NOT NULL,
+                decision TEXT NOT NULL, skip_reason_code TEXT NOT NULL DEFAULT '',
+                due_project_id TEXT NOT NULL DEFAULT '', due_slug TEXT NOT NULL DEFAULT '',
+                pending_before INTEGER NOT NULL DEFAULT 0, signal_score REAL NOT NULL DEFAULT 0.0,
+                completed_sessions INTEGER NOT NULL DEFAULT 0, settled_dispatches INTEGER NOT NULL DEFAULT 0,
+                swept_projects INTEGER NOT NULL DEFAULT 0, did_prune INTEGER NOT NULL DEFAULT 0,
+                did_backup INTEGER NOT NULL DEFAULT 0, did_optimize INTEGER NOT NULL DEFAULT 0,
+                spawned INTEGER NOT NULL DEFAULT 0, conversation_id TEXT NOT NULL DEFAULT '',
+                duration_ms REAL NOT NULL DEFAULT 0.0, readiness_json TEXT NOT NULL DEFAULT '[]',
+                error TEXT NOT NULL DEFAULT ''
              ) STRICT;",
         )
         .unwrap();
     }
     std::fs::write(
         layout.config_path(),
-        "config_version = 1\n[recall]\nmin_score = 0.37\nmax_cards = 3\n",
+        "config_version = 2\n[optimizer]\nenabled = true\n[gc]\nwatermark_count = 30\n",
     )
     .unwrap();
 
-    let rep = ag_mem_store::migrate_with_pre_backup_v7_to_v8(&layout).unwrap();
+    let rep = ag_mem_store::migrate_with_pre_backup_v8_to_v9(&layout).unwrap();
     assert!(rep.backup_dir.is_some());
-    assert!(std::path::Path::new(rep.backup_dir.as_ref().unwrap())
-        .join("telemetry.db")
-        .exists());
+    assert!(std::path::Path::new(rep.backup_dir.as_ref().unwrap()).join("telemetry.db").exists());
     assert!(rep.config_compacted);
-    assert!(rep.config_pruned_defaults.contains(&"recall.max_cards".to_string()));
-    assert!(!rep.config_pruned_defaults.contains(&"recall.min_score".to_string()));
 
-    // Verify runtime.db meta migration, orphan purge, sweep absorption, and FK cascade
-    let rt = RuntimeStore::open_rw(&rt_path).unwrap();
-    assert_eq!(rt.get_meta_i64("gc_gate.last_backup_at").unwrap(), 500);
-    assert_eq!(rt.get_meta_i64("gc_gate.last_prune_at").unwrap(), 600);
-    assert_eq!(
-        rt.get_meta_i64("maintenance.last_pending_cmd_expire_at").unwrap(),
-        650
-    );
-    assert_eq!(rt.get_meta_i64("notice.last_emitted_at:__global__").unwrap(), 660);
-    let st = rt.get_gc_state("p1").unwrap();
-    assert_eq!(st.last_gc_at, 400);
-    assert_eq!(st.last_sweep_at, 680);
-    assert_eq!(st.last_sweep_outcome, "ok");
-    let fk_rt: i64 = rt
-        .conn()
-        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check;", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(fk_rt, 0);
-    let orphan_cnt: i64 = rt
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM gc_state WHERE project_id != 'p1'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(orphan_cnt, 0);
-    // Cascade delete test
-    rt.conn().execute("DELETE FROM projects WHERE project_id = 'p1'", []).unwrap();
-    let after_del: i64 = rt
-        .conn()
-        .query_row("SELECT COUNT(*) FROM gc_state WHERE project_id = 'p1'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(after_del, 0);
-
-    // Verify vault kept pinned memory and added origin default + vocab table
     let v = VaultStore::open_ro(&vp).unwrap().unwrap();
-    let m = v.get_memory("M-pin0001").unwrap().unwrap();
-    assert_eq!(m.memory.doc_id, 7);
-    assert!(m.memory.pinned);
-    assert_eq!(m.memory.origin, MemoryOrigin::McpAgent);
-    assert_eq!(m.state.hit_count, 42);
-    assert_eq!(v.counts_learned_vocab().unwrap(), (0, 0, 0));
-
-    // Reject unsupported v6 DB with SCHEMA_MISMATCH
-    let vp_v6 = dir.path().join("v6_old.db");
-    {
-        let conn = rusqlite::Connection::open(&vp_v6).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-             INSERT INTO vault_meta VALUES ('schema_version', '6');",
-        )
+    assert!(v.check_fts_parity().unwrap().fts_parity_ok);
+    let m_pin = v.get_memory("M-pin0001").unwrap().unwrap();
+    assert_eq!(m_pin.memory.doc_id, 7);
+    assert!(m_pin.memory.pinned);
+    assert_eq!(m_pin.state.hit_count, 42);
+    let m_ep = v.get_memory("M-ep00001").unwrap().unwrap();
+    assert_eq!(m_ep.memory.status, MemoryStatus::Archived);
+    assert_eq!(m_ep.memory.kind, MemoryKind::Decision);
+    assert!(m_ep.memory.tags.iter().any(|t| t == "migrated_from_legacy_episode"));
+    // Verify legacy tables dropped
+    let has_vocab: i64 = v
+        .conn()
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='vault_learned_vocab'", [], |r| r.get(0))
         .unwrap();
-    }
-    let err = ag_mem_store::migrate_vault_v7_to_v8(&vp_v6).unwrap_err();
-    assert_eq!(err.code(), ag_mem_types::ErrorCode::SchemaMismatch);
+    assert_eq!(has_vocab, 0);
 }
 
 #[test]
-fn pending_surfaced_survives_truncation_and_is_exactly_once() {
+fn pinned_memory_blocks_cold_archive_trigger() {
     let dir = tempfile::tempdir().unwrap();
-    let layout = DataLayout::new(dir.path());
-    ensure_data_layout(&layout).unwrap();
-    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
-    let vp = layout.project_vault_db("demo", "proj1234");
+    let vp = dir.path().join("pin_cold.db");
     let v = VaultStore::open_rw(&vp).unwrap();
-    v.insert_memory(&sample_mem("M-surf0001", false, "Truncation test"))
-        .unwrap();
-
-    let now = now_ts();
-    // Simulate 80 turns forcing the 60-item dedup ring to truncate
-    for i in 0..80i64 {
-        let mid = if i == 0 || i == 79 {
-            "M-surf0001".to_string()
-        } else {
-            format!("M-dummy{i:04}")
-        };
-        rt.upsert_session_recall_atomic(
-            "conv_trunc",
-            "proj1234",
-            &[(mid, "proj1234".to_string())],
-            &[],
-            &format!("tr-{i}"),
-            "",
-            "",
-            &[],
-            i,
-            true,
-            now + i,
-        )
-        .unwrap();
+    {
+        let _g = HumanPinGuard::acquire_for_test();
+        v.insert_memory(&sample_mem("M-pincold1", true, "Pinned cannot cold archive"))
+            .unwrap();
     }
-
-    let s = rt.get_session_seen("conv_trunc").unwrap().unwrap();
-    assert!(s.surfaced_ids.len() <= 60);
-    let m1_items: Vec<_> = s
-        .pending_surfaced
-        .iter()
-        .filter(|it| it.memory_id == "M-surf0001")
-        .collect();
-    assert_eq!(m1_items.len(), 2, "must retain both seq 1 and seq 80 despite ring truncation");
-
-    // Flush twice (simulating crash between Vault commit and Runtime ack)
-    let seqs1 = v
-        .flush_surfaced_idempotent("conv_trunc", &s.pending_surfaced, 86_400 * 14, now + 100)
-        .unwrap();
-    let _seqs2 = v
-        .flush_surfaced_idempotent("conv_trunc", &s.pending_surfaced, 86_400 * 14, now + 101)
-        .unwrap();
-    let m = v.get_memory("M-surf0001").unwrap().unwrap();
-    assert_eq!(m.state.surfaced_count, 2, "idempotent flush must be strictly exactly-once");
-
-    rt.ack_pending_surfaced_seqs("conv_trunc", &seqs1, now + 102)
-        .unwrap();
-    assert_eq!(rt.count_pending_surfaced_total().unwrap(), 0);
+    let err = v
+        .conn()
+        .execute("UPDATE memories SET status = 'cold_archived' WHERE id = 'M-pincold1'", []);
+    assert!(err.is_err());
+    assert!(err.unwrap_err().to_string().contains("PIN_IMMUTABLE"));
 }
 
 #[test]

@@ -1,8 +1,9 @@
-use crate::optimizer::percentile_f64;
-use ag_mem_store::{RuntimeStore, TelemetryStore, VaultStore, WorkspacePolicy};
+use ag_mem_store::{
+    has_project_manifest, is_container_parent_dir, RuntimeStore, TelemetryStore, VaultStore,
+    WorkspacePolicy,
+};
 use ag_mem_types::{now_ts, AppResult, Config, DataLayout, GLOBAL_PROJECT_ID};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Lightweight `<2ms` pure-FS workspace profile (stack, monorepo/worktree/non-git, corpus maturity).
@@ -73,89 +74,39 @@ pub fn op_metrics(
     project_id: Option<&str>,
     days: i64,
 ) -> AppResult<Value> {
-    let now = now_ts();
-    let since = now - days.max(1) * 86_400;
-    let tel = TelemetryStore::open_ro(&layout.telemetry_db())?;
-    let (traces, outcomes) = match tel {
-        Some(t) => (
-            t.query_recall_traces_window(project_id, since, 10_000)?,
-            t.query_recall_outcomes_window(project_id, since, 10_000)?,
-        ),
-        None => (Vec::new(), Vec::new()),
+    let since = now_ts() - days.max(1) * 86_400;
+    let counts = match TelemetryStore::open_ro(&layout.telemetry_db())? {
+        Some(t) => t.summarize_tool_metrics(project_id, since)?,
+        None => std::collections::BTreeMap::new(),
     };
 
-    let mut hook_total = 0usize;
-    let mut recalled = 0usize;
-    let mut mcp_search_total = 0usize;
-    let mut by_gate: BTreeMap<String, usize> = BTreeMap::new();
-    let mut latencies = Vec::new();
-    let mut bigram_sum = 0.0f64;
-    let mut near_miss_count = 0usize;
-
-    for t in &traces {
-        if t.source == "hook_pre_invocation" {
-            hook_total += 1;
-            if t.gate_outcome == "recalled" {
-                recalled += 1;
-            }
-            if t.gate_outcome == "no_match" && t.top_score >= 0.30 {
-                near_miss_count += 1;
-            }
-            *by_gate.entry(t.gate_outcome.clone()).or_default() += 1;
-            latencies.push(t.latency_ms);
-            bigram_sum += t.unmatched_bigram_ratio;
-        } else {
-            mcp_search_total += 1;
-        }
-    }
-
-    let mut by_outcome: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_root_cause: BTreeMap<String, usize> = BTreeMap::new();
-    let mut ambiguous_excluded = 0usize;
-    for o in &outcomes {
-        *by_outcome.entry(o.outcome_type.clone()).or_default() += 1;
-        if o.root_cause != "none" {
-            *by_root_cause.entry(o.root_cause.clone()).or_default() += 1;
-        }
-        if o.trace_id.is_empty() && o.details_json.contains("ambiguous_concurrent_sessions") {
-            ambiguous_excluded += 1;
-        }
-    }
-
-    let p50 = percentile_f64(&mut latencies, 0.50);
-    let p95 = percentile_f64(&mut latencies, 0.95);
-    let p99 = percentile_f64(&mut latencies, 0.99);
-
-    let trigger_rate = if hook_total > 0 {
-        ((recalled as f64 / hook_total as f64) * 10_000.0).round() / 10_000.0
+    let blind_edits = counts.get("zone3_blind_edit").copied().unwrap_or(0);
+    let prefetched_edits = counts.get("zone3_prefetched_edit").copied().unwrap_or(0);
+    let zone3_total = blind_edits + prefetched_edits;
+    let zone3_blind_edit_rate = if zone3_total > 0 {
+        ((blind_edits as f64 / zone3_total as f64) * 10_000.0).round() / 10_000.0
     } else {
         0.0
     };
-    let avg_unmatched_bigram = if hook_total > 0 {
-        ((bigram_sum / hook_total as f64) * 10_000.0).round() / 10_000.0
-    } else {
-        0.0
-    };
+    let quality_gate_rejects = counts.get("quality_gate_reject").copied().unwrap_or(0);
+    let scope_mismatches = counts.get("scope_mismatch").copied().unwrap_or(0);
+    let mcp_searches = counts.get("mcp_search").copied().unwrap_or(0);
+    let mcp_gets = counts.get("mcp_get").copied().unwrap_or(0);
+    let cold_hits = counts.get("cold_hit").copied().unwrap_or(0);
 
     Ok(json!({
         "trust": "data-only",
         "action": "metrics",
         "days": days,
-        "hook_invocations": hook_total,
-        "recalled": recalled,
-        "trigger_rate": trigger_rate,
-        "near_miss_count": near_miss_count,
-        "mcp_searches": mcp_search_total,
-        "avg_unmatched_bigram_ratio": avg_unmatched_bigram,
-        "by_gate_outcome": by_gate,
-        "by_outcome_type": by_outcome,
-        "by_root_cause": by_root_cause,
-        "ambiguous_excluded": ambiguous_excluded,
-        "latency_ms": {
-            "p50": (p50 * 100.0).round() / 100.0,
-            "p95": (p95 * 100.0).round() / 100.0,
-            "p99": (p99 * 100.0).round() / 100.0,
-        },
+        "mcp_searches": mcp_searches,
+        "mcp_gets": mcp_gets,
+        "cold_hits": cold_hits,
+        "zone3_blind_edits": blind_edits,
+        "zone3_prefetched_edits": prefetched_edits,
+        "zone3_blind_edit_rate": zone3_blind_edit_rate,
+        "quality_gate_rejects": quality_gate_rejects,
+        "scope_mismatches": scope_mismatches,
+        "by_metric_type": counts,
     }))
 }
 
@@ -178,25 +129,6 @@ pub fn op_gc_runs(
     }))
 }
 
-pub fn op_tuning(layout: &DataLayout, project_id: Option<&str>) -> AppResult<Value> {
-    let rt = RuntimeStore::open_ro(&layout.runtime_db())?;
-    let policies = match rt {
-        Some(r) => {
-            if let Some(pid) = project_id {
-                r.get_tuning_policy(pid)?.into_iter().collect()
-            } else {
-                r.list_tuning_policies()?
-            }
-        }
-        None => Vec::new(),
-    };
-    Ok(json!({
-        "trust": "data-only",
-        "action": "tuning",
-        "policies": policies,
-    }))
-}
-
 pub fn op_diagnose(
     layout: &DataLayout,
     cfg: &Config,
@@ -206,13 +138,14 @@ pub fn op_diagnose(
 ) -> AppResult<Value> {
     let metrics = op_metrics(layout, cfg, project_id, days)?;
     let gc_runs = op_gc_runs(layout, project_id, days.max(7), 10)?;
-    let tuning = op_tuning(layout, project_id)?;
 
-    let mut pending_surfaced_backlog = 0usize;
     let mut vault_summaries = Vec::new();
+    let mut cold_archived_total = 0i64;
+    let mut unverified_ttl_total = 0i64;
+    let mut unqualified_project_vaults = Vec::new();
+
     let rt = RuntimeStore::open_ro(&layout.runtime_db())?;
     if let Some(ref r) = rt {
-        pending_surfaced_backlog = r.count_pending_surfaced_total().unwrap_or(0);
         for p in r.list_projects()? {
             if !policy.allows_path(&p.root_path) {
                 continue;
@@ -222,24 +155,42 @@ pub fn op_diagnose(
                     continue;
                 }
             }
+            let rp = Path::new(&p.root_path);
+            let qualified = rp.is_dir()
+                && !is_container_parent_dir(rp)
+                && (rp.join(".git").exists()
+                    || rp.join(".ag-memory-root").exists()
+                    || has_project_manifest(rp));
+            if !qualified {
+                unqualified_project_vaults.push(json!({
+                    "project_id": p.project_id,
+                    "slug": p.slug,
+                    "root_path": p.root_path,
+                }));
+            }
             let vp = layout.vaults_dir().join(&p.vault_file);
             if let Ok(Some(v)) = VaultStore::open_ro(&vp) {
-                let agg = v.aggregate_memory_state_stats(&p.project_id).unwrap_or_else(|_| json!({}));
+                let agg = v
+                    .aggregate_memory_state_stats(&p.project_id)
+                    .unwrap_or_else(|_| json!({}));
                 let active_n = agg.get("active_total").and_then(Value::as_i64).unwrap_or(0);
-                let (v_act, v_cand, v_dem) = v.counts_learned_vocab().unwrap_or((0, 0, 0));
+                cold_archived_total += agg
+                    .get("cold_archived_total")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                unverified_ttl_total += agg
+                    .get("unverified_ttl_total")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 let gc_st = r.get_gc_state(&p.project_id).ok();
                 vault_summaries.push(json!({
                     "project_id": p.project_id,
                     "slug": p.slug,
                     "root_path": p.root_path,
+                    "qualified": qualified,
                     "pending_wal_count": p.pending_wal_count,
                     "profile": detect_workspace_profile(&p.root_path, active_n),
                     "memory_state": agg,
-                    "learned_vocab": {
-                        "active": v_act,
-                        "candidate": v_cand,
-                        "demoted": v_dem,
-                    },
                     "gc_state": gc_st,
                 }));
             }
@@ -250,12 +201,19 @@ pub fn op_diagnose(
             let agg = gv
                 .aggregate_memory_state_stats(GLOBAL_PROJECT_ID)
                 .unwrap_or_else(|_| json!({}));
-            let (v_act, v_cand, v_dem) = gv.counts_learned_vocab().unwrap_or((0, 0, 0));
+            cold_archived_total += agg
+                .get("cold_archived_total")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            unverified_ttl_total += agg
+                .get("unverified_ttl_total")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             vault_summaries.push(json!({
                 "project_id": GLOBAL_PROJECT_ID,
                 "slug": "__global__",
+                "qualified": true,
                 "memory_state": agg,
-                "learned_vocab": { "active": v_act, "candidate": v_cand, "demoted": v_dem },
             }));
         }
     }
@@ -268,10 +226,13 @@ pub fn op_diagnose(
         "config_version": loaded.config_version,
         "config_issue": loaded.issue,
         "locked_keys": loaded.explicit_keys,
-        "pending_surfaced_backlog": pending_surfaced_backlog,
+        "zone3_blind_edit_rate": metrics["zone3_blind_edit_rate"],
+        "quality_gate_rejects": metrics["quality_gate_rejects"],
+        "cold_archived_count": cold_archived_total,
+        "unverified_ttl_count": unverified_ttl_total,
+        "unqualified_project_vaults": unqualified_project_vaults,
         "metrics": metrics,
         "recent_gc_runs": gc_runs["runs"],
-        "tuning_policies": tuning["policies"],
         "vaults": vault_summaries,
     }))
 }

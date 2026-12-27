@@ -1,5 +1,5 @@
-use ag_mem_engine::{effective_config_summary, resolve_target};
-use ag_mem_store::{ensure_dir_secure, write_file_atomic_secure, RuntimeStore};
+use ag_mem_engine::resolve_target;
+use ag_mem_store::{ensure_dir_secure, write_file_atomic_secure};
 use ag_mem_text::{expand_concepts_by_slot, tokenize_query_ranked, SynonymsStore};
 use ag_mem_types::{AppError, AppResult, Config, DataLayout, Scope, CONFIG_VERSION, GLOBAL_SLUG};
 
@@ -94,19 +94,8 @@ pub fn cmd_config(layout: &DataLayout, action: ConfigAction) -> AppResult<serde_
                 } else {
                     None
                 };
-                let policy = if let Some(ref p) = pid {
-                    RuntimeStore::open_ro(&layout.runtime_db())
-                        .ok()
-                        .flatten()
-                        .and_then(|rt| rt.get_tuning_policy(p).ok().flatten())
-                } else {
-                    None
-                };
-                let (eff_cfg, sources) = effective_config_summary(&loaded, policy.as_ref());
-                out["effective_config"] = serde_json::to_value(eff_cfg)?;
-                out["key_sources"] = serde_json::to_value(sources)?;
+                out["effective_config"] = serde_json::to_value(&loaded.config)?;
                 out["project_id"] = serde_json::json!(pid);
-                out["policy_state"] = serde_json::json!(policy.map(|p| p.state));
             }
             Ok(out)
         }
@@ -135,8 +124,7 @@ pub fn cmd_config(layout: &DataLayout, action: ConfigAction) -> AppResult<serde_
         ConfigAction::Set { key, value } => {
             let base_raw = if layout.config_path().exists() {
                 let raw = std::fs::read_to_string(layout.config_path())?;
-                // Automatically compact legacy v1 configs to sparse v2 on write without materializing defaults
-                let (compact, _) = DataLayout::compact_v1_to_v2_toml(&raw)?;
+                let (compact, _) = DataLayout::compact_to_v3_toml(&raw)?;
                 compact
             } else {
                 DataLayout::render_default_config_toml()
@@ -194,7 +182,7 @@ pub fn cmd_config(layout: &DataLayout, action: ConfigAction) -> AppResult<serde_
                 }));
             }
             let raw = std::fs::read_to_string(layout.config_path())?;
-            let (compact, _) = DataLayout::compact_v1_to_v2_toml(&raw)?;
+            let (compact, _) = DataLayout::compact_to_v3_toml(&raw)?;
             let mut tbl: toml::Table = toml::from_str(&compact).map_err(|e| {
                 AppError::invalid(format!("existing config.toml is invalid TOML: {e}"))
             })?;

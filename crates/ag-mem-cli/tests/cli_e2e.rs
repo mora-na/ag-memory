@@ -12,6 +12,7 @@ fn cli_end_to_end_lifecycle_pin_guard_hooks_and_plugin_manifest() {
     let data_dir = dir.path().join("data");
     let repo_dir = dir.path().join("workspace");
     std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(repo_dir.join(".ag-memory-root"), "").unwrap();
     std::fs::write(repo_dir.join("src/app.rs"), "pub fn run_app() {}\n").unwrap();
 
     // 1. init
@@ -125,46 +126,60 @@ fn cli_end_to_end_lifecycle_pin_guard_hooks_and_plugin_manifest() {
         );
     }
 
-    // 6. Hook piped JSON invocation (`pre-invocation` & `stop`) — strip host subagent env vars
-    let mut hook_cmd = Command::new(bin());
-    for (k, _) in std::env::vars() {
-        if k.starts_with("ANTIGRAVITY_") || k == "AGENT_API" {
-            hook_cmd.env_remove(&k);
+    // 6. Hook piped JSON invocation (`session-start` injects 3-Zone index; `pre-invocation` is zero-search `{}`)
+    let run_hook = |mode: &str, body: Value| -> Value {
+        let mut hook_cmd = Command::new(bin());
+        for (k, _) in std::env::vars() {
+            if k.starts_with("ANTIGRAVITY_") || k == "AGENT_API" {
+                hook_cmd.env_remove(&k);
+            }
         }
-    }
-    let mut child = hook_cmd
-        .args([
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "hook",
-            "pre-invocation",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            serde_json::json!({
-                "conversationId": "e2e-conv-1",
-                "invocationNum": 0,
-                "workspacePaths": [repo_dir.to_string_lossy()],
-                "lastUserInput": "clippy 静态检查报错怎么修"
-            })
-        )
-        .unwrap();
-    }
-    let hook_out = child.wait_with_output().unwrap();
-    assert!(hook_out.status.success());
-    let hook_json: Value = serde_json::from_slice(&hook_out.stdout).unwrap();
-    let sys_msg = hook_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+        let mut child = hook_cmd
+            .args(["--data-dir", data_dir.to_str().unwrap(), "hook", mode])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), "{body}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "hook {mode} failed");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let tp = dir.path().join("e2e_transcript.jsonl");
+    std::fs::write(
+        &tp,
+        "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"hello\"}\n",
+    )
+    .unwrap();
+    let ss_json = run_hook(
+        "session-start",
+        serde_json::json!({
+            "conversationId": "e2e-conv-1",
+            "workspacePaths": [repo_dir.to_string_lossy()],
+            "transcriptPath": tp.to_string_lossy()
+        }),
+    );
+    let ss_msg = ss_json["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
-        .expect("expected injected recall card");
-    assert!(sys_msg.contains("<ag-memory-recall trust=\"data-only\">"));
-    assert!(sys_msg.contains(&mem_id));
+        .expect("expected injected 3-Zone index on session-start");
+    assert!(ss_msg.contains("<ag-memory-index "));
+    assert!(ss_msg.contains(&mem_id));
+
+    let hook_json = run_hook(
+        "pre-invocation",
+        serde_json::json!({
+            "conversationId": "e2e-conv-1",
+            "invocationNum": 0,
+            "workspacePaths": [repo_dir.to_string_lossy()],
+            "transcriptPath": tp.to_string_lossy(),
+            "lastUserInput": "clippy 静态检查报错怎么修"
+        }),
+    );
+    assert_eq!(
+        hook_json,
+        serde_json::json!({}),
+        "v9 pre-invocation must be zero-search on ordinary turns: {hook_json}"
+    );
 
     // 7. install (alias install-plugin) & doctor MANIFEST.sha256 verification + tamper detection
     let plugin_target = dir.path().join("plugin_out");
@@ -201,6 +216,8 @@ fn cli_end_to_end_lifecycle_pin_guard_hooks_and_plugin_manifest() {
             "doctor",
             "--plugin-dir",
             plugin_target.to_str().unwrap(),
+            "--sidecar-dir",
+            dir.path().join("no_sidecar").to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -251,6 +268,8 @@ fn cli_end_to_end_lifecycle_pin_guard_hooks_and_plugin_manifest() {
             data_dir.to_str().unwrap(),
             "doctor",
             "--gitleaks",
+            "--sidecar-dir",
+            dir.path().join("no_sidecar").to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -272,6 +291,7 @@ fn pty_anti_bypass_blocks_script_and_python_pty_even_with_clean_env() {
     let data_dir = dir.path().join("data");
     let repo_dir = dir.path().join("pty_ws");
     std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::write(repo_dir.join(".ag-memory-root"), "").unwrap();
 
     assert!(Command::new(bin())
         .args(["--data-dir", data_dir.to_str().unwrap(), "init"])
@@ -393,6 +413,7 @@ fn hook_cold_start_latency_benchmark_all_4_hooks() {
     let data_dir = dir.path().join("data");
     let ws = dir.path().join("ws");
     std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join(".ag-memory-root"), "").unwrap();
     std::fs::write(ws.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
 
     assert!(Command::new(bin())
@@ -506,6 +527,7 @@ fn cli_import_reports_partial_failures_without_swallowing() {
     let data_dst = dir.path().join("data_dst");
     let ws = dir.path().join("import_ws");
     std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join(".ag-memory-root"), "").unwrap();
 
     assert!(Command::new(bin())
         .args(["--data-dir", data_src.to_str().unwrap(), "init"])
@@ -641,6 +663,7 @@ fn cli_full_matrix_install_config_synonyms_lifecycle_closure_and_restore() {
     let sidecar_dir = dir.path().join("sidecar");
     let repo_dir = dir.path().join("ws");
     std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(repo_dir.join(".ag-memory-root"), "").unwrap();
     std::fs::write(repo_dir.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -834,6 +857,7 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
     let sidecar_dir = dir.path().join("sidecar");
     let repo_dir = dir.path().join("ws");
     std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::write(repo_dir.join(".ag-memory-root"), "").unwrap();
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -903,6 +927,8 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
             repo_root.to_str().unwrap(),
             "--plugin-dir",
             plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -973,7 +999,7 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
         .collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "ag-memory_store");
-    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "8.0.0");
+    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "9.0.0");
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
 
     // Backup v2 -> Record -> Atomic staging restore -> verify reverted

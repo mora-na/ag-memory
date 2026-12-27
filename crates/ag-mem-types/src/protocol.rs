@@ -55,6 +55,8 @@ pub struct HookPayload {
     pub last_user_input: Option<String>,
     #[serde(default, alias = "invocationNum", alias = "invocation_num")]
     pub invocation_num: Option<i64>,
+    #[serde(default, alias = "initialNumSteps", alias = "initial_num_steps")]
+    pub initial_num_steps: Option<i64>,
     #[serde(default, alias = "toolCall", alias = "tool_call")]
     pub tool_call: Option<HookToolCall>,
     #[serde(default)]
@@ -130,6 +132,30 @@ pub struct InjectStep {
     pub system_message: SystemMessageBox,
 }
 
+impl InjectStep {
+    /// Model-only step (NO metadata).
+    pub fn model_only(msg: String) -> Self {
+        Self {
+            system_message: SystemMessageBox {
+                system_message: msg,
+                metadata: None,
+            },
+        }
+    }
+
+    /// Human-only markdown step (`systemMessage: ""`, zero model token consumption).
+    pub fn human_only(user_markdown: String) -> Self {
+        Self {
+            system_message: SystemMessageBox {
+                system_message: String::new(),
+                metadata: Some(HookMetadata {
+                    user_markdown: Some(user_markdown),
+                }),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HookMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,21 +187,12 @@ impl HookOutput {
         }
     }
 
-    pub fn inject(
-        msg: String,
-        with_termination_behavior: bool,
-        user_markdown: Option<String>,
-    ) -> Self {
-        let metadata = user_markdown.map(|md| HookMetadata {
-            user_markdown: Some(md),
-        });
+    pub fn inject_steps(steps: Vec<InjectStep>, with_termination_behavior: bool) -> Self {
+        if steps.is_empty() {
+            return Self::empty();
+        }
         Self {
-            inject_steps: Some(vec![InjectStep {
-                system_message: SystemMessageBox {
-                    system_message: msg,
-                    metadata,
-                },
-            }]),
+            inject_steps: Some(steps),
             termination_behavior: if with_termination_behavior {
                 Some(String::new())
             } else {
@@ -185,18 +202,21 @@ impl HookOutput {
         }
     }
 
-    pub fn user_notice_only(user_markdown: String) -> Self {
-        Self {
-            inject_steps: Some(vec![InjectStep {
-                system_message: SystemMessageBox {
-                    system_message: String::new(),
-                    metadata: Some(HookMetadata {
-                        user_markdown: Some(user_markdown),
-                    }),
-                },
-            }]),
-            termination_behavior: None,
-            decision: None,
+    pub fn inject(
+        msg: String,
+        with_termination_behavior: bool,
+        user_markdown: Option<String>,
+    ) -> Self {
+        let mut steps = vec![InjectStep::model_only(msg)];
+        if let Some(md) = user_markdown {
+            if !md.trim().is_empty() {
+                steps.push(InjectStep::human_only(md));
+            }
         }
+        Self::inject_steps(steps, with_termination_behavior)
+    }
+
+    pub fn user_notice_only(user_markdown: String) -> Self {
+        Self::inject_steps(vec![InjectStep::human_only(user_markdown)], false)
     }
 }

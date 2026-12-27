@@ -2,7 +2,7 @@ use ag_mem_store::{map_sqlite_err, VaultStore};
 use ag_mem_text::{
     build_dedup_sig_blob, decode_dedup_sig_blob, dedup_jaccard, fnv1a_64, tokenize_text, DedupSig,
 };
-use ag_mem_types::{AppResult, Config, MemoryKind, MemoryLayer};
+use ag_mem_types::{AppResult, Config, MemoryKind};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 
@@ -47,10 +47,10 @@ fn body_hashes(body: &str) -> Vec<u64> {
     v
 }
 
-/// Unified 5-guard similarity check shared by write-time dedup and offline `audit`.
-/// 1. Pinned guard: NEVER match if either side is pinned (in write-time mode).
-/// 2. Layer/kind guard: when `strict_kind_layer == true`, require matching `kind` and `layer`.
-/// 3. Version/numeric guard (`DSG2`):
+/// Unified 5-guard similarity check shared by write-time reconciliation and offline `audit`.
+/// 1. Pinned guard: NEVER match if either side is pinned (when `forbid_pinned == true`).
+/// 2. Kind guard: when `strict_kind == true`, require matching `kind`.
+/// 3. Version/numeric guard:
 ///    - Reject if either side declares `version_hashes` and the sets differ.
 ///    - Reject if both declare `numeric_hashes` and the sets differ.
 /// 4. Symbol guard: reject if both declare symbols and symbol sets are disjoint.
@@ -58,31 +58,24 @@ fn body_hashes(body: &str) -> Vec<u64> {
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_pair_similarity(
     kind_a: MemoryKind,
-    layer_a: MemoryLayer,
     pinned_a: bool,
     body_a: &str,
     sig_a: &DedupSig,
     kind_b: MemoryKind,
-    layer_b: MemoryLayer,
     pinned_b: bool,
     body_b: &str,
     sig_b: &DedupSig,
-    strict_kind_layer: bool,
+    strict_kind: bool,
     forbid_pinned: bool,
     title_threshold: f64,
     all_threshold: f64,
 ) -> Option<PairEvalResult> {
-    // Guard 1: pinned
     if forbid_pinned && (pinned_a || pinned_b) {
         return None;
     }
-
-    // Guard 2: layer / kind
-    if strict_kind_layer && (kind_a != kind_b || layer_a != layer_b) {
+    if strict_kind && kind_a != kind_b {
         return None;
     }
-
-    // Guard 3: version / numeric (`DSG2`)
     if (!sig_a.version_hashes.is_empty() || !sig_b.version_hashes.is_empty())
         && sig_a.version_hashes != sig_b.version_hashes
     {
@@ -94,8 +87,6 @@ pub fn evaluate_pair_similarity(
     {
         return None;
     }
-
-    // Guard 4: symbol disjointness
     if !sig_a.symbol_hashes.is_empty()
         && !sig_b.symbol_hashes.is_empty()
         && dedup_jaccard(&sig_a.symbol_hashes, &sig_b.symbol_hashes) == 0.0
@@ -109,7 +100,6 @@ pub fn evaluate_pair_similarity(
         return None;
     }
 
-    // Guard 5: rich-body guard
     if body_a.chars().count() >= 200 && body_b.chars().count() >= 200 {
         let b1 = body_hashes(body_a);
         let b2 = body_hashes(body_b);
@@ -121,24 +111,23 @@ pub fn evaluate_pair_similarity(
     Some(PairEvalResult { title_sim, all_sim })
 }
 
-/// Fast (`<0.5ms`) write-time near-dedup candidate finder via `dedup_sig_blob`.
-/// Filters `m.kind` and `m.layer` directly in SQL and enforces all 5 guards.
+/// Find top-N write-time near-duplicate candidates (for `reconcile_tickets` CAS).
 #[allow(clippy::too_many_arguments)]
-pub fn find_write_near_duplicate(
+pub fn find_write_near_duplicates(
     vault: &VaultStore,
     project_id: &str,
     scope_branch: &str,
     kind: MemoryKind,
-    layer: MemoryLayer,
     title: &str,
     summary: &str,
     body: &str,
     symbols: &[String],
     paths: &[String],
     cfg: &Config,
-) -> AppResult<Option<NearDupMatch>> {
-    if !cfg.dedup.enabled {
-        return Ok(None);
+    limit: usize,
+) -> AppResult<Vec<NearDupMatch>> {
+    if !cfg.dedup.enabled || limit == 0 {
+        return Ok(Vec::new());
     }
 
     let incoming_blob = build_dedup_sig_blob(title, summary, symbols, paths);
@@ -153,40 +142,33 @@ pub fn find_write_near_duplicate(
              WHERE m.project_id = ?1
                AND m.status = 'active'
                AND m.scope_branch = ?2
-               AND m.kind = ?3
-               AND m.layer = ?4",
+               AND m.kind = ?3",
         )
         .map_err(|e| map_sqlite_err("dedup_scan_prep", e))?;
 
     let rows = stmt
-        .query_map(
-            params![project_id, scope_branch, kind.as_str(), layer.as_str()],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Vec<u8>>(4)?,
-                ))
-            },
-        )
+        .query_map(params![project_id, scope_branch, kind.as_str()], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, String>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+            ))
+        })
         .map_err(|e| map_sqlite_err("dedup_scan_q", e))?;
 
-    let mut best: Option<NearDupMatch> = None;
-
+    let mut matches = Vec::new();
     for row in rows {
         let (doc_id, mem_id, pinned, existing_body, blob) =
             row.map_err(|e| map_sqlite_err("dedup_scan_row", e))?;
         let cand_sig = decode_dedup_sig_blob(&blob);
         let Some(eval) = evaluate_pair_similarity(
             kind,
-            layer,
             false,
             body,
             &incoming_sig,
             kind,
-            layer,
             pinned,
             &existing_body,
             &cand_sig,
@@ -197,28 +179,53 @@ pub fn find_write_near_duplicate(
         ) else {
             continue;
         };
-
-        let score = eval.title_sim.max(eval.all_sim);
-        let replace = best
-            .as_ref()
-            .map(|b| score > b.title_sim.max(b.all_sim))
-            .unwrap_or(true);
-        if replace {
-            best = Some(NearDupMatch {
-                memory_id: mem_id,
-                doc_id,
-                title_sim: eval.title_sim,
-                all_sim: eval.all_sim,
-            });
-        }
+        matches.push(NearDupMatch {
+            memory_id: mem_id,
+            doc_id,
+            title_sim: eval.title_sim,
+            all_sim: eval.all_sim,
+        });
     }
 
-    Ok(best)
+    matches.sort_by(|a, b| {
+        b.title_sim
+            .max(b.all_sim)
+            .total_cmp(&a.title_sim.max(a.all_sim))
+    });
+    matches.truncate(limit);
+    Ok(matches)
 }
 
-/// Exact df-ascending Prefix Filtering candidate generator for a single hash-set channel.
-/// For every pair `(i, j)` with `Jaccard(S_i, S_j) >= threshold`, the minimum-rank shared
-/// token lies in BOTH prefixes of length `|S| - ceil(threshold * |S|) + 1` (zero false negatives).
+#[allow(clippy::too_many_arguments)]
+pub fn find_write_near_duplicate(
+    vault: &VaultStore,
+    project_id: &str,
+    scope_branch: &str,
+    kind: MemoryKind,
+    title: &str,
+    summary: &str,
+    body: &str,
+    symbols: &[String],
+    paths: &[String],
+    cfg: &Config,
+) -> AppResult<Option<NearDupMatch>> {
+    Ok(find_write_near_duplicates(
+        vault,
+        project_id,
+        scope_branch,
+        kind,
+        title,
+        summary,
+        body,
+        symbols,
+        paths,
+        cfg,
+        1,
+    )?
+    .into_iter()
+    .next())
+}
+
 fn collect_prefix_filter_candidates<'a, F>(
     count: usize,
     threshold: f64,
@@ -279,8 +286,6 @@ fn collect_prefix_filter_candidates<'a, F>(
     }
 }
 
-/// Audit pairwise near-duplicates (up to 5,000 active rows) using separate df-ascending
-/// Prefix Filtering over `title_hashes` and `all_hashes`.
 pub fn audit_near_duplicates(
     vault: &VaultStore,
     project_id: &str,
@@ -289,7 +294,6 @@ pub fn audit_near_duplicates(
     audit_near_duplicates_cancellable(vault, project_id, threshold, None)
 }
 
-/// Cancellable pairwise near-duplicate audit honoring SQLite `SQLITE_INTERRUPT` and `CancelToken`.
 pub fn audit_near_duplicates_cancellable(
     vault: &VaultStore,
     project_id: &str,
@@ -307,7 +311,7 @@ pub fn audit_near_duplicates_cancellable(
     let mut stmt = vault
         .conn()
         .prepare(
-            "SELECT m.id, m.kind, m.layer, m.pinned, m.title, m.body, idx.dedup_sig_blob
+            "SELECT m.id, m.kind, m.pinned, m.title, m.body, idx.dedup_sig_blob
              FROM memories m
              JOIN memory_search_index idx ON idx.doc_id = m.doc_id
              WHERE m.project_id = ?1 AND m.status = 'active'
@@ -319,15 +323,13 @@ pub fn audit_near_duplicates_cancellable(
     let rows = stmt
         .query_map(params![project_id, (MAX_SCAN + 1) as i64], |r| {
             let kind_s: String = r.get(1)?;
-            let layer_s: String = r.get(2)?;
-            let blob: Vec<u8> = r.get(6)?;
+            let blob: Vec<u8> = r.get(5)?;
             Ok((
                 r.get::<_, String>(0)?,
                 MemoryKind::from_str(&kind_s).unwrap_or(MemoryKind::Gotcha),
-                MemoryLayer::from_str(&layer_s).unwrap_or(MemoryLayer::L2Semantic),
-                r.get::<_, i64>(3)? != 0,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
                 decode_dedup_sig_blob(&blob),
             ))
         })
@@ -348,7 +350,7 @@ pub fn audit_near_duplicates_cancellable(
     collect_prefix_filter_candidates(
         items.len(),
         threshold,
-        |i| items[i].6.title_hashes.as_slice(),
+        |i| items[i].5.title_hashes.as_slice(),
         &mut cand_pairs,
     );
     if let Some(c) = cancel {
@@ -357,7 +359,7 @@ pub fn audit_near_duplicates_cancellable(
     collect_prefix_filter_candidates(
         items.len(),
         threshold,
-        |i| items[i].6.all_hashes.as_slice(),
+        |i| items[i].5.all_hashes.as_slice(),
         &mut cand_pairs,
     );
 
@@ -371,20 +373,18 @@ pub fn audit_near_duplicates_cancellable(
                 c.check_cancelled()?;
             }
         }
-        let (id_a, kind_a, layer_a, pinned_a, title_a, body_a, sig_a) = &items[i];
-        let (id_b, kind_b, layer_b, pinned_b, title_b, body_b, sig_b) = &items[j];
+        let (id_a, kind_a, pinned_a, title_a, body_a, sig_a) = &items[i];
+        let (id_b, kind_b, pinned_b, title_b, body_b, sig_b) = &items[j];
         let Some(eval) = evaluate_pair_similarity(
             *kind_a,
-            *layer_a,
             *pinned_a,
             body_a,
             sig_a,
             *kind_b,
-            *layer_b,
             *pinned_b,
             body_b,
             sig_b,
-            false, // audit surfaces cross-kind near-dups too
+            false,
             false,
             threshold,
             threshold,

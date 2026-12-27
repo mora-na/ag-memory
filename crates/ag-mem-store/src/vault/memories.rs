@@ -1,7 +1,8 @@
 use super::{map_sqlite_err, VaultStore};
 use ag_mem_types::{
-    sha256_hex, AppError, AppResult, DriftStatus, ErrorCode, MemoryFull, MemoryKind, MemoryLayer,
-    MemoryOrigin, MemoryRecord, MemoryStateRecord, MemoryStatus, Scope,
+    sha256_hex, AnchorKind, AppError, AppResult, DriftStatus, ErrorCode, MemoryAnchorRecord,
+    MemoryFull, MemoryKind, MemoryOrigin, MemoryRecord, MemoryStateRecord, MemoryStatus,
+    ReconcileTicketRecord, Scope,
 };
 use rusqlite::{params, OptionalExtension};
 use std::str::FromStr;
@@ -13,10 +14,11 @@ pub struct NewMemoryInput {
     pub scope: Scope,
     pub scope_branch: String,
     pub kind: MemoryKind,
-    pub layer: MemoryLayer,
     pub status: MemoryStatus,
     pub pinned: bool,
     pub origin: MemoryOrigin,
+    pub module_scope: String,
+    pub module_scopes: Vec<(String, bool)>,
     pub title: String,
     pub summary: String,
     pub why_context: String,
@@ -28,7 +30,8 @@ pub struct NewMemoryInput {
     pub importance: i64,
     pub confidence: f64,
     pub supersedes_id: Option<String>,
-    pub verified_binding: String,
+    pub distinct_reason: String,
+    pub anchors: Vec<MemoryAnchorRecord>,
     pub now: i64,
 }
 
@@ -54,6 +57,59 @@ impl VaultStore {
         format!("M-{}", &u[..10])
     }
 
+    pub fn bump_index_epoch(&self, is_critical: bool) -> AppResult<()> {
+        self.conn()
+            .execute(
+                "INSERT INTO vault_meta(key, value) VALUES ('index_epoch', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(vault_meta.value AS INTEGER) + 1 AS TEXT)",
+                [],
+            )
+            .map_err(|e| map_sqlite_err("bump_index_epoch", e))?;
+        if is_critical {
+            self.conn()
+                .execute(
+                    "INSERT INTO vault_meta(key, value) VALUES ('critical_epoch', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(vault_meta.value AS INTEGER) + 1 AS TEXT)",
+                    [],
+                )
+                .map_err(|e| map_sqlite_err("bump_critical_epoch", e))?;
+        }
+        Ok(())
+    }
+
+    pub fn get_vault_meta_i64(&self, key: &str) -> i64 {
+        self.conn()
+            .query_row(
+                "SELECT value FROM vault_meta WHERE key = ?1",
+                [key],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn get_vault_meta(&self, key: &str) -> Option<String> {
+        self.conn()
+            .query_row(
+                "SELECT value FROM vault_meta WHERE key = ?1",
+                [key],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+    }
+
+    pub fn set_vault_meta(&self, key: &str, value: &str) -> AppResult<()> {
+        self.conn()
+            .execute(
+                "INSERT INTO vault_meta(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|e| map_sqlite_err("set_vault_meta", e))?;
+        Ok(())
+    }
+
     pub fn insert_memory(&self, input: &NewMemoryInput) -> AppResult<MemoryFull> {
         let id = input
             .id
@@ -65,20 +121,31 @@ impl VaultStore {
         let paths_json = serde_json::to_string(&input.paths)?;
         let symbols_json = serde_json::to_string(&input.symbols)?;
         let tags_json = serde_json::to_string(&input.tags)?;
+        let module_scope = if input.module_scope.trim().is_empty() {
+            if input.scope == Scope::Global {
+                "_global".to_string()
+            } else {
+                "_project".to_string()
+            }
+        } else {
+            input.module_scope.clone()
+        };
 
         self.with_write_tx("insert_memory", |v| {
             v.conn()
                 .execute(
                     "INSERT INTO memories(
-                        id, project_id, scope, scope_branch, kind, layer, status, pinned, origin,
-                        title, summary, why_context, body, search_aliases,
+                        id, project_id, scope, scope_branch, kind, status, pinned, origin,
+                        module_scope, revision, title, summary, why_context, body, search_aliases,
                         paths_json, symbols_json, tags_json, importance, confidence,
-                        supersedes_id, content_hash, created_at, updated_at
+                        supersedes_id, superseded_by, distinct_reason,
+                        content_hash, valid_from, valid_until, created_at, updated_at
                     ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                        ?10, ?11, ?12, ?13, ?14,
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                        ?9, 1, ?10, ?11, ?12, ?13, ?14,
                         ?15, ?16, ?17, ?18, ?19,
-                        ?20, ?21, ?22, ?22
+                        ?20, NULL, ?21,
+                        ?22, ?23, 0, ?23, ?23
                     )",
                     params![
                         id,
@@ -86,10 +153,10 @@ impl VaultStore {
                         input.scope.as_str(),
                         input.scope_branch,
                         input.kind.as_str(),
-                        input.layer.as_str(),
                         input.status.as_str(),
                         if input.pinned { 1i64 } else { 0i64 },
                         input.origin.as_str(),
+                        module_scope,
                         input.title,
                         input.summary,
                         input.why_context,
@@ -101,6 +168,7 @@ impl VaultStore {
                         input.importance.clamp(1, 5),
                         input.confidence.clamp(0.0, 1.0),
                         input.supersedes_id,
+                        input.distinct_reason,
                         content_hash,
                         input.now,
                     ],
@@ -109,13 +177,16 @@ impl VaultStore {
 
             let doc_id = v.conn().last_insert_rowid();
 
-            if !input.verified_binding.is_empty() {
-                v.conn()
-                    .execute(
-                        "UPDATE memory_state SET verified_binding = ?1, verified_at = ?2 WHERE memory_id = ?3",
-                        params![input.verified_binding, input.now, id],
-                    )
-                    .map_err(|e| map_sqlite_err("update_initial_binding", e))?;
+            // Write memory_scopes rows
+            if input.module_scopes.is_empty() {
+                v.replace_memory_scopes(&id, &[(module_scope.clone(), true)])?;
+            } else {
+                v.replace_memory_scopes(&id, &input.module_scopes)?;
+            }
+
+            // Write memory_anchors rows
+            if !input.anchors.is_empty() {
+                v.replace_memory_anchors(&id, &input.anchors)?;
             }
 
             if input.status == MemoryStatus::Active {
@@ -133,6 +204,9 @@ impl VaultStore {
                 )?;
             }
 
+            let is_critical = input.pinned || input.status == MemoryStatus::Conflict;
+            v.bump_index_epoch(is_critical)?;
+
             v.get_memory(&id)?.ok_or_else(|| {
                 AppError::coded(
                     ErrorCode::IndexIntegrityError,
@@ -140,6 +214,203 @@ impl VaultStore {
                 )
             })
         })
+    }
+
+    pub fn replace_memory_scopes(&self, memory_id: &str, scopes: &[(String, bool)]) -> AppResult<()> {
+        self.conn()
+            .execute("DELETE FROM memory_scopes WHERE memory_id = ?1", [memory_id])
+            .map_err(|e| map_sqlite_err("del_mem_scopes", e))?;
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "INSERT INTO memory_scopes(memory_id, module_scope, is_primary)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(memory_id, module_scope) DO UPDATE SET
+                    is_primary = MAX(memory_scopes.is_primary, excluded.is_primary)",
+            )
+            .map_err(|e| map_sqlite_err("ins_mem_scopes_prep", e))?;
+        for (sc, primary) in scopes {
+            if sc.trim().is_empty() {
+                continue;
+            }
+            stmt.execute(params![memory_id, sc.trim(), i64::from(*primary)])
+                .map_err(|e| map_sqlite_err("ins_mem_scopes_exec", e))?;
+        }
+        Ok(())
+    }
+
+    pub fn list_memory_scopes(&self, memory_id: &str) -> AppResult<Vec<(String, bool)>> {
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "SELECT module_scope, is_primary FROM memory_scopes
+                 WHERE memory_id = ?1 ORDER BY is_primary DESC, module_scope ASC",
+            )
+            .map_err(|e| map_sqlite_err("list_mem_scopes_prep", e))?;
+        let rows = stmt
+            .query_map([memory_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })
+            .map_err(|e| map_sqlite_err("list_mem_scopes_q", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_sqlite_err("list_mem_scopes_row", e))?);
+        }
+        Ok(out)
+    }
+
+    pub fn replace_memory_anchors(
+        &self,
+        memory_id: &str,
+        anchors: &[MemoryAnchorRecord],
+    ) -> AppResult<()> {
+        self.conn()
+            .execute("DELETE FROM memory_anchors WHERE memory_id = ?1", [memory_id])
+            .map_err(|e| map_sqlite_err("del_mem_anchors", e))?;
+        if anchors.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "INSERT INTO memory_anchors(
+                    memory_id, rel_path, symbol_name, anchor_kind, block_hash, line_hint, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(memory_id, rel_path, symbol_name, anchor_kind) DO UPDATE SET
+                    block_hash = excluded.block_hash,
+                    line_hint = excluded.line_hint,
+                    updated_at = excluded.updated_at",
+            )
+            .map_err(|e| map_sqlite_err("ins_mem_anchors_prep", e))?;
+        for a in anchors {
+            stmt.execute(params![
+                memory_id,
+                a.rel_path,
+                a.symbol_name,
+                a.anchor_kind.as_str(),
+                a.block_hash,
+                a.line_hint,
+                a.updated_at,
+            ])
+            .map_err(|e| map_sqlite_err("ins_mem_anchors_exec", e))?;
+        }
+        Ok(())
+    }
+
+    pub fn list_memory_anchors(&self, memory_id: &str) -> AppResult<Vec<MemoryAnchorRecord>> {
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "SELECT anchor_id, memory_id, rel_path, symbol_name, anchor_kind, block_hash, line_hint, updated_at
+                 FROM memory_anchors
+                 WHERE memory_id = ?1
+                 ORDER BY rel_path ASC, symbol_name ASC",
+            )
+            .map_err(|e| map_sqlite_err("list_anchors_prep", e))?;
+        let rows = stmt
+            .query_map([memory_id], |r| {
+                let ak_s: String = r.get(4)?;
+                Ok(MemoryAnchorRecord {
+                    anchor_id: r.get(0)?,
+                    memory_id: r.get(1)?,
+                    rel_path: r.get(2)?,
+                    symbol_name: r.get(3)?,
+                    anchor_kind: AnchorKind::from_str(&ak_s).unwrap_or(AnchorKind::FileStripped),
+                    block_hash: r.get(5)?,
+                    line_hint: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })
+            .map_err(|e| map_sqlite_err("list_anchors_q", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_sqlite_err("list_anchors_row", e))?);
+        }
+        Ok(out)
+    }
+
+    // === Reconcile Tickets (Vault-local atomic CAS) ===
+    pub fn insert_reconcile_ticket(&self, t: &ReconcileTicketRecord) -> AppResult<()> {
+        let cand_json = serde_json::to_string(&t.candidate_ids)?;
+        self.conn()
+            .execute(
+                "INSERT INTO reconcile_tickets(token, project_id, content_hash, candidate_ids_json, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![t.token, t.project_id, t.content_hash, cand_json, t.created_at, t.expires_at],
+            )
+            .map_err(|e| map_sqlite_err("ins_reconcile_ticket", e))?;
+        Ok(())
+    }
+
+    pub fn find_recent_reconcile_ticket(
+        &self,
+        project_id: &str,
+        content_hash: &str,
+        now: i64,
+    ) -> AppResult<Option<ReconcileTicketRecord>> {
+        self.conn()
+            .query_row(
+                "SELECT token, project_id, content_hash, candidate_ids_json, created_at, expires_at
+                 FROM reconcile_tickets
+                 WHERE project_id = ?1 AND content_hash = ?2 AND expires_at > ?3
+                 ORDER BY created_at DESC LIMIT 1",
+                params![project_id, content_hash, now],
+                |r| {
+                    let cj: String = r.get(3)?;
+                    Ok(ReconcileTicketRecord {
+                        token: r.get(0)?,
+                        project_id: r.get(1)?,
+                        content_hash: r.get(2)?,
+                        candidate_ids: serde_json::from_str(&cj).unwrap_or_default(),
+                        created_at: r.get(4)?,
+                        expires_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| map_sqlite_err("find_reconcile_ticket", e))
+    }
+
+    pub fn consume_reconcile_ticket(
+        &self,
+        token: &str,
+        project_id: &str,
+        content_hash: &str,
+        now: i64,
+    ) -> AppResult<Option<ReconcileTicketRecord>> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT token, project_id, content_hash, candidate_ids_json, created_at, expires_at
+                 FROM reconcile_tickets
+                 WHERE token = ?1 AND project_id = ?2 AND content_hash = ?3 AND expires_at > ?4",
+                params![token, project_id, content_hash, now],
+                |r| {
+                    let cj: String = r.get(3)?;
+                    Ok(ReconcileTicketRecord {
+                        token: r.get(0)?,
+                        project_id: r.get(1)?,
+                        content_hash: r.get(2)?,
+                        candidate_ids: serde_json::from_str(&cj).unwrap_or_default(),
+                        created_at: r.get(4)?,
+                        expires_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| map_sqlite_err("consume_ticket_read", e))?;
+        if row.is_some() {
+            let _ = self
+                .conn()
+                .execute("DELETE FROM reconcile_tickets WHERE token = ?1", [token]);
+        }
+        Ok(row)
+    }
+
+    pub fn prune_expired_reconcile_tickets(&self, now: i64) -> AppResult<usize> {
+        self.conn()
+            .execute("DELETE FROM reconcile_tickets WHERE expires_at <= ?1", [now])
+            .map_err(|e| map_sqlite_err("prune_reconcile_tickets", e))
     }
 
     pub fn get_memory(&self, id: &str) -> AppResult<Option<MemoryFull>> {
@@ -192,28 +463,27 @@ impl VaultStore {
         Ok(out)
     }
 
-    /// Directly filter `layer = 'L2_SEMANTIC'` in SQL so >300 L1 rows can never crowd out L2/pinned entries.
-    pub fn list_active_l2_for_gc(
+    pub fn list_active_memories_for_dream(
         &self,
         project_id: &str,
         limit: usize,
     ) -> AppResult<Vec<MemoryFull>> {
         let sql = format!(
             "{SELECT_MEMORY_FULL}
-             WHERE m.project_id = ?1 AND m.status = 'active' AND m.layer = 'L2_SEMANTIC'
+             WHERE m.project_id = ?1 AND m.status = 'active'
              ORDER BY m.pinned DESC, m.importance DESC, m.updated_at DESC
              LIMIT ?2"
         );
         let mut stmt = self
             .conn()
             .prepare(&sql)
-            .map_err(|e| map_sqlite_err("list_l2_gc_prep", e))?;
+            .map_err(|e| map_sqlite_err("list_dream_prep", e))?;
         let rows = stmt
             .query_map(params![project_id, limit as i64], row_to_memory_full)
-            .map_err(|e| map_sqlite_err("list_l2_gc_q", e))?;
+            .map_err(|e| map_sqlite_err("list_dream_q", e))?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| map_sqlite_err("list_l2_gc_row", e))?);
+            out.push(r.map_err(|e| map_sqlite_err("list_dream_row", e))?);
         }
         Ok(out)
     }
@@ -235,18 +505,38 @@ impl VaultStore {
         }
         Ok(out)
     }
+
+    pub fn list_conflict_supersede_targets(&self, project_id: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "SELECT DISTINCT supersedes_id FROM memories
+                 WHERE project_id = ?1 AND status = 'conflict' AND supersedes_id IS NOT NULL",
+            )
+            .map_err(|e| map_sqlite_err("list_conf_targets_prep", e))?;
+        let rows = stmt
+            .query_map([project_id], |r| r.get::<_, String>(0))
+            .map_err(|e| map_sqlite_err("list_conf_targets_q", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_sqlite_err("list_conf_targets_row", e))?);
+        }
+        Ok(out)
+    }
 }
 
 pub const SELECT_MEMORY_FULL: &str = "
 SELECT
-    m.doc_id, m.id, m.project_id, m.scope, m.scope_branch, m.kind, m.layer, m.status, m.pinned,
+    m.doc_id, m.id, m.project_id, m.scope, m.scope_branch, m.kind, m.status, m.pinned,
+    m.origin, m.module_scope, m.revision,
     m.title, m.summary, m.why_context, m.body, m.search_aliases,
     m.paths_json, m.symbols_json, m.tags_json, m.importance, m.confidence,
-    m.supersedes_id, m.content_hash, m.created_at, m.updated_at,
-    s.drift_status, s.drifted_since, s.verified_at, s.verified_binding,
-    s.hit_count, s.surfaced_count, s.useful_count, s.dismissed_count, s.implicit_adopt_count,
-    s.last_hit_at, s.last_surfaced_at, s.last_feedback_at, s.pin_proposed_at, s.pin_proposal_reason,
-    m.origin
+    m.supersedes_id, m.superseded_by, m.distinct_reason, m.content_hash,
+    m.valid_from, m.valid_until, m.created_at, m.updated_at,
+    s.drift_status, s.drifted_since, s.verified_at,
+    s.hit_count, s.useful_count, s.dismissed_count,
+    s.last_hit_at, s.last_feedback_at, s.cold_archived_at, s.cold_archive_reason,
+    s.pin_proposed_at, s.pin_proposal_reason
 FROM memories m
 JOIN memory_state s ON s.memory_id = m.id
 ";
@@ -254,13 +544,12 @@ JOIN memory_state s ON s.memory_id = m.id
 pub fn row_to_memory_full(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryFull> {
     let scope_s: String = r.get(3)?;
     let kind_s: String = r.get(5)?;
-    let layer_s: String = r.get(6)?;
-    let status_s: String = r.get(7)?;
-    let paths_json: String = r.get(14)?;
-    let symbols_json: String = r.get(15)?;
-    let tags_json: String = r.get(16)?;
-    let drift_s: String = r.get(23)?;
-    let origin_s: String = r.get(37)?;
+    let status_s: String = r.get(6)?;
+    let origin_s: String = r.get(8)?;
+    let paths_json: String = r.get(16)?;
+    let symbols_json: String = r.get(17)?;
+    let tags_json: String = r.get(18)?;
+    let drift_s: String = r.get(29)?;
 
     let id: String = r.get(1)?;
     let memory = MemoryRecord {
@@ -270,41 +559,44 @@ pub fn row_to_memory_full(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryFull>
         scope: Scope::from_str(&scope_s).unwrap_or(Scope::Project),
         scope_branch: r.get(4)?,
         kind: MemoryKind::from_str(&kind_s).unwrap_or(MemoryKind::Gotcha),
-        layer: MemoryLayer::from_str(&layer_s).unwrap_or(MemoryLayer::L2Semantic),
         status: MemoryStatus::from_str(&status_s).unwrap_or(MemoryStatus::Active),
-        pinned: r.get::<_, i64>(8)? != 0,
+        pinned: r.get::<_, i64>(7)? != 0,
         origin: MemoryOrigin::from_str(&origin_s).unwrap_or(MemoryOrigin::McpAgent),
-        title: r.get(9)?,
-        summary: r.get(10)?,
-        why_context: r.get(11)?,
-        body: r.get(12)?,
-        search_aliases: r.get(13)?,
+        module_scope: r.get(9)?,
+        revision: r.get(10)?,
+        title: r.get(11)?,
+        summary: r.get(12)?,
+        why_context: r.get(13)?,
+        body: r.get(14)?,
+        search_aliases: r.get(15)?,
         paths: serde_json::from_str(&paths_json).unwrap_or_default(),
         symbols: serde_json::from_str(&symbols_json).unwrap_or_default(),
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-        importance: r.get(17)?,
-        confidence: r.get(18)?,
-        supersedes_id: r.get(19)?,
-        content_hash: r.get(20)?,
-        created_at: r.get(21)?,
-        updated_at: r.get(22)?,
+        importance: r.get(19)?,
+        confidence: r.get(20)?,
+        supersedes_id: r.get(21)?,
+        superseded_by: r.get(22)?,
+        distinct_reason: r.get(23)?,
+        content_hash: r.get(24)?,
+        valid_from: r.get(25)?,
+        valid_until: r.get(26)?,
+        created_at: r.get(27)?,
+        updated_at: r.get(28)?,
     };
     let state = MemoryStateRecord {
         memory_id: id,
         drift_status: DriftStatus::from_str(&drift_s).unwrap_or(DriftStatus::Ok),
-        drifted_since: r.get(24)?,
-        verified_at: r.get(25)?,
-        verified_binding: r.get(26)?,
-        hit_count: r.get(27)?,
-        surfaced_count: r.get(28)?,
-        useful_count: r.get(29)?,
-        dismissed_count: r.get(30)?,
-        implicit_adopt_count: r.get(31)?,
-        last_hit_at: r.get(32)?,
-        last_surfaced_at: r.get(33)?,
-        last_feedback_at: r.get(34)?,
-        pin_proposed_at: r.get(35)?,
-        pin_proposal_reason: r.get(36)?,
+        drifted_since: r.get(30)?,
+        verified_at: r.get(31)?,
+        hit_count: r.get(32)?,
+        useful_count: r.get(33)?,
+        dismissed_count: r.get(34)?,
+        last_hit_at: r.get(35)?,
+        last_feedback_at: r.get(36)?,
+        cold_archived_at: r.get(37)?,
+        cold_archive_reason: r.get(38)?,
+        pin_proposed_at: r.get(39)?,
+        pin_proposal_reason: r.get(40)?,
     };
     Ok(MemoryFull { memory, state })
 }

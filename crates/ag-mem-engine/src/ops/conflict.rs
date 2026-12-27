@@ -1,9 +1,10 @@
 use super::update::{op_archive, op_update};
 use super::write::op_record;
 use super::{RecordRequest, ResolutionFields, UpdatePatch};
-use ag_mem_store::{compute_verified_binding, map_sqlite_err, VaultStore};
+use ag_mem_store::{build_memory_anchors, map_sqlite_err, verify_memory_anchors, VaultStore};
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, ErrorCode, MemoryStatus, ResolutionAction,
+    now_ts, AppError, AppResult, Config, DriftStatus, ErrorCode, MemoryStatus, ResolutionAction,
+    Scope,
 };
 use rusqlite::params;
 
@@ -11,21 +12,14 @@ fn ensure_owned(project_id: &str, mem_project_id: &str, id: &str) -> AppResult<(
     if !project_id.is_empty() && mem_project_id != project_id {
         return Err(AppError::coded(
             ErrorCode::ForbiddenWorkspace,
-            format!(
-                "memory {id} belongs to project '{mem_project_id}', not '{project_id}'"
-            ),
+            format!("memory {id} belongs to project '{mem_project_id}', not '{project_id}'"),
         ));
     }
     Ok(())
 }
 
 /// Resolve drift (`DRIFT-M-*`), aged pathless review (`REVIEW-M-*`), or explicit conflict (`M-*`).
-/// - Preserves `default_branch` when calling `op_record` so feature-branch conflicts do not flatten to `"*"`.
-/// - Closes `pinned=1` resolution loop:
-///   * `keep_pin == true` requires `is_pin_admin_active()` (human CLI).
-///   * Non-admin `Supersede` targeting a pinned memory returns `PinnedImmutable`.
-///   * Non-admin `RelocateScope` on an explicit conflict targeting a pinned memory creates a
-///     non-pinned companion memory (`supersedes_id: None`) and archives the conflict atomically.
+/// On `DRIFT-M-*` Dismiss, live `verify_memory_anchors()` MUST run first — never blindly wash drift to `ok`!
 #[allow(clippy::too_many_arguments)]
 pub fn op_resolve_conflict(
     vault: &VaultStore,
@@ -47,7 +41,7 @@ pub fn op_resolve_conflict(
     let now = now_ts();
 
     vault.with_write_tx("op_resolve_conflict", |v| {
-        // Case 1: DRIFT-M-* (stale drift or file_modified)
+        // Case 1: DRIFT-M-*
         if let Some(mid) = conflict_id.strip_prefix("DRIFT-") {
             let target = v.get_memory(mid)?.ok_or_else(|| {
                 AppError::coded(
@@ -58,19 +52,64 @@ pub fn op_resolve_conflict(
             ensure_owned(project_id, &target.memory.project_id, mid)?;
             return match action {
                 ResolutionAction::Dismiss => {
-                    let binding = compute_verified_binding(root_path, &target.memory.paths);
+                    if target.memory.scope == Scope::Project
+                        && !target.memory.paths.is_empty()
+                        && !root_path.is_empty()
+                    {
+                        let anchors = v.list_memory_anchors(mid)?;
+                        let eff_anchors = if anchors.is_empty() {
+                            let b = build_memory_anchors(
+                                mid,
+                                root_path,
+                                &target.memory.paths,
+                                &target.memory.symbols,
+                            );
+                            b.anchors
+                        } else {
+                            anchors
+                        };
+                        let rep = verify_memory_anchors(root_path, &eff_anchors);
+                        if matches!(
+                            rep.drift_status,
+                            DriftStatus::PathMissing | DriftStatus::SymbolMissing
+                        ) {
+                            return Err(AppError::invalid(format!(
+                                "refusing blind dismiss for {mid}: live anchor check reports '{}' ({})",
+                                rep.drift_status.as_str(),
+                                rep.details.join("; ")
+                            )));
+                        }
+                        if rep.drift_status != DriftStatus::Ok {
+                            // Keep honest live status instead of falsely blessing it as ok
+                            v.conn()
+                                .execute(
+                                    "UPDATE memory_state SET drift_status = ?1, verified_at = ?2 WHERE memory_id = ?3",
+                                    params![rep.drift_status.as_str(), now, mid],
+                                )
+                                .map_err(|e| map_sqlite_err("drift_dismiss_honest", e))?;
+                            return Ok(serde_json::json!({
+                                "resolved": conflict_id,
+                                "action": "dismiss_reverified",
+                                "memory_id": mid,
+                                "drift_status": rep.drift_status.as_str(),
+                                "details": rep.details,
+                            }));
+                        }
+                    }
                     v.conn()
                         .execute(
                             "UPDATE memory_state
-                             SET drift_status = 'ok', drifted_since = 0, verified_at = ?1, verified_binding = ?2
-                             WHERE memory_id = ?3",
-                            params![now, binding, mid],
+                             SET drift_status = 'ok', drifted_since = 0, verified_at = ?1
+                             WHERE memory_id = ?2",
+                            params![now, mid],
                         )
                         .map_err(|e| map_sqlite_err("drift_dismiss", e))?;
+                    v.bump_index_epoch(false)?;
                     Ok(serde_json::json!({
                         "resolved": conflict_id,
                         "action": "dismiss",
                         "memory_id": mid,
+                        "drift_status": "ok",
                     }))
                 }
                 ResolutionAction::RelocateScope => {
@@ -86,6 +125,7 @@ pub fn op_resolve_conflict(
                             paths: res.paths.clone(),
                             symbols: res.symbols.clone(),
                             verify_ok: true,
+                            expected_revision: res.expected_revision,
                             ..UpdatePatch::default()
                         },
                         cfg,
@@ -102,15 +142,12 @@ pub fn op_resolve_conflict(
                     if target.memory.pinned && !ag_mem_store::is_pin_admin_active() {
                         return Err(AppError::coded(
                             ErrorCode::PinnedImmutable,
-                            format!(
-                                "cannot supersede pinned memory {mid} outside human CLI"
-                            ),
+                            format!("cannot supersede pinned memory {mid} outside human CLI"),
                         ));
                     }
                     let req = RecordRequest {
                         scope: target.memory.scope,
                         kind: res.kind.unwrap_or(target.memory.kind),
-                        layer: res.layer.unwrap_or(target.memory.layer),
                         status: MemoryStatus::Active,
                         pinned: keep_pin && target.memory.pinned,
                         origin: target.memory.origin,
@@ -135,15 +172,11 @@ pub fn op_resolve_conflict(
                             .scope_branch
                             .clone()
                             .or_else(|| Some(target.memory.scope_branch.clone())),
+                        reconcile_mode: Some("supersede".to_string()),
+                        target_id: Some(mid.to_string()),
+                        expected_revision: res.expected_revision,
+                        ..RecordRequest::default()
                     };
-                    if target.memory.pinned && ag_mem_store::is_pin_admin_active() {
-                        v.conn()
-                            .execute(
-                                "UPDATE memories SET status = 'superseded', updated_at = ?1 WHERE id = ?2",
-                                params![now, mid],
-                            )
-                            .map_err(|e| map_sqlite_err("drift_supersede_pinned", e))?;
-                    }
                     let out = op_record(v, project_id, root_path, default_branch, &req, cfg)?;
                     Ok(serde_json::json!({
                         "resolved": conflict_id,
@@ -155,7 +188,7 @@ pub fn op_resolve_conflict(
             };
         }
 
-        // Case 2: REVIEW-M-* (aged pathless L2)
+        // Case 2: REVIEW-M-* (aged anchorless/unverified_ttl review)
         if let Some(mid) = conflict_id.strip_prefix("REVIEW-") {
             let target = v.get_memory(mid)?.ok_or_else(|| {
                 AppError::coded(
@@ -168,7 +201,11 @@ pub fn op_resolve_conflict(
                 ResolutionAction::Dismiss => {
                     v.conn()
                         .execute(
-                            "UPDATE memory_state SET verified_at = ?1 WHERE memory_id = ?2",
+                            "UPDATE memory_state
+                             SET drift_status = CASE WHEN drift_status = 'unverified_ttl' THEN 'ok' ELSE drift_status END,
+                                 drifted_since = CASE WHEN drift_status = 'unverified_ttl' THEN 0 ELSE drifted_since END,
+                                 verified_at = ?1
+                             WHERE memory_id = ?2",
                             params![now, mid],
                         )
                         .map_err(|e| map_sqlite_err("review_dismiss", e))?;
@@ -191,6 +228,7 @@ pub fn op_resolve_conflict(
                             paths: res.paths.clone(),
                             symbols: res.symbols.clone(),
                             verify_ok: true,
+                            expected_revision: res.expected_revision,
                             ..UpdatePatch::default()
                         },
                         cfg,
@@ -269,7 +307,6 @@ pub fn op_resolve_conflict(
                 let req = RecordRequest {
                     scope: cf.memory.scope,
                     kind: res.kind.unwrap_or(cf.memory.kind),
-                    layer: res.layer.unwrap_or(cf.memory.layer),
                     status: MemoryStatus::Active,
                     pinned: eff_pin,
                     origin: cf.memory.origin,
@@ -285,22 +322,24 @@ pub fn op_resolve_conflict(
                     tags: res.tags.unwrap_or(cf.memory.tags.clone()),
                     importance: res.importance.unwrap_or(cf.memory.importance),
                     confidence: 0.9,
-                    supersedes_id: eff_sup,
+                    supersedes_id: eff_sup.clone(),
                     scope_branch: res
                         .scope_branch
                         .or_else(|| Some(cf.memory.scope_branch.clone())),
+                    reconcile_mode: if eff_sup.is_some() {
+                        Some("supersede".to_string())
+                    } else {
+                        Some("keep_both".to_string())
+                    },
+                    target_id: eff_sup,
+                    expected_revision: res.expected_revision,
+                    distinct_reason: if companion_relocate {
+                        Some("companion relocation for pinned conflict".to_string())
+                    } else {
+                        None
+                    },
+                    ..RecordRequest::default()
                 };
-
-                if target_is_pinned && !companion_relocate && ag_mem_store::is_pin_admin_active() {
-                    if let Some(ref sup_id) = target_sup {
-                        v.conn()
-                            .execute(
-                                "UPDATE memories SET status = 'superseded', updated_at = ?1 WHERE id = ?2",
-                                params![now, sup_id],
-                            )
-                            .map_err(|e| map_sqlite_err("conflict_supersede_pinned", e))?;
-                    }
-                }
 
                 let out = op_record(v, project_id, root_path, default_branch, &req, cfg)?;
                 op_archive(v, project_id, conflict_id)?;

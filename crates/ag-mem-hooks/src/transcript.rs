@@ -248,7 +248,7 @@ pub fn classify_transcript_isolation(
 }
 
 /// Stream the first 8 lines (max 128KB) of `transcript_path` checking whether a genuine
-/// `<ag-memory-pin ` injection already exists (`source == "SYSTEM_SDK" && type == "SYSTEM_MESSAGE"`).
+/// `<ag-memory-index ` or `<ag-memory-pin ` injection already exists.
 pub fn transcript_has_injected_pin(transcript_path: &str) -> bool {
     if transcript_path.is_empty() {
         return false;
@@ -272,7 +272,7 @@ pub fn transcript_has_injected_pin(transcript_path: &str) -> bool {
         total_bytes += n;
         lines_seen += 1;
         let trimmed = line.trim();
-        if !trimmed.contains("<ag-memory-pin ") {
+        if !trimmed.contains("<ag-memory-index ") && !trimmed.contains("<ag-memory-pin ") {
             continue;
         }
         let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) else {
@@ -295,12 +295,67 @@ pub fn transcript_has_injected_pin(transcript_path: &str) -> bool {
                 .or_else(|| obj.get("message"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if content.contains("<ag-memory-pin ") {
+            if content.contains("<ag-memory-index ") || content.contains("<ag-memory-pin ") {
                 return true;
             }
         }
     }
     false
+}
+
+/// Inspect transcript metadata and tail for `/compact` signals S2 (inode/length rollback)
+/// and S3 (`COMPACT`/`SUMMARIZ` event in newly appended lines).
+pub fn detect_transcript_compact(
+    transcript_path: &str,
+    prev_inode: i64,
+    prev_offset: i64,
+) -> (i64, i64, bool, bool) {
+    if transcript_path.is_empty() {
+        return (prev_inode, prev_offset, false, false);
+    }
+    let path = Path::new(transcript_path);
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (prev_inode, prev_offset, false, false);
+    };
+    if !meta.is_file() {
+        return (prev_inode, prev_offset, false, false);
+    }
+    let ino = meta.ino() as i64;
+    let file_len = meta.len() as i64;
+    let s2_rollback = (prev_inode > 0 && ino != prev_inode) || (prev_offset > 0 && file_len < prev_offset);
+
+    let start = if s2_rollback {
+        (file_len - CONCLUSION_TAIL_BYTES).max(0) as u64
+    } else if prev_offset >= 0 && prev_offset < file_len {
+        prev_offset.max(file_len - CONCLUSION_TAIL_BYTES) as u64
+    } else {
+        return (ino, file_len, false, false);
+    };
+
+    let mut s3_event = false;
+    if let Ok(mut file) = File::open(path) {
+        if file.seek(SeekFrom::Start(start)).is_ok() {
+            let mut raw = Vec::new();
+            if file
+                .take(CONCLUSION_TAIL_BYTES as u64)
+                .read_to_end(&mut raw)
+                .is_ok()
+            {
+                let text = String::from_utf8_lossy(&raw);
+                for line in text.lines() {
+                    let up = line.to_ascii_uppercase();
+                    if (up.contains("COMPACT") || up.contains("SUMMARIZ") || up.contains("CONTEXT_SUMMARY"))
+                        && (up.contains("\"TYPE\"") || up.contains("\"SOURCE\""))
+                        && (up.contains("SYSTEM") || up.contains("CHECKPOINT") || up.contains("SUMMARY"))
+                    {
+                        s3_event = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (ino, file_len, s2_rollback, s3_event)
 }
 
 #[derive(Debug, Clone)]

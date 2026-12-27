@@ -176,7 +176,6 @@ pub fn cmd_import(
         let req = RecordRequest {
             scope: resolved_scope,
             kind: m.memory.kind,
-            layer: m.memory.layer,
             status: m.memory.status,
             pinned: restore_pinned && m.memory.pinned,
             origin: MemoryOrigin::Import,
@@ -192,6 +191,7 @@ pub fn cmd_import(
             confidence: m.memory.confidence,
             supersedes_id: remapped_sup,
             scope_branch: Some(norm_sb),
+            ..RecordRequest::default()
         };
         match op_record(&vault, &pid, root_path, def_branch, &req, cfg) {
             Ok(res) => {

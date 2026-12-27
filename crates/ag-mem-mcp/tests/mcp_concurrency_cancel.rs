@@ -36,7 +36,9 @@ fn mcp_dual_framing_concurrent_tools_resources_and_workspace_allowlist() {
     let allowed_ws = dir.path().join("allowed_repo");
     let blocked_ws = dir.path().join("blocked_repo");
     std::fs::create_dir_all(&allowed_ws).unwrap();
+    std::fs::write(allowed_ws.join(".ag-memory-root"), "").unwrap();
     std::fs::create_dir_all(&blocked_ws).unwrap();
+    std::fs::write(blocked_ws.join(".ag-memory-root"), "").unwrap();
 
     let mut fds = [-1i32; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -227,7 +229,9 @@ fn mcp_concurrent_12_requests_parse_error_recovery_and_cancel_notification() {
     let ws1 = dir.path().join("repo_a");
     let ws2 = dir.path().join("repo_b");
     std::fs::create_dir_all(&ws1).unwrap();
+    std::fs::write(ws1.join(".ag-memory-root"), "").unwrap();
     std::fs::create_dir_all(&ws2).unwrap();
+    std::fs::write(ws2.join(".ag-memory-root"), "").unwrap();
 
     let mut fds = [-1i32; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -358,7 +362,9 @@ fn regression_mcp_inspect_enforces_workspace_allowlist_and_global_scope() {
     let allowed_ws = dir.path().join("allowed_a");
     let blocked_ws = dir.path().join("blocked_b");
     std::fs::create_dir_all(&allowed_ws).unwrap();
+    std::fs::write(allowed_ws.join(".ag-memory-root"), "").unwrap();
     std::fs::create_dir_all(&blocked_ws).unwrap();
+    std::fs::write(blocked_ws.join(".ag-memory-root"), "").unwrap();
 
     // Register BOTH projects in runtime.db beforehand
     let rt = ag_mem_store::RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
@@ -511,10 +517,10 @@ fn mcp_wire_level_notifications_cancelled_aborts_inflight_slow_query() {
             .conn()
             .prepare(
                 "INSERT INTO memories(
-                    id, project_id, scope, scope_branch, kind, layer, status, pinned,
+                    id, project_id, scope, scope_branch, kind, status, pinned,
                     title, summary, why_context, body, search_aliases, paths_json, symbols_json,
                     tags_json, importance, confidence, supersedes_id, content_hash, created_at, updated_at
-                ) VALUES (?1, 'tpl_pid', 'project', 'main', 'gotcha', 'L2_SEMANTIC', 'active', 0,
+                ) VALUES (?1, 'tpl_pid', 'project', 'main', 'gotcha', 'active', 0,
                     ?2, ?3, 'ctx', 'body text for audit benchmark', ?4, '[]', '[]', '[]',
                     3, 0.85, NULL, ?5, ?6, ?6)",
             )
@@ -559,6 +565,7 @@ fn mcp_wire_level_notifications_cancelled_aborts_inflight_slow_query() {
     for v_idx in 0..24usize {
         let ws = dir.path().join(format!("heavy_ws_{v_idx:02}"));
         std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join(".ag-memory-root"), "").unwrap();
         let ctx = ag_mem_store::resolve_workspace(ws.to_str().unwrap(), None).unwrap();
         let proj = rt.upsert_project(&ctx, now).unwrap();
         let vp = layout.vaults_dir().join(&proj.vault_file);
@@ -776,6 +783,7 @@ fn mcp_all_6_tools_trust_hit_buffer_ro_pool_and_canonical_scope_key() {
 
     let ws = dir.path().join("pool_repo");
     std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join(".ag-memory-root"), "").unwrap();
 
     // Verify canonical write_scope_key resolves workspace_path & project_id to same vault file
     let ctx_obj = ag_mem_mcp::McpContext::new(layout.clone(), vec![]);
@@ -942,7 +950,7 @@ fn v7_ac8_ac9_ac10_framing_global_resources_schema_and_policy() {
     let rec_tool = tools_arr.iter().find(|t| t["name"] == "record").unwrap();
     assert!(rec_tool["inputSchema"]["properties"].get("confidence").is_some());
 
-    // AC-10: memory://project/__global__/pinned & status + unknown URI returns -32002
+    // memory://project/__global__/index & diagnose + unknown URI returns -32002
     let mut fds = [-1i32; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let (rd_fd, wr_fd) = (fds[0], fds[1]);
@@ -957,13 +965,13 @@ fn v7_ac8_ac9_ac10_framing_global_resources_schema_and_policy() {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "resources/read",
-        "params": { "uri": "memory://project/__global__/pinned" }
+        "params": { "uri": "memory://project/__global__/index" }
     })));
     payload.extend_from_slice(&lsp_frame(&json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "resources/read",
-        "params": { "uri": "memory://project/__global__/status" }
+        "params": { "uri": "memory://project/__global__/diagnose" }
     })));
     payload.extend_from_slice(&lsp_frame(&json!({
         "jsonrpc": "2.0",
@@ -997,7 +1005,9 @@ fn v7_ac8_ac9_ac10_framing_global_resources_schema_and_policy() {
     let allowed_ws = dir.path().join("ok_ws");
     let blocked_ws = dir.path().join("no_ws");
     std::fs::create_dir_all(&allowed_ws).unwrap();
+    std::fs::write(allowed_ws.join(".ag-memory-root"), "").unwrap();
     std::fs::create_dir_all(&blocked_ws).unwrap();
+    std::fs::write(blocked_ws.join(".ag-memory-root"), "").unwrap();
     let rt = ag_mem_store::RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
     let ok_ctx = ag_mem_store::resolve_workspace(allowed_ws.to_str().unwrap(), None).unwrap();
     let no_ctx = ag_mem_store::resolve_workspace(blocked_ws.to_str().unwrap(), None).unwrap();

@@ -6,6 +6,8 @@ use thiserror::Error;
 pub enum ErrorCode {
     DbBusy,
     ForbiddenWorkspace,
+    NonProjectWorkspace,
+    ConflictRevisionMismatch,
     PinnedImmutable,
     InvalidArchiveId,
     ConflictNotFound,
@@ -25,6 +27,8 @@ impl ErrorCode {
         match self {
             Self::DbBusy => "DB_BUSY",
             Self::ForbiddenWorkspace => "FORBIDDEN_WORKSPACE",
+            Self::NonProjectWorkspace => "NON_PROJECT_WORKSPACE",
+            Self::ConflictRevisionMismatch => "CONFLICT_REVISION_MISMATCH",
             Self::PinnedImmutable => "PINNED_IMMUTABLE",
             Self::InvalidArchiveId => "INVALID_ARCHIVE_ID",
             Self::ConflictNotFound => "CONFLICT_NOT_FOUND",

@@ -13,6 +13,21 @@ pub use signatures::{
     FIELD_DETAIL,
 };
 
+/// Build an adjacent bigram-pair disjunction FTS5 expression for an OOV CJK run.
+/// For `k >= 2` bigrams `[b1, b2, ..., bk]`, emits `(b1 AND b2) OR (b2 AND b3) ...`
+/// so at least 3 consecutive chars must match while still recalling >=67% partial hits.
+pub fn fts_oov_pair_expr(bigrams: &[String]) -> Option<String> {
+    if bigrams.len() < 2 {
+        return None;
+    }
+    let capped = &bigrams[..bigrams.len().min(6)];
+    let pairs: Vec<String> = capped
+        .windows(2)
+        .map(|w| format!("(\"{}\" AND \"{}\")", w[0].replace('"', ""), w[1].replace('"', "")))
+        .collect();
+    Some(format!("({})", pairs.join(" OR ")))
+}
+
 use cjk::segment_cjk_run;
 use ident::{emit_ascii_ident, try_emit_version};
 use lexicon::{EN_STOP_WORDS, SOFT_GENERIC_WORDS, ZH_LEXICON, ZH_STOP_WORDS};
@@ -34,6 +49,8 @@ pub struct QueryTokenSlot {
     pub base_weight: f64,
     /// Nested 2-char CJK sub-words of 3+ char lexicon hits (weight 0.55), NOT separate slots.
     pub sub_alternatives: Vec<String>,
+    /// Adjacent bigrams when this slot represents a folded OOV CJK run (`L >= 3`).
+    pub oov_bigrams: Vec<String>,
 }
 
 pub fn is_soft_generic_token(tok: &str) -> bool {
@@ -83,26 +100,38 @@ pub fn strip_leading_slash_commands(text: &str) -> &str {
 /// - Matched lexicon words emit `Exact` (or `SoftGeneric`), attaching any 2-char lexicon sub-words
 ///   into `sub_alternatives` rather than splitting them into separate slots.
 /// - Unmatched bigrams/chars emit `UnmatchedBigram` (0.55 base weight).
-fn segment_cjk_query_slots(run: &[char], out: &mut Vec<(String, QueryTokenKind, Vec<String>)>) {
+fn segment_cjk_query_slots(
+    run: &[char],
+    out: &mut Vec<(String, QueryTokenKind, Vec<String>, Vec<String>)>,
+) {
     let n = run.len();
     if n == 0 {
         return;
     }
     let mut i = 0;
     let mut unmatched: Vec<char> = Vec::new();
-    let flush_unmatched = |buf: &mut Vec<char>, out: &mut Vec<(String, QueryTokenKind, Vec<String>)>| {
+    let flush_unmatched = |buf: &mut Vec<char>,
+                           out: &mut Vec<(String, QueryTokenKind, Vec<String>, Vec<String>)>| {
         if buf.is_empty() {
             return;
         }
         let mut raw = Vec::new();
         segment_cjk_run(buf, &mut raw, false, false);
-        for tok in raw {
-            let kind = if SOFT_GENERIC_WORDS.contains(tok.as_str()) {
-                QueryTokenKind::SoftGeneric
-            } else {
-                QueryTokenKind::UnmatchedBigram
-            };
-            out.push((tok, kind, Vec::new()));
+        if raw.len() >= 2 && buf.len() >= 3 && raw.iter().all(|t| !t.starts_with("u_")) {
+            // Fold contiguous OOV CJK run into 1 slot with adjacent bigram-pair DNF alternatives
+            let capped: Vec<String> = raw.into_iter().take(6).collect();
+            let head = capped[0].clone();
+            let subs = capped[1..].to_vec();
+            out.push((head, QueryTokenKind::UnmatchedBigram, subs, capped));
+        } else {
+            for tok in raw {
+                let kind = if SOFT_GENERIC_WORDS.contains(tok.as_str()) {
+                    QueryTokenKind::SoftGeneric
+                } else {
+                    QueryTokenKind::UnmatchedBigram
+                };
+                out.push((tok, kind, Vec::new(), Vec::new()));
+            }
         }
         buf.clear();
     };
@@ -139,7 +168,7 @@ fn segment_cjk_query_slots(run: &[char], out: &mut Vec<(String, QueryTokenKind, 
                 } else {
                     QueryTokenKind::Exact
                 };
-                out.push((word, kind, subs));
+                out.push((word, kind, subs, Vec::new()));
             }
             i += matched_len;
         } else {
@@ -165,7 +194,7 @@ pub fn tokenize_query_slots(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut raw_slots: Vec<(String, QueryTokenKind, Vec<String>)> = Vec::new();
+    let mut raw_slots: Vec<(String, QueryTokenKind, Vec<String>, Vec<String>)> = Vec::new();
     let chars: Vec<char> = norm.chars().collect();
     let n = chars.len();
     let mut i = 0;
@@ -197,7 +226,7 @@ pub fn tokenize_query_slots(
             let mut toks = Vec::new();
             if try_emit_version(&raw, &mut toks) {
                 for t in toks {
-                    raw_slots.push((t, QueryTokenKind::Exact, Vec::new()));
+                    raw_slots.push((t, QueryTokenKind::Exact, Vec::new(), Vec::new()));
                 }
                 continue;
             }
@@ -220,7 +249,7 @@ pub fn tokenize_query_slots(
                     } else {
                         QueryTokenKind::Exact
                     };
-                    raw_slots.push((t, kind, Vec::new()));
+                    raw_slots.push((t, kind, Vec::new(), Vec::new()));
                 }
                 continue;
             }
@@ -232,15 +261,16 @@ pub fn tokenize_query_slots(
                 } else {
                     QueryTokenKind::Exact
                 };
-                raw_slots.push((t, kind, Vec::new()));
+                raw_slots.push((t, kind, Vec::new(), Vec::new()));
             }
         } else {
             i += 1;
         }
     }
 
-    let mut by_tok: BTreeMap<String, (QueryTokenKind, u32, Vec<String>)> = BTreeMap::new();
-    for (tok, kind, subs) in raw_slots {
+    let mut by_tok: BTreeMap<String, (QueryTokenKind, u32, Vec<String>, Vec<String>)> =
+        BTreeMap::new();
+    for (tok, kind, subs, oov) in raw_slots {
         if tok.is_empty() || tok.len() > 64 {
             continue;
         }
@@ -251,7 +281,9 @@ pub fn tokenize_query_slots(
         } else if ZH_STOP_WORDS.contains(tok.as_str()) || extra_sw.contains(&tok) {
             continue;
         }
-        let entry = by_tok.entry(tok).or_insert((kind, 0, Vec::new()));
+        let entry = by_tok
+            .entry(tok)
+            .or_insert((kind, 0, Vec::new(), Vec::new()));
         entry.1 += 1;
         // Upgrade UnmatchedBigram -> Exact if seen as Exact elsewhere
         if entry.0 == QueryTokenKind::UnmatchedBigram && kind == QueryTokenKind::Exact {
@@ -262,6 +294,9 @@ pub fn tokenize_query_slots(
                 entry.2.push(s);
             }
         }
+        if entry.3.is_empty() && !oov.is_empty() {
+            entry.3 = oov;
+        }
     }
 
     let kind_weight = |k: QueryTokenKind| match k {
@@ -270,11 +305,12 @@ pub fn tokenize_query_slots(
         QueryTokenKind::SoftGeneric => 0.25,
     };
 
-    let mut items: Vec<(String, QueryTokenKind, u32, usize, Vec<String>)> = by_tok
+    type RankedItemTuple = (String, QueryTokenKind, u32, usize, Vec<String>, Vec<String>);
+    let mut items: Vec<RankedItemTuple> = by_tok
         .into_iter()
-        .map(|(t, (k, tf, subs))| {
+        .map(|(t, (k, tf, subs, oov))| {
             let clen = t.chars().count();
-            (t, k, tf, clen, subs)
+            (t, k, tf, clen, subs, oov)
         })
         .collect();
 
@@ -293,8 +329,8 @@ pub fn tokenize_query_slots(
             QueryTokenKind::UnmatchedBigram => 1u8,
             QueryTokenKind::SoftGeneric => 0u8,
         };
-        let cmp = |a: &(String, QueryTokenKind, u32, usize, Vec<String>),
-                   b: &(String, QueryTokenKind, u32, usize, Vec<String>)| {
+        let cmp = |a: &(String, QueryTokenKind, u32, usize, Vec<String>, Vec<String>),
+                   b: &(String, QueryTokenKind, u32, usize, Vec<String>, Vec<String>)| {
             kind_rank(b.1)
                 .cmp(&kind_rank(a.1))
                 .then_with(|| b.2.cmp(&a.2))
@@ -321,12 +357,15 @@ pub fn tokenize_query_slots(
 
     items
         .into_iter()
-        .map(|(token, kind, _, _, sub_alternatives)| QueryTokenSlot {
-            token,
-            kind,
-            base_weight: kind_weight(kind),
-            sub_alternatives,
-        })
+        .map(
+            |(token, kind, _, _, sub_alternatives, oov_bigrams)| QueryTokenSlot {
+                token,
+                kind,
+                base_weight: kind_weight(kind),
+                sub_alternatives,
+                oov_bigrams,
+            },
+        )
         .collect()
 }
 

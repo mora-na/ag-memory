@@ -1,4 +1,4 @@
-# `ag-memory` Operations Runbook (v8.0.0 / Schema v8)
+# `ag-memory` Operations Runbook (v9.0.0 / Schema v9)
 
 ## 1. Installation & PATH
 
@@ -12,52 +12,64 @@ cargo build --release
 Ensure `~/.gemini/config/plugins/ag-memory/bin` is on your shell `PATH`, or invoke the full binary path `~/.gemini/config/plugins/ag-memory/bin/ag-memory`.
 
 `install` automatically:
-1. Creates a full online SQLite Backup v2 (including `telemetry.db`) at `${DATA_DIR}/backups/pre-v8-<ts>/` before migrating Schema v7 → v8 and compacting `config.toml` v1 → sparse v2.
-2. Preserves all user overrides (such as `gc.sidecar_read_only_paths`) while pruning unchanged default keys.
-3. Renders installed `mcp_config.json` with absolute binary path and `env.AG_MEMORY_DIR`.
-4. Updates `MANIFEST.sha256` and verifies it bidirectionally.
-5. Renders `~/.gemini/config/sidecars/ag-memory-gc/sidecar.json` with `CRON_TZ`, `--trigger=cron`, `gc.sidecar_read_only_paths`, and registered `project_roots` (including linked worktrees) while keeping permissions strictly limited to `mcp(ag-memory_store/gc_ops)`.
+1. Creates a full online SQLite Backup v2 (including `telemetry.db`) at `${DATA_DIR}/backups/pre-v9-<ts>/` before running the 12-step Schema v8 → v9 migration and compacting `config.toml` v1/v2 → sparse v3.
+2. Preserves valid user overrides (such as `gc.sidecar_read_only_paths`) while pruning removed legacy keys and unchanged defaults.
+3. Renders installed `mcp_config.json` with canonical absolute binary path and `env.AG_MEMORY_DIR`.
+4. Updates `MANIFEST.sha256` and verifies it bidirectionally (moving untracked legacy files to `~/.Trash`).
+5. Renders `~/.gemini/config/sidecars/ag-memory-gc/sidecar.json` with `CRON_TZ`, parent-prefix-deduplicated `sandbox.read_only_paths`, and the v9 Dreaming prompt.
 
 Restart Antigravity after upgrading so the running MCP process loads the new binary.
 
-## 2. Configuration (`config.toml`, sparse v2)
+## 2. Configuration (`config.toml`, sparse v3)
 
 Data root precedence: `--data-dir > $AG_MEMORY_DIR > $XDG_DATA_HOME/ag-memory > ~/.local/share/ag-memory`.
 
-Fresh `config.toml` uses sparse `config_version = 2` (only user-locked overrides are stored, allowing the bounded optimizer to tune non-locked keys). Inspect precedence (`defaults -> policy (tuning_policies) -> user_locked (config.toml) -> hard redlines`) anytime with:
+Fresh `config.toml` uses sparse `config_version = 3` (only explicit user overrides are stored; default values are loaded from compiled defaults). Inspect or update settings with:
 
 ```bash
-ag-memory config show --effective [--workspace <repo>]
+ag-memory config show [--effective] [--workspace <repo>]
 ag-memory config set <dotted.key> <value>
 ag-memory config unset <dotted.key>
 ag-memory config validate
+ag-memory config reset
 ```
 
-Key settings:
+Key settings & defaults:
 
-- `[optimizer]`
-  - `enabled = true`, `mode = "auto"` (`auto | shadow_only | off`) — bounded dual-lane optimizer (Lane A: Recall Canary A/B + Watchdog auto-rollback; Lane B: GC window tuning).
 - `[gc]`
-  - `cron = "0 */2 * * *"` — periodic Sidecar schedule.
-  - `sidecar_read_only_paths = []` — optional extra parent workspace roots readable in sandboxed sidecar runs (e.g. `["/path/to/your/projects"]`).
-  - `batch_limit = 200` — raw WAL event cap per 2-tier conversation envelope (`envelope_version = 2`).
-  - `completed_session_age_sec = 300`, `watermark_signal_score = 12.0` — unified readiness triggers shared by `gc-gate` and `prepare_batch`.
-  - `quiescence_sec = 900` — avoids splitting active in-flight sessions lacking `turn_stop`.
-  - `dispatch_timeout_sec = 900` — timeout before zero-progress `dispatched` runs move to `timeout_reclaimed`.
-  - `max_raw_events_per_lease = 250` — hard cap per lease (extreme sessions split cleanly on `turn_stop`).
-  - `backup_interval_hours = 72`, `backup_retain_count = 5`, `backup_hard_cap = 8` (strictly counts/evicts `auto-*` directories only).
+  - `cron = "0 */2 * * *"` — periodic Sidecar schedule (`cron_tz` auto-detected from `/etc/localtime` if unset).
+  - `sidecar_read_only_paths = []` — optional parent workspace roots readable in sandboxed sidecar runs (deduplicated by parent prefix during `install` / `doctor --sync-sidecar`).
+  - `watermark_count = 25`, `watermark_age_hours = 6`, `watermark_signal_score = 12.0`, `completed_session_age_sec = 300` — unified readiness triggers shared by `gc-gate` and `prepare_dream`.
+  - `max_batches_per_run = 4`, `batch_limit = 200`, `max_raw_events_per_lease = 250`.
+  - `lease_ttl_sec = 600`, `spawn_guard_sec = 300`, `spawn_timeout_sec = 600`, `dispatch_timeout_sec = 900`, `quiescence_sec = 900`.
+  - `backup_interval_hours = 72`, `backup_retain_count = 5`, `backup_hard_cap = 8` (counts/evicts `auto-*` directories only).
+- `[index_map]`
+  - `max_index_chars = 2400` — hard cap for the 3-Zone `<ag-memory-index>` map injected on `SessionStart` and post-compact recovery.
 - `[recall]`
-  - `min_cov_star = 0.30`, `min_score = 0.42`, `min_domain_weight = 0.80` — calibrated automatic `PreInvocation` injection gate.
-  - `orthogonal_jaccard_max = 0.05` — topic-jump cooldown exemption threshold for high-confidence hits.
-  - `max_cards = 3`, `max_recall_chars = 1100` — compact 2-line card budget (`title + summary | paths`).
+  - `extra_stop_words = []` — optional additional stop words for lexical recall.
 - `[drift]`
-  - `auto_archive_days = 30` — stale drift alert threshold.
-  - `stale_l2_auto_archive_days = 60` — auto-archive threshold for non-pinned `importance <= 3` `PathMissing` L2 rows.
-  - `bg_sweep_interval_sec = 21600` — 6-hour background `tier0_sweep`.
+  - `auto_archive_days = 30`, `stale_drift_auto_archive_days = 60`, `review_ttl_days = 90` (P4 `unverified_ttl`), `bg_sweep_interval_sec = 21600` (6h sweep incl. `__global__.db`), `gc_sweep_deadline_sec = 15`, `pathless_review_days = 30`.
+- `[dedup]`
+  - `enabled = true`, `similarity_threshold = 0.78`, `title_threshold = 0.85`.
 - `[retention]`
-  - `l1_archive_days = 14`, `recall_traces_days = 30`, `recall_traces_max_rows = 50000`, `gc_runs_days = 90`.
+  - `cold_archive_days = 120`, `cold_archive_high_imp_days = 180` (P11 7-condition `cold_archived`, pinned immune), `wal_prune_days = 90`, `wal_idempotency_days = 14`, `session_seen_days = 7`, `telemetry_days = 90`, `telemetry_max_rows = 200000`, `gc_runs_days = 90`.
+- `[security]`
+  - `scrubbing_enabled = true`, `pinned_immutable = true` (hard redline, cannot be disabled).
+- `[telemetry]`
+  - `busy_timeout_ms = 50`.
 
-## 3. Hot-Reloaded Domain Synonyms (`synonyms.toml`)
+## 3. Project Qualification & Vault Governance
+
+Auto hooks (`SessionStart`/`PreInvocation`/`PostToolUse`/`Stop`) silently skip non-project directories (home dir, container parent dirs, empty dirs). Explicit MCP calls return `NON_PROJECT_WORKSPACE` until a workspace has `.git`, a supported manifest, or `.ag-memory-root`:
+
+```bash
+ag-memory init-project [dir]              # creates .ag-memory-root marker
+ag-memory project prune-unqualified --dry-run
+ag-memory project prune-unqualified       # moves unqualified vault DBs to ~/.Trash and unregisters
+ag-memory project merge <src_pid> <dst_pid>
+```
+
+## 4. Hot-Reloaded Domain Synonyms (`synonyms.toml`)
 
 `${DATA_DIR}/synonyms.toml` hot-reloads with zero reindex required.
 
@@ -72,25 +84,50 @@ zero-downtime = ["零停机", "无损发布"]
 
 Commands: `ag-memory synonyms check | show | init | test "<query>"`.
 
-## 4. Observability, Diagnostics, Auto-Tuning & Rollback
-
-Check health, recall funnel, GC runs, learned vocab, and optimizer status:
+## 5. Observability, Sidecar Sync, Verification & Diagnostics
 
 ```bash
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory doctor --gitleaks --source-dir . --plugin-dir ~/.gemini/config/plugins/ag-memory
+~/.gemini/config/plugins/ag-memory/bin/ag-memory doctor --sync-sidecar
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory diagnose --workspace <repo> --days 14
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory gc-now --workspace <repo> --dry-run
-~/.gemini/config/plugins/ag-memory/bin/ag-memory optimize status --workspace <repo>
-~/.gemini/config/plugins/ag-memory/bin/ag-memory optimize <run|approve|rollback|freeze|unfreeze|reset> --workspace <repo>
+~/.gemini/config/plugins/ag-memory/bin/ag-memory verify <M-id> --workspace <repo>
+~/.gemini/config/plugins/ag-memory/bin/ag-memory unarchive <M-id> --workspace <repo>
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory logs --component gc_gate --limit 20
 ```
 
-- Sidecar logs: `~/.gemini/antigravity/sidecar_data/ag-memory-gc/logs/sidecar.log`.
-- Every `gc-gate` execution (`--trigger=cron|manual`) persists a row in `telemetry.db.gc_runs` with exact `decision` and `skip_reason_code` (`NO_WORK` split-brain eliminated).
-- `recall_traces` and `recall_outcomes` quantify real recall precision, adoption, `rescue_search` 3-Way root causes, and multi-tab ambiguity guards without storing raw prompt text.
-- **Rollback from v8 → v7**: v8 `ag-memory restore` intentionally fails closed (`SCHEMA_MISMATCH`) on a v7 vault snapshot to avoid mixing v7/v8 planes. To roll back cleanly, move live `runtime.db`, `telemetry.db`, `vaults/*.db`, and `config.toml` aside to a backup or Trash directory, copy the full snapshot from `${DATA_DIR}/backups/pre-v8-<ts>/` back into `${DATA_DIR}/`, and switch back to the v7 binary.
+- **`doctor --fix` safety boundary**: `doctor --fix` repairs SQLite/FTS/schema state under `${DATA_DIR}` only and **never** mutates `~/.gemini/config/**`. Run `doctor --sync-sidecar` (or `install`) explicitly when `sidecar_sandbox` reports uncovered project roots.
+- **`doctor --gitleaks`**: scans `active`, `cold_archived`, `conflict`, `archived`, `superseded`, and `wal_events` across all vaults.
+- **Dreaming & verification**: `gc-gate --trigger=cron|manual` runs 3-way readiness (`wal_due || drift_due || periodic_audit_due`) and forces a 6h `__global__.db` sweep. Use `verify` to refresh lexical code anchors / clear `unverified_ttl`, and `unarchive` (or MCP `mutate(action="restore")`) to bring a `cold_archived` memory back to `active`.
+- **Sidecar logs**: `~/.gemini/antigravity/sidecar_data/ag-memory-gc/logs/sidecar.log`.
 
-## 5. Human-Only Pin Approval Workflow
+## 6. Cross-Version Rollback Runbook (v9 → v8, 3-Plane)
+
+v9 `ag-memory restore` intentionally fails closed (`SCHEMA_MISMATCH`) on a v8 snapshot so v8/v9 planes are never mixed. To roll back cleanly using the pre-migration backup created at `${DATA_DIR}/backups/pre-v9-<ts>/`:
+
+1. Move the live v9 data planes aside using `safe-trash` (never `rm`):
+   ```bash
+   safe-trash "${DATA_DIR}/runtime.db" "${DATA_DIR}/runtime.db-wal" "${DATA_DIR}/runtime.db-shm" \
+     "${DATA_DIR}/telemetry.db" "${DATA_DIR}/telemetry.db-wal" "${DATA_DIR}/telemetry.db-shm" \
+     "${DATA_DIR}/config.toml" "${DATA_DIR}/vaults"/*.db "${DATA_DIR}/vaults"/*.db-wal "${DATA_DIR}/vaults"/*.db-shm
+   ```
+   *(Skip any `-wal`/`-shm` files that do not exist.)*
+2. Restore the full pre-v9 snapshot (all 3 planes + config):
+   ```bash
+   cp "${DATA_DIR}/backups/pre-v9-<ts>/runtime.db" "${DATA_DIR}/runtime.db"
+   cp "${DATA_DIR}/backups/pre-v9-<ts>/telemetry.db" "${DATA_DIR}/telemetry.db"
+   cp "${DATA_DIR}/backups/pre-v9-<ts>/config.toml" "${DATA_DIR}/config.toml"
+   cp "${DATA_DIR}/backups/pre-v9-<ts>/vaults/"*.db "${DATA_DIR}/vaults/"
+   ```
+   *(Restore `synonyms.toml` from the backup directory if needed.)*
+3. Reinstall or switch back to the v8.0.0 binary and verify:
+   ```bash
+   ag-memory doctor
+   ```
+   Confirm `"ok": true`, `"schema_version": 8`, and `fts_parity_ok: true` across every vault.
+4. Restart Antigravity so the MCP process reloads the v8 binary.
+
+## 7. Human-Only Pin Approval Workflow
 
 Agents can call `mutate(action="propose_pin")` but cannot set `pinned = 1`. Approve or reject from a verified human terminal:
 
@@ -102,13 +139,13 @@ ag-memory pin M-xxxx | unpin M-xxxx | add-pin ...
 ag-memory resolve-conflict <id> --action supersede --keep-pin ...
 ```
 
-## 6. Backup v2, Restore & Export/Import
+## 8. Backup v2, Restore & Export/Import
 
 - **Backup v2** (online SQLite Backup API for `vaults/*.db`, `runtime.db`, optional `telemetry.db`, `config.toml`, `synonyms.toml`, and `backup_meta.json`):
   ```bash
   ag-memory backup [--out <dir>] [--include-telemetry]
   ```
-- **Safe Staging Restore** (validates integrity + FTS parity, moves previous live files to `~/.Trash`):
+- **Safe Staging Restore** (note: `restore` operates on backup directories; use `unarchive` for `cold_archived` memories):
   ```bash
   ag-memory restore <backup_dir> --dry-run
   ag-memory restore <backup_dir> [--vault <name>]

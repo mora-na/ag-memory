@@ -4,12 +4,12 @@ use crate::dedup::audit_near_duplicates_cancellable;
 use ag_mem_store::{RuntimeStore, TelemetryStore, VaultStore, WorkspacePolicy};
 use ag_mem_text::{tokenize_query, SynonymsStore};
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, DataLayout, DriftStatus, ErrorCode, MemoryLayer,
-    MemoryStatus, Scope, GLOBAL_PROJECT_ID, GLOBAL_SLUG,
+    now_ts, AppError, AppResult, Config, DataLayout, DriftStatus, ErrorCode, MemoryStatus, Scope,
+    GLOBAL_PROJECT_ID, GLOBAL_SLUG,
 };
 use std::path::PathBuf;
 
-/// Read-only `inspect(action="status"|"audit"|"list_conflicts"|"stats"|"logs")`.
+/// Read-only `inspect(action="status"|"audit"|"list_conflicts"|"stats"|"logs"|"metrics"|"gc_runs"|"diagnose")`.
 #[allow(clippy::too_many_arguments)]
 pub fn op_inspect(
     layout: &DataLayout,
@@ -64,8 +64,6 @@ fn allowed_project_ids_for_policy(
     Ok(Some(allowed))
 }
 
-/// Allowlist-, scope-, and cancellation-aware `inspect` implementation.
-/// When `policy` is `Allowlist`, SQL filters unscoped `logs`/`stats` to allowed project IDs only.
 #[allow(clippy::too_many_arguments)]
 pub fn op_inspect_filtered(
     layout: &DataLayout,
@@ -88,7 +86,6 @@ pub fn op_inspect_filtered(
     }
     let now = now_ts();
 
-    // Enforce WorkspacePolicy for explicit workspace_path and project_id even on logs/stats
     if let Some(ws) = workspace_path.filter(|s| !s.trim().is_empty()) {
         policy.check_path(ws)?;
     }
@@ -113,7 +110,7 @@ pub fn op_inspect_filtered(
         }
     }
 
-    let resolved_pid = if matches!(action, "diagnose" | "metrics" | "gc_runs" | "tuning") {
+    let resolved_pid = if matches!(action, "diagnose" | "metrics" | "gc_runs") {
         if scope == Some(Scope::Global) {
             Some(GLOBAL_PROJECT_ID.to_string())
         } else if workspace_path.is_some() || project_id.is_some() {
@@ -135,10 +132,7 @@ pub fn op_inspect_filtered(
             crate::diagnose::op_diagnose(layout, cfg, resolved_pid.as_deref(), policy, days)
         }
         "metrics" => crate::diagnose::op_metrics(layout, cfg, resolved_pid.as_deref(), days),
-        "gc_runs" => {
-            crate::diagnose::op_gc_runs(layout, resolved_pid.as_deref(), days, limit)
-        }
-        "tuning" => crate::diagnose::op_tuning(layout, resolved_pid.as_deref()),
+        "gc_runs" => crate::diagnose::op_gc_runs(layout, resolved_pid.as_deref(), days, limit),
         "logs" => {
             let allowed_pids = allowed_project_ids_for_policy(layout, policy, cancel)?;
             let tel = TelemetryStore::open_ro(&layout.telemetry_db())?;
@@ -250,9 +244,9 @@ pub fn op_inspect_filtered(
 
                 let mut empty_aliases_count = 0usize;
                 let mut sparse_alias_ids = Vec::new();
-                let mut empty_body_count = 0usize;
                 let mut drifted_memories = Vec::new();
                 let mut stale_drift = Vec::new();
+                let mut unverified_ttl_count = 0usize;
                 let mut pathless_review = Vec::new();
                 let mut pin_proposals = Vec::new();
 
@@ -269,9 +263,8 @@ pub fn op_inspect_filtered(
                     if alias_toks.len() < 2 && sparse_alias_ids.len() < 50 {
                         sparse_alias_ids.push(m.memory.id.clone());
                     }
-                    if m.memory.layer == MemoryLayer::L2Semantic && m.memory.body.trim().is_empty()
-                    {
-                        empty_body_count += 1;
+                    if m.state.drift_status == DriftStatus::UnverifiedTtl {
+                        unverified_ttl_count += 1;
                     }
                     if m.state.drift_status != DriftStatus::Ok {
                         drifted_memories.push(serde_json::json!({
@@ -293,7 +286,6 @@ pub fn op_inspect_filtered(
                     }
                     if m.memory.scope == Scope::Project
                         && !m.memory.pinned
-                        && m.memory.layer == MemoryLayer::L2Semantic
                         && m.memory.paths.is_empty()
                         && m.state.verified_at.max(m.memory.updated_at) < pathless_cut
                     {
@@ -357,7 +349,7 @@ pub fn op_inspect_filtered(
                         "fts_parity": parity,
                         "empty_aliases_count": empty_aliases_count,
                         "sparse_alias_ids": sparse_alias_ids,
-                        "empty_body_count": empty_body_count,
+                        "unverified_ttl_count": unverified_ttl_count,
                         "drifted_memories": drifted_memories,
                         "stale_drift_count": stale_drift.len(),
                         "pathless_review_count": pathless_review.len(),

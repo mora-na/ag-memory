@@ -1,4 +1,5 @@
 pub mod backup_v2;
+pub mod code_anchor;
 pub mod config_store;
 pub mod fs_sec;
 pub mod git_ctx;
@@ -10,8 +11,12 @@ pub mod telemetry;
 pub mod vault;
 
 pub use backup_v2::{
-    create_backup_v2, create_backup_v2_with_opts, migrate_with_pre_backup_v7_to_v8, BackupV2Report,
-    MigrationV8Report,
+    create_backup_v2, create_backup_v2_with_opts, migrate_with_pre_backup_v8_to_v9, BackupV2Report,
+    MigrationV9Report,
+};
+pub use code_anchor::{
+    build_memory_anchors, token_fingerprint, verify_memory_anchors, AnchorVerifyReport,
+    BuiltAnchors, MAX_ANCHOR_FILE_BYTES,
 };
 pub use config_store::ConfigStore;
 pub use fs_sec::{
@@ -19,9 +24,12 @@ pub use fs_sec::{
     write_file_atomic_secure, BackupEvictionReport,
 };
 pub use git_ctx::{
-    allowed_workspaces_from_env, compute_verified_binding, ctx_from_project_record,
-    is_branch_merged, is_workspace_allowed, normalize_rel_path, normalize_scope_branch,
-    resolve_contained_path, resolve_workspace, strip_comments_by_ext, WorkspaceContext,
+    allowed_workspaces_from_env, canonical_remote_hash_from_url, ctx_from_project_record,
+    detect_git_renames_batch, git_show_file_at_ref, has_project_manifest, is_branch_merged,
+    is_branch_merged_3layer, is_container_parent_dir, is_workspace_allowed, local_branch_exists,
+    normalize_git_remote_url, normalize_rel_path, normalize_scope_branch,
+    read_canonical_remote_hash_for_root, resolve_contained_path, resolve_workspace,
+    resolve_workspace_with_mode, strip_comments_by_ext, ResolveMode, WorkspaceContext,
     WorkspacePolicy,
 };
 pub use pin_guard::{
@@ -32,8 +40,8 @@ pub use proc_info::{
 };
 pub use runtime::{CoordLeaseGuard, GcStateRecord, RuntimeStore};
 pub use schema::{
-    migrate_all_v7_to_v8, migrate_runtime_v7_to_v8, migrate_telemetry_v7_to_v8,
-    migrate_vault_v7_to_v8, OpenProfile,
+    migrate_all_v8_to_v9, migrate_runtime_v8_to_v9, migrate_telemetry_v8_to_v9,
+    migrate_vault_v8_to_v9, OpenProfile,
 };
 pub use telemetry::{TelemetryStore, TelemetryWriter};
 pub use vault::{

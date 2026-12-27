@@ -1,6 +1,7 @@
+use super::install::sync_sidecar_json;
 use super::verify_manifest;
 use ag_mem_store::{
-    assert_not_symlink, ensure_data_layout, map_sqlite_err, migrate_with_pre_backup_v7_to_v8,
+    assert_not_symlink, ensure_data_layout, map_sqlite_err, migrate_with_pre_backup_v8_to_v9,
     OpenProfile, RuntimeStore, VaultStore,
 };
 use ag_mem_text::SynonymsStore;
@@ -115,17 +116,11 @@ fn check_orphan_plugin_data(layout: &DataLayout) -> Option<String> {
     if active == orphan_real {
         return None;
     }
-    // Antigravity host automatically recreates empty `plugin_data/<plugin>` dirs on restart.
-    // Ignore empty directories or directories containing only `.DS_Store`.
     let has_data = std::fs::read_dir(&orphan)
         .ok()
         .map(|rd| {
             rd.flatten().any(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name == ".DS_Store" {
-                    return false;
-                }
-                true
+                e.file_name().to_string_lossy() != ".DS_Store"
             })
         })
         .unwrap_or(false);
@@ -139,36 +134,42 @@ fn check_orphan_plugin_data(layout: &DataLayout) -> Option<String> {
     ))
 }
 
-/// Verify `ag-memory` installation, Schema v8 integrity, FTS parity, `wal_episodes` consistency,
-/// `config.toml`, `synonyms.toml`, bidirectional `MANIFEST.sha256`, semantic `mcp_config.json`,
-/// orphan `plugin_data` warning (ignoring empty host dirs), and optional offline `gitleaks` audit.
+/// Verify `ag-memory` v9 integrity, Schema v9, FTS parity, `sidecar_sandbox`, `config.toml` v3,
+/// `synonyms.toml`, bidirectional `MANIFEST.sha256`, `mcp_config.json`, and optional `gitleaks`.
+/// CRITICAL: `fix == true` NEVER writes to `~/.gemini/config/**` (only explicit `sync_sidecar == true` does).
 pub fn cmd_doctor(
     layout: &DataLayout,
     fix: bool,
+    sync_sidecar: bool,
     run_gitleaks: bool,
     plugin_dir: Option<&Path>,
     source_dir: Option<&Path>,
+    sidecar_dir: Option<&Path>,
 ) -> AppResult<serde_json::Value> {
     let mut fixed_actions: Vec<String> = Vec::new();
     let expected_ver = SCHEMA_VERSION.to_string();
 
     if fix {
-        ensure_data_layout(layout)?;
-        if let Ok(mig) = migrate_with_pre_backup_v7_to_v8(layout) {
+        if layout.runtime_db().exists()
+            || layout.global_vault_db().exists()
+            || layout.config_path().exists()
+        {
+            let mig = migrate_with_pre_backup_v8_to_v9(layout)?;
             if !mig.migrated_dbs.is_empty() {
                 fixed_actions.push(format!(
-                    "migrated v7 -> v8: {} (backup: {})",
+                    "migrated v8 -> v9: {} (backup: {})",
                     mig.migrated_dbs.join(", "),
                     mig.backup_dir.as_deref().unwrap_or("none")
                 ));
             }
             if mig.config_compacted {
                 fixed_actions.push(format!(
-                    "compacted config.toml v1 -> v2 (pruned {} default keys)",
+                    "compacted config.toml -> v3 (pruned {} legacy keys)",
                     mig.config_pruned_defaults.len()
                 ));
             }
         }
+        ensure_data_layout(layout)?;
         for (name, p) in [
             ("runtime.db", layout.runtime_db()),
             ("telemetry.db", layout.telemetry_db()),
@@ -180,10 +181,24 @@ pub fn cmd_doctor(
         }
     }
 
+    let default_pdir = dirs::home_dir().map(|h| h.join(".gemini/config/plugins/ag-memory"));
+    let pdir = plugin_dir
+        .map(Path::to_path_buf)
+        .or(default_pdir.filter(|p| p.exists()));
+
+    if sync_sidecar {
+        let pd = pdir
+            .as_deref()
+            .or(source_dir)
+            .ok_or_else(|| ag_mem_types::AppError::invalid("--sync-sidecar requires plugin_dir or --source-dir"))?;
+        let sc_path = sync_sidecar_json(layout, pd, sidecar_dir)?;
+        fixed_actions.push(format!("synced sidecar.json: {sc_path}"));
+    }
+
     let mut checks: Vec<serde_json::Value> = Vec::new();
     let mut ok_all = true;
 
-    // 1. config.toml (Config v2 sparse check)
+    // 1. config.toml (Config v3)
     let loaded_cfg = layout.load_config_full();
     let cfg_ok = loaded_cfg.issue.is_none();
     if !cfg_ok {
@@ -197,8 +212,8 @@ pub fn cmd_doctor(
         "config_version": loaded_cfg.config_version,
         "expected_config_version": CONFIG_VERSION,
         "explicit_keys_count": loaded_cfg.explicit_keys.len(),
-        "legacy_v1_warning": if loaded_cfg.config_version < CONFIG_VERSION {
-            Some("config.toml is v1; run `ag-memory doctor --fix` or `ag-memory install` to compact to sparse v2")
+        "legacy_warning": if loaded_cfg.config_version < CONFIG_VERSION {
+            Some("config.toml is older than v3; run `ag-memory doctor --fix` or `ag-memory install`")
         } else {
             None
         },
@@ -222,7 +237,7 @@ pub fn cmd_doctor(
         "error": syn_err,
     }));
 
-    // 3. Storage planes (Schema v8 + FTS parity)
+    // 3. Storage planes (Schema v9 + FTS parity)
     let mut rt_ver: Option<String> = None;
     let rt_ok = if layout.runtime_db().exists() {
         RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
@@ -270,11 +285,21 @@ pub fn cmd_doctor(
     };
     let tel_exists = layout.telemetry_db().exists();
     let (tel_ok, tel_ver) = if tel_exists {
-        ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db()).ok().flatten().map(|t| {
-            let sv = read_schema_version(t.conn(), "telemetry_meta");
-            let ic = t.conn().query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0)).ok();
-            (ic.as_deref() == Some("ok") && sv.as_deref() == Some(expected_ver.as_str()), sv)
-        }).unwrap_or((false, None))
+        ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db())
+            .ok()
+            .flatten()
+            .map(|t| {
+                let sv = read_schema_version(t.conn(), "telemetry_meta");
+                let ic = t
+                    .conn()
+                    .query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0))
+                    .ok();
+                (
+                    ic.as_deref() == Some("ok") && sv.as_deref() == Some(expected_ver.as_str()),
+                    sv,
+                )
+            })
+            .unwrap_or((false, None))
     } else {
         (true, None)
     };
@@ -297,11 +322,11 @@ pub fn cmd_doctor(
         "orphan_plugin_data_warning": check_orphan_plugin_data(layout),
     }));
 
-    // 4. Project vaults + v8 health invariants (gc_state FK orphans, pending_surfaced backlog, learned_vocab, sidecar ro_paths)
+    // 4. Project vaults + independent sidecar_sandbox check
     let mut vault_checks = Vec::new();
     let mut gc_state_orphans = 0i64;
-    let mut pending_surfaced_backlog = 0usize;
     let mut uncovered_roots: Vec<String> = Vec::new();
+    let mut sidecar_present = false;
     if let Ok(Some(rt)) =
         RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
     {
@@ -314,11 +339,15 @@ pub fn cmd_doctor(
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        pending_surfaced_backlog = rt.count_pending_surfaced_total().unwrap_or(0);
 
-        if let Some(home) = dirs::home_dir() {
-            let sc_file = home.join(".gemini/config/sidecars/ag-memory-gc/sidecar.json");
-            if let Ok(raw) = std::fs::read_to_string(&sc_file) {
+        let sc_file = match sidecar_dir {
+            Some(d) => Some(d.join("sidecar.json")),
+            None => dirs::home_dir()
+                .map(|h| h.join(".gemini/config/sidecars/ag-memory-gc/sidecar.json")),
+        };
+        if let Some(sc_path) = sc_file {
+            if let Ok(raw) = std::fs::read_to_string(&sc_path) {
+                sidecar_present = true;
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                     let ro_paths: Vec<String> = val
                         .pointer("/sandbox/read_only_paths")
@@ -335,9 +364,9 @@ pub fn cmd_doctor(
                                 if !Path::new(&rp).exists() {
                                     continue;
                                 }
-                                let covered = ro_paths.iter().any(|base| {
-                                    ag_mem_types::path_matches_prefix(&rp, base)
-                                });
+                                let covered = ro_paths
+                                    .iter()
+                                    .any(|base| ag_mem_types::path_matches_prefix(&rp, base));
                                 if !covered {
                                     uncovered_roots.push(rp);
                                 }
@@ -350,7 +379,7 @@ pub fn cmd_doctor(
 
         for p in rt.list_projects()? {
             let vp = layout.vaults_dir().join(&p.vault_file);
-            let (mut vok, mut parity_ok, sver, mut ep_drift_cnt, mut pend_mismatch, vocab_cnt) =
+            let (mut vok, mut parity_ok, sver, mut ep_drift_cnt, mut pend_mismatch, fk_errs) =
                 if vp.exists() {
                     if fix && ensure_incremental_auto_vacuum(&vp).unwrap_or(false) {
                         fixed_actions.push(format!("{}: auto_vacuum=INCREMENTAL", p.vault_file));
@@ -370,17 +399,15 @@ pub fn cmd_doctor(
                                 .pending_wal_stats(&p.project_id)
                                 .map(|(c, _)| c)
                                 .unwrap_or(p.pending_wal_count);
-                            let vc: i64 = v
+                            let fke: i64 = v
                                 .conn()
-                                .query_row(
-                                    "SELECT COUNT(*) FROM vault_learned_vocab WHERE status = 'active'",
-                                    [],
-                                    |r| r.get(0),
-                                )
+                                .prepare("PRAGMA foreign_key_check;")
+                                .ok()
+                                .and_then(|mut s| s.query_map([], |_| Ok(1i64)).ok().map(|rs| rs.count() as i64))
                                 .unwrap_or(0);
-                            (i_ok, p_ok, sv, ep_d, actual_pend != p.pending_wal_count, vc)
+                            (i_ok, p_ok, sv, ep_d, actual_pend != p.pending_wal_count, fke)
                         })
-                        .unwrap_or((false, false, None, 0, false, 0))
+                        .unwrap_or((false, false, None, 0, false, 1))
                 } else {
                     (true, true, Some(expected_ver.clone()), 0, false, 0)
                 };
@@ -393,7 +420,11 @@ pub fn cmd_doctor(
                             .unwrap_or(false);
                         fixed_actions.push(format!("{}: reindex_all", p.vault_file));
                     }
-                    if ep_drift_cnt > 0 && pv_rw.recompute_all_wal_episodes(&p.project_id, now_ts()).is_ok() {
+                    if ep_drift_cnt > 0
+                        && pv_rw
+                            .recompute_all_wal_episodes(&p.project_id, now_ts())
+                            .is_ok()
+                    {
                         ep_drift_cnt = pv_rw
                             .check_wal_episodes_drift(&p.project_id)
                             .map(|d| d.len())
@@ -423,7 +454,7 @@ pub fn cmd_doctor(
                 }
             }
             let ver_ok = sver.as_deref() == Some(expected_ver.as_str());
-            vok = vok && parity_ok && ver_ok && ep_drift_cnt == 0 && !pend_mismatch;
+            vok = vok && parity_ok && ver_ok && ep_drift_cnt == 0 && !pend_mismatch && fk_errs == 0;
             if !vok {
                 ok_all = false;
             }
@@ -434,13 +465,14 @@ pub fn cmd_doctor(
                 "ok": vok,
                 "schema_version": sver,
                 "fts_parity_ok": parity_ok,
+                "foreign_key_errors": fk_errs,
                 "wal_episode_drift_count": ep_drift_cnt,
                 "pending_wal_count_mismatch": pend_mismatch,
-                "active_learned_vocab_count": vocab_cnt,
             }));
         }
     }
-    if gc_state_orphans > 0 {
+    let sidecar_ok = uncovered_roots.is_empty();
+    if gc_state_orphans > 0 || !sidecar_ok {
         ok_all = false;
     }
     checks.push(serde_json::json!({
@@ -449,18 +481,19 @@ pub fn cmd_doctor(
         "vaults": vault_checks,
     }));
     checks.push(serde_json::json!({
-        "check": "v8_runtime_health",
+        "check": "sidecar_sandbox",
+        "ok": sidecar_ok,
+        "sidecar_present": sidecar_present,
+        "uncovered_project_roots": uncovered_roots,
+        "hint": if sidecar_ok { None } else { Some("run `ag-memory doctor --sync-sidecar`") },
+    }));
+    checks.push(serde_json::json!({
+        "check": "v9_runtime_health",
         "ok": gc_state_orphans == 0,
         "gc_state_orphan_count": gc_state_orphans,
-        "pending_surfaced_backlog": pending_surfaced_backlog,
-        "sidecar_uncovered_project_roots": uncovered_roots,
     }));
 
-    // 5. Bidirectional MANIFEST.sha256 + semantic mcp_config.json check
-    let default_pdir = dirs::home_dir().map(|h| h.join(".gemini/config/plugins/ag-memory"));
-    let pdir = plugin_dir
-        .map(Path::to_path_buf)
-        .or(default_pdir.filter(|p| p.exists()));
+    // 5. Bidirectional MANIFEST.sha256 + mcp_config.json check
     if let Some(pd) = pdir {
         let manifest_path = pd.join("MANIFEST.sha256");
         if manifest_path.exists() {
@@ -490,7 +523,7 @@ pub fn cmd_doctor(
         checks.push(mcp_check);
     }
 
-    // 6. Optional offline gitleaks audit across ALL statuses, text fields, and wal_events
+    // 6. Optional offline gitleaks audit across ALL statuses (INCLUDING cold_archived!)
     if run_gitleaks {
         let gl_status = run_offline_gitleaks_audit(layout)?;
         if !gl_status["ok"].as_bool().unwrap_or(false) {
@@ -514,6 +547,7 @@ fn dump_vault_for_gitleaks(vp: &Path, out: &mut String) {
     };
     for st in [
         MemoryStatus::Active,
+        MemoryStatus::ColdArchived,
         MemoryStatus::Conflict,
         MemoryStatus::Archived,
         MemoryStatus::Superseded,

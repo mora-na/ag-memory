@@ -1,0 +1,1922 @@
+use crate::git_ctx::resolve_contained_path;
+use ag_mem_types::{now_ts, sha256_hex, AnchorKind, DriftStatus, MemoryAnchorRecord};
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+
+pub const MAX_ANCHOR_FILE_BYTES: usize = 1024 * 1024; // 1 MiB cap
+
+#[derive(Debug, Clone)]
+pub struct BuiltAnchors {
+    pub anchors: Vec<MemoryAnchorRecord>,
+    pub unresolved_symbols: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnchorVerifyReport {
+    pub drift_status: DriftStatus,
+    pub details: Vec<String>,
+    pub missing_paths: Vec<String>,
+    pub missing_symbols: Vec<String>,
+    pub modified_symbols: Vec<String>,
+    pub modified_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Java,
+    Rust,
+    JsTs,
+    Vue,
+    Python,
+    Properties,
+    Toml,
+    Json,
+    Yaml,
+    XmlHtml,
+    Shell,
+    Sql,
+    Markdown,
+    Other,
+}
+
+impl Lang {
+    fn from_path(path: &str) -> Self {
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "java" | "kt" | "scala" => Self::Java,
+            "rs" => Self::Rust,
+            "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => Self::JsTs,
+            "vue" => Self::Vue,
+            "py" => Self::Python,
+            "properties" => Self::Properties,
+            "toml" => Self::Toml,
+            "json" => Self::Json,
+            "yml" | "yaml" => Self::Yaml,
+            "xml" | "html" | "htm" | "svg" => Self::XmlHtml,
+            "sh" | "bash" | "zsh" => Self::Shell,
+            "sql" => Self::Sql,
+            "md" | "markdown" => Self::Markdown,
+            _ => Self::Other,
+        }
+    }
+
+    fn is_code_block_lang(self) -> bool {
+        matches!(self, Self::Java | Self::Rust | Self::JsTs | Self::Vue | Self::Python)
+    }
+
+    fn is_config_lang(self) -> bool {
+        matches!(self, Self::Properties | Self::Toml | Self::Json | Self::Yaml)
+    }
+}
+
+/// Safe read of a regular non-symlink file capped at `MAX_ANCHOR_FILE_BYTES`.
+fn read_file_safe_utf8(root: &Path, rel: &str) -> Result<String, String> {
+    let Some(full) = resolve_contained_path(root, rel) else {
+        return Err("outside_or_escape".to_string());
+    };
+    let meta = std::fs::symlink_metadata(&full).map_err(|_| "missing".to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("symlink_rejected".to_string());
+    }
+    if !meta.is_file() {
+        return Err("not_regular_file".to_string());
+    }
+    if meta.len() as usize > MAX_ANCHOR_FILE_BYTES {
+        return Err("exceeds_1mib_limit".to_string());
+    }
+    let bytes = std::fs::read(&full).map_err(|_| "read_error".to_string())?;
+    String::from_utf8(bytes).map_err(|_| "non_utf8".to_string())
+}
+
+fn dir_listing_hash(dir: &Path) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | "node_modules" | "dist" | "build" | "__pycache__"
+            ) {
+                continue;
+            }
+            entries.push(name);
+        }
+    }
+    entries.sort();
+    short_hash(&entries.join("\n"))
+}
+
+fn short_hash(s: &str) -> String {
+    sha256_hex(s.as_bytes()).chars().take(16).collect()
+}
+
+/// Build semantic-preserving token fingerprint.
+/// Strips comments, whitespace/indentation, trailing commas, optional line-end semicolons,
+/// and single/double quote style differences, while STRICTLY preserving ALL logical,
+/// comparison, and arithmetic operators plus `{ } ( ) [ ]` delimiters.
+pub fn token_fingerprint(code: &str, lang: Lang) -> String {
+    let toks = lex_semantic_tokens(code, lang);
+    short_hash(&toks.join("\x1f"))
+}
+
+fn lex_semantic_tokens(src: &str, lang: Lang) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut out: Vec<String> = Vec::new();
+    let mut brace_stack: Vec<usize> = Vec::new(); // template literal `${...}` brace nesting
+    let mut in_template = false;
+    let mut last_tok_allows_regex = true;
+
+    let push_op = |tok: String, out: &mut Vec<String>, allow_re: &mut bool| {
+        if tok == ";" {
+            // Strip optional semicolons to stay resilient to prettier/formatter style churn.
+            *allow_re = true;
+            return;
+        }
+        if tok == "," {
+            // Deferred trailing comma check handled before closing delimiters.
+            out.push(tok);
+            *allow_re = true;
+            return;
+        }
+        if matches!(tok.as_str(), "}" | ")" | "]")
+            && out.last().map(|s| s.as_str()) == Some(",")
+        {
+            out.pop();
+        }
+        *allow_re = matches!(
+            tok.as_str(),
+            "(" | "["
+                | "{"
+                | ","
+                | ":"
+                | "?"
+                | "="
+                | "=="
+                | "!="
+                | "<"
+                | ">"
+                | "<="
+                | ">="
+                | "&&"
+                | "||"
+                | "!"
+                | "~"
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "&"
+                | "|"
+                | "^"
+                | "=>"
+                | "->"
+        );
+        out.push(tok);
+    };
+
+    while i < n {
+        if in_template {
+            let b = bytes[i];
+            if b == b'\\' {
+                out.push("T_ESC".to_string());
+                i += if i + 1 < n && bytes[i + 1].is_ascii() { 2 } else { 1 };
+                continue;
+            }
+            if b == b'`' {
+                in_template = false;
+                out.push("`".to_string());
+                last_tok_allows_regex = false;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+                in_template = false;
+                brace_stack.push(0);
+                out.push("${".to_string());
+                last_tok_allows_regex = true;
+                i += 2;
+                continue;
+            }
+            let start = i;
+            while i < n && bytes[i] != b'`' && bytes[i] != b'\\' {
+                if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+                    break;
+                }
+                i += 1;
+            }
+            let chunk = String::from_utf8_lossy(&bytes[start..i]);
+            if !chunk.is_empty() {
+                out.push(format!("T:{chunk}"));
+            }
+            continue;
+        }
+
+        let b = bytes[i];
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // XML/HTML comments
+        if matches!(lang, Lang::XmlHtml | Lang::Vue)
+            && bytes[i..].starts_with(b"<!--")
+        {
+            if let Some(rel) = src[i + 4..].find("-->") {
+                i += 4 + rel + 3;
+                continue;
+            }
+            break;
+        }
+
+        // Hash comments (Python / Shell / YAML / Properties)
+        if b == b'#'
+            && matches!(
+                lang,
+                Lang::Python | Lang::Shell | Lang::Yaml | Lang::Properties | Lang::Toml
+            )
+        {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // SQL `--` line comments
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' && lang == Lang::Sql {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // `//` line comments
+        if b == b'/'
+            && i + 1 < n
+            && bytes[i + 1] == b'/'
+            && matches!(lang, Lang::Java | Lang::Rust | Lang::JsTs | Lang::Vue | Lang::Json)
+        {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // `/* ... */` block comments (nested for Rust)
+        if b == b'/'
+            && i + 1 < n
+            && bytes[i + 1] == b'*'
+            && matches!(lang, Lang::Java | Lang::Rust | Lang::JsTs | Lang::Vue | Lang::Sql)
+        {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if lang == Lang::Rust && i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Rust raw strings r#"..."#
+        if lang == Lang::Rust && b == b'r' {
+            if let Some((end, content)) = scan_rust_raw_string(src, i) {
+                out.push(format!("S:{content}"));
+                last_tok_allows_regex = false;
+                i = end;
+                continue;
+            }
+        }
+
+        // Triple-quoted strings (Java text block / Python docstring)
+        if matches!(lang, Lang::Java | Lang::Python)
+            && (bytes[i..].starts_with(b"\"\"\"") || (lang == Lang::Python && bytes[i..].starts_with(b"'''")))
+        {
+            let delim = &bytes[i..i + 3];
+            let start = i + 3;
+            i = start;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1].is_ascii() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(delim) {
+                    break;
+                }
+                i += 1;
+            }
+            let content = String::from_utf8_lossy(&bytes[start..i.min(n)]);
+            out.push(format!("S:{content}"));
+            last_tok_allows_regex = false;
+            i = (i + 3).min(n);
+            continue;
+        }
+
+        // Backtick template literal (JS/TS/Vue)
+        if b == b'`' && matches!(lang, Lang::JsTs | Lang::Vue) {
+            in_template = true;
+            out.push("`".to_string());
+            i += 1;
+            continue;
+        }
+
+        // String / char literals (with Rust lifetime guard!)
+        if b == b'"' || b == b'\'' {
+            if lang == Lang::Rust && b == b'\'' && !is_rust_char_literal(src, i) {
+                // Lifetime tick (e.g. 'a, 'static, '_)
+                out.push("'".to_string());
+                last_tok_allows_regex = false;
+                i += 1;
+                continue;
+            }
+            let quote = b;
+            let start = i + 1;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1].is_ascii() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    break;
+                }
+                i += 1;
+            }
+            let content = String::from_utf8_lossy(&bytes[start..i.min(n)]);
+            // Normalize single vs double quote style by emitting canonical `S:` token
+            out.push(format!("S:{content}"));
+            last_tok_allows_regex = false;
+            i = (i + 1).min(n);
+            continue;
+        }
+
+        // JS/TS Regex literal disambiguation
+        if b == b'/' && matches!(lang, Lang::JsTs | Lang::Vue) && last_tok_allows_regex {
+            if let Some((end, pat)) = scan_js_regex(src, i) {
+                out.push(format!("RE:{pat}"));
+                last_tok_allows_regex = false;
+                i = end;
+                continue;
+            }
+        }
+
+        // Template brace depth tracking
+        if b == b'{' && !brace_stack.is_empty() {
+            if let Some(top) = brace_stack.last_mut() {
+                *top += 1;
+            }
+        } else if b == b'}' && !brace_stack.is_empty() {
+            if let Some(top) = brace_stack.last_mut() {
+                if *top == 0 {
+                    brace_stack.pop();
+                    in_template = true;
+                    out.push("}".to_string());
+                    i += 1;
+                    continue;
+                } else {
+                    *top -= 1;
+                }
+            }
+        }
+
+        // Two-char semantic operators (byte-slice safe on multi-byte UTF-8)
+        if i + 1 < n {
+            let two_op = match &bytes[i..i + 2] {
+                b"==" => Some("=="),
+                b"!=" => Some("!="),
+                b"<=" => Some("<="),
+                b">=" => Some(">="),
+                b"&&" => Some("&&"),
+                b"||" => Some("||"),
+                b"->" => Some("->"),
+                b"=>" => Some("=>"),
+                b"::" => Some("::"),
+                _ => None,
+            };
+            if let Some(two) = two_op {
+                push_op(two.to_string(), &mut out, &mut last_tok_allows_regex);
+                i += 2;
+                continue;
+            }
+        }
+
+        // Single-char semantic operators & delimiters
+        if matches!(
+            b,
+            b'!' | b'~'
+                | b'<'
+                | b'>'
+                | b'='
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'&'
+                | b'|'
+                | b'^'
+                | b'?'
+                | b':'
+                | b'{'
+                | b'}'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b','
+                | b';'
+                | b'.'
+                | b'@'
+                | b'#'
+        ) {
+            push_op((b as char).to_string(), &mut out, &mut last_tok_allows_regex);
+            i += 1;
+            continue;
+        }
+
+        // Identifier / number / UTF-8 word
+        let start = i;
+        let ch = src[i..].chars().next().unwrap();
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let word = &src[start..i];
+            last_tok_allows_regex = matches!(
+                word,
+                "return"
+                    | "case"
+                    | "throw"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "instanceof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "else"
+                    | "do"
+                    | "yield"
+                    | "await"
+            );
+            out.push(word.to_string());
+        } else {
+            let clen = ch.len_utf8();
+            out.push(src[i..i + clen].to_string());
+            last_tok_allows_regex = false;
+            i += clen;
+        }
+    }
+    out
+}
+
+fn is_rust_char_literal(src: &str, quote_pos: usize) -> bool {
+    let rest = &src[quote_pos + 1..];
+    let mut chars = rest.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return false;
+    };
+    if first == '\\' {
+        // Escaped char literal: '\n', '\x7f', '\u{1234}'
+        let Some((pos2, esc)) = chars.next() else {
+            return false;
+        };
+        if esc == 'u' {
+            let after_u = &rest[pos2 + esc.len_utf8()..];
+            if let Some(end_brace) = after_u.find('}') {
+                return after_u[end_brace + 1..].starts_with('\'');
+            }
+            return false;
+        }
+        if esc == 'x' {
+            let after_x = &rest[pos2 + 1..];
+            return after_x.len() >= 3 && after_x.as_bytes()[2] == b'\'';
+        }
+        let after = &rest[pos2 + esc.len_utf8()..];
+        return after.starts_with('\'');
+    }
+    // Single char followed immediately by closing quote
+    let after = &rest[first.len_utf8()..];
+    after.starts_with('\'')
+}
+
+fn scan_rust_raw_string(src: &str, pos: usize) -> Option<(usize, &str)> {
+    let bytes = src.as_bytes();
+    if bytes.get(pos) != Some(&b'r') {
+        return None;
+    }
+    // Check that 'r' is not preceded by ident char
+    if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+        return None;
+    }
+    let mut j = pos + 1;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let content_start = j + 1;
+    let mut close = String::with_capacity(1 + hashes);
+    close.push('"');
+    for _ in 0..hashes {
+        close.push('#');
+    }
+    let rel_end = src[content_start..].find(&close)?;
+    let content_end = content_start + rel_end;
+    Some((content_end + close.len(), &src[content_start..content_end]))
+}
+
+fn scan_js_regex(src: &str, slash_pos: usize) -> Option<(usize, &str)> {
+    let bytes = src.as_bytes();
+    if slash_pos + 1 >= bytes.len() {
+        return None;
+    }
+    let next = bytes[slash_pos + 1];
+    if next == b'/' || next == b'*' {
+        return None;
+    }
+    let mut i = slash_pos + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii() {
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+        } else if b == b']' {
+            in_class = false;
+        } else if b == b'/' && !in_class {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            return Some((end, &src[slash_pos + 1..i]));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Mask comments and string literals with spaces (preserving byte offsets and newlines!)
+/// so structural brace/paren matching never gets fooled by `{`, `}`, or keywords in strings/comments.
+fn mask_non_code(src: &str, lang: Lang) -> Vec<u8> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    let mut brace_stack: Vec<usize> = Vec::new();
+    let mut in_template = false;
+    let mut last_tok_allows_regex = true;
+
+    let mask_range = |buf: &mut [u8], start: usize, end: usize| {
+        let len = buf.len();
+        for slot in &mut buf[start..end.min(len)] {
+            if *slot != b'\n' {
+                *slot = b' ';
+            }
+        }
+    };
+
+    while i < n {
+        if in_template {
+            let b = bytes[i];
+            if b == b'\\' {
+                let step = if i + 1 < n && bytes[i + 1].is_ascii() { 2 } else { 1 };
+                mask_range(&mut out, i, i + step);
+                i += step;
+                continue;
+            }
+            if b == b'`' {
+                out[i] = b' ';
+                in_template = false;
+                last_tok_allows_regex = false;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+                in_template = false;
+                brace_stack.push(0);
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                last_tok_allows_regex = true;
+                i += 2;
+                continue;
+            }
+            if b != b'\n' {
+                out[i] = b' ';
+            }
+            i += 1;
+            continue;
+        }
+
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(lang, Lang::XmlHtml | Lang::Vue) && bytes[i..].starts_with(b"<!--") {
+            let end = src[i + 4..].find("-->").map(|r| i + 4 + r + 3).unwrap_or(n);
+            mask_range(&mut out, i, end);
+            i = end;
+            continue;
+        }
+        if b == b'#' && matches!(lang, Lang::Python | Lang::Shell | Lang::Yaml | Lang::Properties | Lang::Toml) {
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            mask_range(&mut out, start, i);
+            continue;
+        }
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' && lang == Lang::Sql {
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            mask_range(&mut out, start, i);
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' && matches!(lang, Lang::Java | Lang::Rust | Lang::JsTs | Lang::Vue) {
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            mask_range(&mut out, start, i);
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' && matches!(lang, Lang::Java | Lang::Rust | Lang::JsTs | Lang::Vue | Lang::Sql) {
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if lang == Lang::Rust && i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            mask_range(&mut out, start, i);
+            continue;
+        }
+        if lang == Lang::Rust && b == b'r' {
+            if let Some((end, _)) = scan_rust_raw_string(src, i) {
+                mask_range(&mut out, i, end);
+                last_tok_allows_regex = false;
+                i = end;
+                continue;
+            }
+        }
+        if matches!(lang, Lang::Java | Lang::Python)
+            && (bytes[i..].starts_with(b"\"\"\"") || (lang == Lang::Python && bytes[i..].starts_with(b"'''")))
+        {
+            let delim = &bytes[i..i + 3];
+            let start = i;
+            i += 3;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1].is_ascii() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(delim) {
+                    i += 3;
+                    break;
+                }
+                i += 1;
+            }
+            mask_range(&mut out, start, i);
+            last_tok_allows_regex = false;
+            continue;
+        }
+        if b == b'`' && matches!(lang, Lang::JsTs | Lang::Vue) {
+            out[i] = b' ';
+            in_template = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            if lang == Lang::Rust && b == b'\'' && !is_rust_char_literal(src, i) {
+                last_tok_allows_regex = false;
+                i += 1;
+                continue;
+            }
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1].is_ascii() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            mask_range(&mut out, start, i);
+            last_tok_allows_regex = false;
+            continue;
+        }
+        if b == b'/' && matches!(lang, Lang::JsTs | Lang::Vue) && last_tok_allows_regex {
+            if let Some((end, _)) = scan_js_regex(src, i) {
+                mask_range(&mut out, i, end);
+                last_tok_allows_regex = false;
+                i = end;
+                continue;
+            }
+        }
+        if b == b'{' && !brace_stack.is_empty() {
+            if let Some(top) = brace_stack.last_mut() {
+                *top += 1;
+            }
+        } else if b == b'}' && !brace_stack.is_empty() {
+            if let Some(top) = brace_stack.last_mut() {
+                if *top == 0 {
+                    brace_stack.pop();
+                    out[i] = b' ';
+                    in_template = true;
+                    i += 1;
+                    continue;
+                } else {
+                    *top -= 1;
+                }
+            }
+        }
+
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                i += 1;
+            }
+            let w = &src[start..i];
+            last_tok_allows_regex = matches!(
+                w,
+                "return" | "case" | "throw" | "in" | "of" | "typeof" | "instanceof" | "void" | "delete" | "new" | "else" | "do" | "yield" | "await"
+            );
+        } else {
+            last_tok_allows_regex = matches!(
+                b,
+                b'(' | b'[' | b'{' | b',' | b':' | b'?' | b'=' | b'<' | b'>' | b'&' | b'|' | b'!' | b'~' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b';'
+            );
+            i += 1;
+        }
+    }
+    out
+}
+
+fn byte_to_line(src: &str, byte_pos: usize) -> i64 {
+    (src[..byte_pos.min(src.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1) as i64
+}
+
+fn parse_qualified_symbol(sym: &str) -> (Option<String>, String) {
+    let s = sym.trim().trim_end_matches("()");
+    if let Some((q, m)) = s.rsplit_once("::") {
+        return (Some(q.trim().to_string()), m.trim().to_string());
+    }
+    if let Some((q, m)) = s.rsplit_once('#') {
+        return (Some(q.trim().to_string()), m.trim().to_string());
+    }
+    if let Some((q, m)) = s.rsplit_once('.') {
+        return (Some(q.trim().to_string()), m.trim().to_string());
+    }
+    (None, s.to_string())
+}
+
+fn find_matching_brace(masked: &[u8], open_pos: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, &b) in masked.iter().enumerate().skip(open_pos) {
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx + 1);
+            }
+        }
+    }
+    None
+}
+
+fn is_ident_boundary_byte(b: u8) -> bool {
+    !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+fn contains_word_in_masked(masked: &[u8], needle: &str) -> Vec<usize> {
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > masked.len() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut i = 0;
+    while i + nb.len() <= masked.len() {
+        if &masked[i..i + nb.len()] == nb {
+            let left_ok = i == 0 || is_ident_boundary_byte(masked[i - 1]);
+            let right_ok =
+                i + nb.len() == masked.len() || is_ident_boundary_byte(masked[i + nb.len()]);
+            if left_ok && right_ok {
+                hits.push(i);
+            }
+            i += nb.len();
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
+/// Find declaration start on the same line by walking backward over modifiers/return type
+/// and stopping at statement/block boundaries (`{`, `}`, `;`, or `\n`), preventing single-line
+/// sibling methods/impls from polluting the symbol block hash.
+fn find_decl_start(src: &str, masked: &[u8], pos: usize) -> usize {
+    let mut start = pos;
+    while start > 0 {
+        let b = masked[start - 1];
+        if matches!(b, b'\n' | b'{' | b'}' | b';') {
+            break;
+        }
+        start -= 1;
+    }
+    while start < pos && src.as_bytes()[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    start
+}
+
+/// Walk backwards over contiguous annotation lines (`@Annotation(...)` or `#[...]`)
+/// so annotation edits trigger `symbol_modified`.
+fn extend_start_with_annotations(src: &str, masked: &[u8], mut decl_pos: usize, marker: u8) -> usize {
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(src.bytes().enumerate().filter_map(|(i, b)| if b == b'\n' { Some(i + 1) } else { None }))
+        .collect();
+    let mut cur_line_idx = match line_starts.binary_search(&decl_pos) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    while cur_line_idx > 0 {
+        let prev_start = line_starts[cur_line_idx - 1];
+        let prev_end = line_starts[cur_line_idx];
+        let prev_trimmed = std::str::from_utf8(&masked[prev_start..prev_end])
+            .unwrap_or("")
+            .trim();
+        if prev_trimmed.is_empty() {
+            break;
+        }
+        // Check if this line starts an annotation or continues a multiline annotation
+        let starts_ann = prev_trimmed.as_bytes().first() == Some(&marker)
+            || prev_trimmed.ends_with(')')
+            || prev_trimmed.ends_with(']')
+            || prev_trimmed.ends_with(',')
+            || (marker == b'#' && prev_trimmed.starts_with("#["));
+        if starts_ann {
+            // Walk back until we confirm an annotation marker begins this contiguous block
+            let mut probe = cur_line_idx - 1;
+            let mut found_marker = prev_trimmed.as_bytes().first() == Some(&marker);
+            let mut balance_paren: isize = 0;
+            let mut balance_bracket: isize = 0;
+            loop {
+                let ps = line_starts[probe];
+                let pe = line_starts[probe + 1];
+                let pt = std::str::from_utf8(&masked[ps..pe]).unwrap_or("").trim();
+                for b in pt.bytes() {
+                    match b {
+                        b')' => balance_paren += 1,
+                        b'(' => balance_paren -= 1,
+                        b']' => balance_bracket += 1,
+                        b'[' => balance_bracket -= 1,
+                        _ => {}
+                    }
+                }
+                if pt.as_bytes().first() == Some(&marker) {
+                    found_marker = true;
+                    break;
+                }
+                if balance_paren <= 0 && balance_bracket <= 0 {
+                    break;
+                }
+                if probe == 0 {
+                    break;
+                }
+                probe -= 1;
+            }
+            if found_marker {
+                decl_pos = line_starts[probe];
+                cur_line_idx = probe;
+                continue;
+            }
+        }
+        break;
+    }
+    decl_pos
+}
+
+/// Extract the enclosing Java/Rust/JS/TS/Vue symbol block(s) returning `(block_hash, line_hint)`.
+fn extract_symbol_anchor(src: &str, lang: Lang, raw_sym: &str) -> Option<(String, i64)> {
+    match lang {
+        Lang::Java => extract_java_symbol(src, raw_sym),
+        Lang::Rust => extract_rust_symbol(src, raw_sym),
+        Lang::JsTs => extract_jsts_symbol(src, raw_sym),
+        Lang::Vue => extract_vue_symbol(src, raw_sym),
+        Lang::Python => extract_python_symbol(src, raw_sym),
+        Lang::Properties => extract_properties_key(src, raw_sym),
+        Lang::Toml => extract_toml_key(src, raw_sym),
+        Lang::Json => extract_json_key(src, raw_sym),
+        Lang::Yaml => extract_yaml_key(src, raw_sym),
+        _ => None,
+    }
+}
+
+fn find_java_enclosing_types(masked: &[u8]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for kw in ["class", "interface", "enum", "record"] {
+        for pos in contains_word_in_masked(masked, kw) {
+            let after = &masked[pos + kw.len()..];
+            let mut j = 0;
+            while j < after.len() && after[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let name_start = j;
+            while j < after.len() && (after[j].is_ascii_alphanumeric() || after[j] == b'_') {
+                j += 1;
+            }
+            if j == name_start {
+                continue;
+            }
+            let name = String::from_utf8_lossy(&after[name_start..j]).to_string();
+            let mut k = pos + kw.len() + j;
+            while k < masked.len() && masked[k] != b'{' && masked[k] != b';' {
+                k += 1;
+            }
+            if k < masked.len() && masked[k] == b'{' {
+                if let Some(end) = find_matching_brace(masked, k) {
+                    out.push((name, k, end));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_java_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
+    let masked = mask_non_code(src, Lang::Java);
+    let (qual, name) = parse_qualified_symbol(raw_sym);
+    if name.is_empty() {
+        return None;
+    }
+    let types = find_java_enclosing_types(&masked);
+
+    // Direct type match (`MyClass` or `Outer.Inner`)
+    if qual.is_none() || qual.as_deref() == Some("") {
+        let mut type_blocks = Vec::new();
+        for (tname, open_brace, end) in &types {
+            if tname == &name {
+                // Find declaration start before open_brace
+                let decl_start = src[..*open_brace].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let start = extend_start_with_annotations(src, &masked, decl_start, b'@');
+                let line = byte_to_line(src, start);
+                type_blocks.push((token_fingerprint(&src[start..*end], Lang::Java), line));
+            }
+        }
+        if !type_blocks.is_empty() {
+            type_blocks.sort_by(|a, b| a.0.cmp(&b.0));
+            let line = type_blocks.iter().map(|b| b.1).min().unwrap_or(1);
+            let combined = type_blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
+            return Some((short_hash(&combined), line));
+        }
+    }
+
+    // Scope range for qualified lookup (`Outer.exec` vs `Inner.exec`)
+    let mut allowed_ranges: Vec<(usize, usize)> = Vec::new();
+    if let Some(ref q) = qual {
+        let target_type = q.rsplit('.').next().unwrap_or(q);
+        for (tname, open_brace, end) in &types {
+            if tname == target_type {
+                allowed_ranges.push((*open_brace, *end));
+            }
+        }
+        if allowed_ranges.is_empty() {
+            return None;
+        }
+    }
+
+    let is_in_allowed = |pos: usize| -> bool {
+        if allowed_ranges.is_empty() {
+            return true;
+        }
+        // Pick innermost enclosing type when checking qualifier
+        let innermost = types
+            .iter()
+            .filter(|(_, s, e)| pos > *s && pos < *e)
+            .min_by_key(|(_, s, e)| e - s);
+        if let Some((_, is, ie)) = innermost {
+            return allowed_ranges.iter().any(|(as_, ae)| *as_ == *is && *ae == *ie);
+        }
+        allowed_ranges.iter().any(|(s, e)| pos > *s && pos < *e)
+    };
+
+    let mut blocks: Vec<(String, i64)> = Vec::new();
+    for pos in contains_word_in_masked(&masked, &name) {
+        if !is_in_allowed(pos) {
+            continue;
+        }
+        // Exclude call sites like `obj.foo(` or `new foo(`
+        let mut prev = pos;
+        while prev > 0 && masked[prev - 1].is_ascii_whitespace() {
+            prev -= 1;
+        }
+        if prev > 0 && matches!(masked[prev - 1], b'.' | b',' | b'(' | b'=' | b'!') {
+            continue;
+        }
+        let prev_word_start = {
+            let mut ps = prev;
+            while ps > 0 && (masked[ps - 1].is_ascii_alphanumeric() || masked[ps - 1] == b'_') {
+                ps -= 1;
+            }
+            &masked[ps..prev]
+        };
+        if matches!(
+            prev_word_start,
+            b"return" | b"new" | b"if" | b"while" | b"for" | b"switch" | b"catch" | b"throw"
+        ) {
+            continue;
+        }
+        // Must be followed by balanced `(...)` then optional throws/annotations then `{` or `;`
+        let mut j = pos + name.len();
+        while j < masked.len() && masked[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= masked.len() || masked[j] != b'(' {
+            continue;
+        }
+        let mut pdepth = 0usize;
+        let mut k = j;
+        while k < masked.len() {
+            if masked[k] == b'(' {
+                pdepth += 1;
+            } else if masked[k] == b')' {
+                pdepth -= 1;
+                if pdepth == 0 {
+                    k += 1;
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if pdepth != 0 {
+            continue;
+        }
+        // Scan past optional `throws ...` to `{` or `;`
+        let mut body_start = k;
+        while body_start < masked.len() && masked[body_start] != b'{' && masked[body_start] != b';' {
+            body_start += 1;
+        }
+        if body_start >= masked.len() {
+            continue;
+        }
+        let end = if masked[body_start] == b'{' {
+            let Some(e) = find_matching_brace(&masked, body_start) else {
+                continue;
+            };
+            e
+        } else {
+            // Check it's actually a method declaration (not a call ending with `;`)
+            // Call sites have no preceding return type/modifier on the declaration line.
+            if prev_word_start.is_empty() && (prev == 0 || masked[prev - 1] != b'>') {
+                continue;
+            }
+            body_start + 1
+        };
+
+        let decl_line_start = find_decl_start(src, &masked, pos);
+        let start = extend_start_with_annotations(src, &masked, decl_line_start, b'@');
+        let line = byte_to_line(src, start);
+        blocks.push((token_fingerprint(&src[start..end], Lang::Java), line));
+    }
+
+    if blocks.is_empty() {
+        return None;
+    }
+    // Sort overload block hashes deterministically so reordering overloads keeps hash identical!
+    blocks.sort_by(|a, b| a.0.cmp(&b.0));
+    let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
+    let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
+    Some((short_hash(&combined), min_line))
+}
+
+fn find_rust_impl_blocks(masked: &[u8]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for pos in contains_word_in_masked(masked, "impl") {
+        let mut k = pos + 4;
+        // Skip optional generic `<...>`
+        while k < masked.len() && masked[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k < masked.len() && masked[k] == b'<' {
+            let mut gdepth = 0usize;
+            while k < masked.len() {
+                if masked[k] == b'<' {
+                    gdepth += 1;
+                } else if masked[k] == b'>' {
+                    gdepth -= 1;
+                    if gdepth == 0 {
+                        k += 1;
+                        break;
+                    }
+                }
+                k += 1;
+            }
+        }
+        // Scan header up to `{`
+        let header_start = k;
+        while k < masked.len() && masked[k] != b'{' && masked[k] != b';' {
+            k += 1;
+        }
+        if k >= masked.len() || masked[k] != b'{' {
+            continue;
+        }
+        let header = String::from_utf8_lossy(&masked[header_start..k]);
+        let before_where = header.split("where").next().unwrap_or(&header);
+        let type_part = before_where
+            .split(" for ")
+            .last()
+            .unwrap_or(before_where)
+            .trim();
+        let type_name = type_part
+            .split('<')
+            .next()
+            .unwrap_or(type_part)
+            .rsplit("::")
+            .next()
+            .unwrap_or(type_part)
+            .trim()
+            .to_string();
+        if let Some(end) = find_matching_brace(masked, k) {
+            out.push((type_name, k, end));
+        }
+    }
+    out
+}
+
+fn extract_rust_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
+    let masked = mask_non_code(src, Lang::Rust);
+    let (qual, name) = parse_qualified_symbol(raw_sym);
+    if name.is_empty() {
+        return None;
+    }
+
+    let impls = find_rust_impl_blocks(&masked);
+    let allowed_ranges: Vec<(usize, usize)> = if let Some(ref q) = qual {
+        let target_type = q.rsplit("::").next().unwrap_or(q);
+        let ranges: Vec<(usize, usize)> = impls
+            .iter()
+            .filter(|(t, _, _)| t == target_type)
+            .map(|(_, s, e)| (*s, *e))
+            .collect();
+        if ranges.is_empty() {
+            return None;
+        }
+        ranges
+    } else {
+        Vec::new()
+    };
+
+    let mut blocks: Vec<(String, i64)> = Vec::new();
+    let keywords = ["fn", "struct", "enum", "trait", "type", "const", "static", "mod", "macro_rules"];
+    for kw in keywords {
+        for pos in contains_word_in_masked(&masked, kw) {
+            if !allowed_ranges.is_empty() && !allowed_ranges.iter().any(|(s, e)| pos > *s && pos < *e)
+            {
+                continue;
+            }
+            let mut j = pos + kw.len();
+            while j < masked.len() && (masked[j].is_ascii_whitespace() || masked[j] == b'!') {
+                j += 1;
+            }
+            let nstart = j;
+            while j < masked.len() && (masked[j].is_ascii_alphanumeric() || masked[j] == b'_') {
+                j += 1;
+            }
+            if &masked[nstart..j] != name.as_bytes() {
+                continue;
+            }
+            // Scan forward to `{` or `;`
+            let mut k = j;
+            while k < masked.len() && masked[k] != b'{' && masked[k] != b';' {
+                k += 1;
+            }
+            if k >= masked.len() {
+                continue;
+            }
+            let end = if masked[k] == b'{' {
+                let Some(e) = find_matching_brace(&masked, k) else {
+                    continue;
+                };
+                e
+            } else {
+                k + 1
+            };
+            let decl_line_start = find_decl_start(src, &masked, pos);
+            let start = extend_start_with_annotations(src, &masked, decl_line_start, b'#');
+            let line = byte_to_line(src, start);
+            blocks.push((token_fingerprint(&src[start..end], Lang::Rust), line));
+        }
+    }
+
+    if blocks.is_empty() {
+        return None;
+    }
+    blocks.sort_by(|a, b| a.0.cmp(&b.0));
+    let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
+    let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
+    Some((short_hash(&combined), min_line))
+}
+
+fn extract_jsts_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
+    let masked = mask_non_code(src, Lang::JsTs);
+    let (_qual, name) = parse_qualified_symbol(raw_sym);
+    if name.is_empty() {
+        return None;
+    }
+    let mut blocks: Vec<(String, i64)> = Vec::new();
+    for pos in contains_word_in_masked(&masked, &name) {
+        let mut prev = pos;
+        while prev > 0 && masked[prev - 1].is_ascii_whitespace() {
+            prev -= 1;
+        }
+        let prev_word = {
+            let mut ps = prev;
+            while ps > 0 && (masked[ps - 1].is_ascii_alphanumeric() || masked[ps - 1] == b'_') {
+                ps -= 1;
+            }
+            &masked[ps..prev]
+        };
+        let mut j = pos + name.len();
+        while j < masked.len() && masked[j].is_ascii_whitespace() {
+            j += 1;
+        }
+
+        // Case 1: function / class / interface / type declaration
+        if matches!(prev_word, b"function" | b"class" | b"interface" | b"type") {
+            let mut k = j;
+            while k < masked.len() && masked[k] != b'{' && masked[k] != b';' && masked[k] != b'\n' {
+                k += 1;
+            }
+            let end = if k < masked.len() && masked[k] == b'{' {
+                find_matching_brace(&masked, k)?
+            } else {
+                // type alias ending at `;` or newline
+                let mut e = k;
+                while e < masked.len() && masked[e] != b';' && masked[e] != b'\n' {
+                    e += 1;
+                }
+                (e + 1).min(src.len())
+            };
+            let decl_start = src[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            blocks.push((
+                token_fingerprint(&src[decl_start..end], Lang::JsTs),
+                byte_to_line(src, decl_start),
+            ));
+            continue;
+        }
+
+        // Case 2: const/let/var foo = (...) => { ... } or single-expr arrow (ASI)
+        if j < masked.len() && masked[j] == b'=' && !masked[j..].starts_with(b"==") {
+            let mut k = j + 1;
+            if let Some(arrow_rel) = std::str::from_utf8(&masked[k..])
+                .unwrap_or("")
+                .find("=>")
+            {
+                let after_arrow_pos = k + arrow_rel + 2;
+                let mut a = after_arrow_pos;
+                while a < masked.len() && masked[a].is_ascii_whitespace() {
+                    a += 1;
+                }
+                let end = if a < masked.len() && masked[a] == b'{' {
+                    find_matching_brace(&masked, a)?
+                } else {
+                    // Single-expression arrow: stop at `;` or newline (ASI)
+                    let mut e = a;
+                    while e < masked.len() && masked[e] != b';' && masked[e] != b'\n' {
+                        e += 1;
+                    }
+                    e
+                };
+                let decl_start = src[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                blocks.push((
+                    token_fingerprint(&src[decl_start..end], Lang::JsTs),
+                    byte_to_line(src, decl_start),
+                ));
+                continue;
+            }
+            // Fallback for `const foo = function(...) { ... }`
+            while k < masked.len() && masked[k] != b'{' && masked[k] != b'\n' {
+                k += 1;
+            }
+            if k < masked.len() && masked[k] == b'{' {
+                if let Some(end) = find_matching_brace(&masked, k) {
+                    let decl_start = src[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                    blocks.push((
+                        token_fingerprint(&src[decl_start..end], Lang::JsTs),
+                        byte_to_line(src, decl_start),
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        // Case 3: Object / Pinia / Vue Options method `async login(...) { ... }`
+        if j < masked.len() && masked[j] == b'(' && !matches!(prev_word, b"if" | b"for" | b"while" | b"switch" | b"catch") {
+            let mut pdepth = 0usize;
+            let mut k = j;
+            while k < masked.len() {
+                if masked[k] == b'(' {
+                    pdepth += 1;
+                } else if masked[k] == b')' {
+                    pdepth -= 1;
+                    if pdepth == 0 {
+                        k += 1;
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            while k < masked.len() && masked[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < masked.len() && masked[k] == b'{' {
+                if let Some(end) = find_matching_brace(&masked, k) {
+                    let decl_start = src[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                    blocks.push((
+                        token_fingerprint(&src[decl_start..end], Lang::JsTs),
+                        byte_to_line(src, decl_start),
+                    ));
+                }
+            }
+        }
+    }
+
+    if blocks.is_empty() {
+        return None;
+    }
+    blocks.sort_by(|a, b| a.0.cmp(&b.0));
+    let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
+    let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
+    Some((short_hash(&combined), min_line))
+}
+
+/// Extract `<script...>` block contents from a Vue SFC (skipping HTML comments).
+fn extract_vue_scripts(src: &str) -> Vec<(String, i64)> {
+    let masked = mask_non_code(src, Lang::Vue);
+    let ms = String::from_utf8_lossy(&masked);
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = ms[cursor..].find("<script") {
+        let tag_start = cursor + rel;
+        let Some(gt_rel) = ms[tag_start..].find('>') else {
+            break;
+        };
+        let body_start = tag_start + gt_rel + 1;
+        let Some(close_rel) = ms[body_start..].find("</script>") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        let line_offset = byte_to_line(src, body_start) - 1;
+        blocks.push((src[body_start..body_end].to_string(), line_offset));
+        cursor = body_end + "</script>".len();
+    }
+    blocks
+}
+
+fn extract_vue_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
+    let scripts = extract_vue_scripts(src);
+    let mut found = Vec::new();
+    for (script_body, line_off) in scripts {
+        if let Some((h, line)) = extract_jsts_symbol(&script_body, raw_sym) {
+            found.push((h, line + line_off));
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let line = found.iter().map(|x| x.1).min().unwrap_or(1);
+    let combined = found.into_iter().map(|x| x.0).collect::<Vec<_>>().join("|");
+    Some((short_hash(&combined), line))
+}
+
+fn extract_python_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
+    let (_qual, name) = parse_qualified_symbol(raw_sym);
+    if name.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        let is_def = trimmed.starts_with(&format!("def {name}("))
+            || trimmed.starts_with(&format!("async def {name}("))
+            || trimmed.starts_with(&format!("class {name}("))
+            || trimmed.starts_with(&format!("class {name}:"));
+        if !is_def {
+            i += 1;
+            continue;
+        }
+        let base_indent = line.len() - trimmed.len();
+        // Walk back over contiguous `@decorator(...)` lines
+        let mut start_line = i;
+        while start_line > 0 {
+            let prev = lines[start_line - 1].trim();
+            if prev.starts_with('@') || prev.ends_with(')') || prev.ends_with(',') {
+                let mut probe = start_line - 1;
+                let mut found_at = prev.starts_with('@');
+                while probe > 0 && !found_at {
+                    let pt = lines[probe - 1].trim();
+                    if pt.is_empty() {
+                        break;
+                    }
+                    probe -= 1;
+                    if pt.starts_with('@') {
+                        found_at = true;
+                        break;
+                    }
+                }
+                if found_at {
+                    start_line = probe;
+                    continue;
+                }
+            }
+            break;
+        }
+        // Advance forward honoring empty lines, #comments, paren depth > 0, triple quotes, and indent > base_indent
+        let mut j = i;
+        let mut paren_depth: isize = 0;
+        let mut in_triple: Option<&'static str> = None;
+        let mut saw_body_colon = false;
+        while j < lines.len() {
+            let cur = lines[j];
+            let ct = cur.trim();
+            if j > i
+                && in_triple.is_none()
+                && paren_depth <= 0
+                && saw_body_colon
+                && !ct.is_empty()
+                && !ct.starts_with('#')
+            {
+                let ind = cur.len() - cur.trim_start().len();
+                if ind <= base_indent {
+                    break;
+                }
+            }
+            // Scan parens and triple quotes on this line
+            let cb = cur.as_bytes();
+            let mut k = 0;
+            while k < cb.len() {
+                if let Some(delim) = in_triple {
+                    if cb[k] == b'\\' && k + 1 < cb.len() {
+                        k += 2;
+                        continue;
+                    }
+                    if cur[k..].starts_with(delim) {
+                        in_triple = None;
+                        k += 3;
+                        continue;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if cb[k] == b'#' {
+                    break;
+                }
+                if cur[k..].starts_with("\"\"\"") {
+                    in_triple = Some("\"\"\"");
+                    k += 3;
+                    continue;
+                }
+                if cur[k..].starts_with("'''") {
+                    in_triple = Some("'''");
+                    k += 3;
+                    continue;
+                }
+                if cb[k] == b'"' || cb[k] == b'\'' {
+                    let q = cb[k];
+                    k += 1;
+                    while k < cb.len() {
+                        if cb[k] == b'\\' && k + 1 < cb.len() {
+                            k += 2;
+                            continue;
+                        }
+                        if cb[k] == q {
+                            k += 1;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    continue;
+                }
+                match cb[k] {
+                    b'(' | b'[' | b'{' => paren_depth += 1,
+                    b')' | b']' | b'}' => paren_depth -= 1,
+                    b':' if paren_depth == 0 => saw_body_colon = true,
+                    _ => {}
+                }
+                k += 1;
+            }
+            j += 1;
+        }
+        let block = lines[start_line..j].join("\n");
+        blocks.push((token_fingerprint(&block, Lang::Python), (start_line + 1) as i64));
+        i = j;
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    blocks.sort_by(|a, b| a.0.cmp(&b.0));
+    let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
+    let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
+    Some((short_hash(&combined), min_line))
+}
+
+fn extract_properties_key(src: &str, key: &str) -> Option<(String, i64)> {
+    let target = key.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut matched = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line_no = (i + 1) as i64;
+        let t = lines[i].trim_start();
+        if t.is_empty() || t.starts_with('#') || t.starts_with('!') {
+            i += 1;
+            continue;
+        }
+        let mut logical = t.to_string();
+        while logical.ends_with('\\') && i + 1 < lines.len() {
+            logical.pop();
+            i += 1;
+            logical.push_str(lines[i].trim_start());
+        }
+        if let Some((k, v)) = logical.split_once('=').or_else(|| logical.split_once(':')) {
+            let kt = k.trim();
+            if kt == target || kt.starts_with(&format!("{target}.")) {
+                matched.push((format!("{kt}={}", v.trim()), line_no));
+            }
+        }
+        i += 1;
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    let min_line = matched.iter().map(|x| x.1).min().unwrap_or(1);
+    let combined = matched.into_iter().map(|x| x.0).collect::<Vec<_>>().join("\n");
+    Some((short_hash(&combined), min_line))
+}
+
+fn extract_toml_key(src: &str, key: &str) -> Option<(String, i64)> {
+    let target = key.trim();
+    let val: toml::Value = toml::from_str(src).ok()?;
+    let mut cur = &val;
+    for part in target.split('.') {
+        cur = cur.get(part)?;
+    }
+    let norm = serde_json::to_string(cur).unwrap_or_default();
+    let line = src
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains(target.split('.').next_back().unwrap_or(target)))
+        .map(|(i, _)| (i + 1) as i64)
+        .unwrap_or(1);
+    Some((short_hash(&norm), line))
+}
+
+fn extract_json_key(src: &str, key: &str) -> Option<(String, i64)> {
+    let target = key.trim();
+    let val: serde_json::Value = serde_json::from_str(src).ok()?;
+    let mut cur = &val;
+    for part in target.split('.') {
+        cur = cur.get(part)?;
+    }
+    let norm = serde_json::to_string(cur).unwrap_or_default();
+    let last_seg = target.split('.').next_back().unwrap_or(target);
+    let line = src
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains(&format!("\"{last_seg}\"")))
+        .map(|(i, _)| (i + 1) as i64)
+        .unwrap_or(1);
+    Some((short_hash(&norm), line))
+}
+
+fn extract_yaml_key(src: &str, key: &str) -> Option<(String, i64)> {
+    let target_last = key.trim().split('.').next_back().unwrap_or(key.trim());
+    let lines: Vec<&str> = src.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(&format!("{target_last}:")) {
+            let base_indent = line.len() - trimmed.len();
+            let mut block = vec![format!("{target_last}:{}", rest.trim())];
+            let mut j = idx + 1;
+            while j < lines.len() {
+                let nl = lines[j];
+                let nt = nl.trim_start();
+                if nt.is_empty() {
+                    block.push(String::new());
+                    j += 1;
+                    continue;
+                }
+                let ind = nl.len() - nt.len();
+                if ind <= base_indent {
+                    break;
+                }
+                block.push(nt.to_string());
+                j += 1;
+            }
+            return Some((short_hash(&block.join("\n")), (idx + 1) as i64));
+        }
+    }
+    None
+}
+
+/// Compute stripped file hash for non-block languages or unmatched files.
+pub fn file_stripped_hash(src: &str, lang: Lang) -> String {
+    if lang == Lang::Vue {
+        // Focus stripped hash on script blocks + full trimmed non-comment content
+        let scripts = extract_vue_scripts(src);
+        if !scripts.is_empty() {
+            let combined = scripts
+                .into_iter()
+                .map(|(s, _)| token_fingerprint(&s, Lang::JsTs))
+                .collect::<Vec<_>>()
+                .join("|");
+            return short_hash(&combined);
+        }
+    }
+    token_fingerprint(src, lang)
+}
+
+/// Build M paths × N symbols cross-bound `MemoryAnchorRecord`s for a memory.
+pub fn build_memory_anchors(
+    memory_id: &str,
+    root_path: &str,
+    paths: &[String],
+    symbols: &[String],
+) -> BuiltAnchors {
+    let now = now_ts();
+    if root_path.is_empty() || paths.is_empty() {
+        return BuiltAnchors {
+            anchors: Vec::new(),
+            unresolved_symbols: symbols.to_vec(),
+            warnings: Vec::new(),
+        };
+    }
+
+    let root = Path::new(root_path);
+    let mut anchors = Vec::new();
+    let mut matched_symbols: HashSet<String> = HashSet::new();
+    let mut warnings = Vec::new();
+    let mut unique_paths: BTreeSet<String> = BTreeSet::new();
+    for p in paths {
+        let t = p.trim().to_string();
+        if !t.is_empty() {
+            unique_paths.insert(t);
+        }
+    }
+
+    for rel in unique_paths.into_iter().take(24) {
+        if let Some(norm) = crate::git_ctx::normalize_rel_path(&rel, None) {
+            if let Ok(raw_meta) = std::fs::symlink_metadata(root.join(&norm)) {
+                if raw_meta.file_type().is_symlink() {
+                    warnings.push(format!("ANCHOR_SYMLINK_REJECTED:{rel}"));
+                    continue;
+                }
+            }
+        }
+        let Some(full) = resolve_contained_path(root, &rel) else {
+            warnings.push(format!("ANCHOR_PATH_OUTSIDE:{rel}"));
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            warnings.push(format!("ANCHOR_SYMLINK_REJECTED:{rel}"));
+            continue;
+        }
+        if meta.is_dir() {
+            anchors.push(MemoryAnchorRecord {
+                anchor_id: 0,
+                memory_id: memory_id.to_string(),
+                rel_path: rel,
+                symbol_name: String::new(),
+                anchor_kind: AnchorKind::DirListing,
+                block_hash: dir_listing_hash(&full),
+                line_hint: 0,
+                updated_at: now,
+            });
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let src = match read_file_safe_utf8(root, &rel) {
+            Ok(s) => s,
+            Err(reason) => {
+                warnings.push(format!("ANCHOR_SKIPPED:{rel}:{reason}"));
+                continue;
+            }
+        };
+        let lang = Lang::from_path(&rel);
+        let mut file_matched_any_sym = false;
+        if (lang.is_code_block_lang() || lang.is_config_lang()) && !symbols.is_empty() {
+            for sym in symbols {
+                if let Some((hash, line)) = extract_symbol_anchor(&src, lang, sym) {
+                    file_matched_any_sym = true;
+                    matched_symbols.insert(sym.clone());
+                    let ak = if lang.is_config_lang() {
+                        AnchorKind::ConfigKey
+                    } else {
+                        AnchorKind::SymbolBlock
+                    };
+                    anchors.push(MemoryAnchorRecord {
+                        anchor_id: 0,
+                        memory_id: memory_id.to_string(),
+                        rel_path: rel.clone(),
+                        symbol_name: sym.clone(),
+                        anchor_kind: ak,
+                        block_hash: hash,
+                        line_hint: line,
+                        updated_at: now,
+                    });
+                }
+            }
+        }
+        if !file_matched_any_sym {
+            anchors.push(MemoryAnchorRecord {
+                anchor_id: 0,
+                memory_id: memory_id.to_string(),
+                rel_path: rel,
+                symbol_name: String::new(),
+                anchor_kind: AnchorKind::FileStripped,
+                block_hash: file_stripped_hash(&src, lang),
+                line_hint: 1,
+                updated_at: now,
+            });
+        }
+    }
+
+    let mut unresolved_symbols = Vec::new();
+    for sym in symbols {
+        if !matched_symbols.contains(sym) {
+            unresolved_symbols.push(sym.clone());
+            warnings.push(format!("UNRESOLVED_SYMBOL_ANCHOR:{sym}"));
+        }
+    }
+
+    BuiltAnchors {
+        anchors,
+        unresolved_symbols,
+        warnings,
+    }
+}
+
+/// Live verify existing `MemoryAnchorRecord`s against disk (zero git subprocesses!).
+/// Priority: `PathMissing > SymbolMissing > SymbolModified > FileModified > Ok`.
+pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) -> AnchorVerifyReport {
+    let mut missing_paths = Vec::new();
+    let mut missing_symbols = Vec::new();
+    let mut modified_symbols = Vec::new();
+    let mut modified_files = Vec::new();
+    let mut details = Vec::new();
+
+    if root_path.is_empty() || anchors.is_empty() {
+        return AnchorVerifyReport {
+            drift_status: DriftStatus::Ok,
+            details,
+            missing_paths,
+            missing_symbols,
+            modified_symbols,
+            modified_files,
+        };
+    }
+
+    let root = Path::new(root_path);
+    for a in anchors {
+        let Some(full) = resolve_contained_path(root, &a.rel_path) else {
+            missing_paths.push(a.rel_path.clone());
+            details.push(format!("path_outside:{}", a.rel_path));
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            if !missing_paths.contains(&a.rel_path) {
+                missing_paths.push(a.rel_path.clone());
+            }
+            details.push(format!("path_missing:{}", a.rel_path));
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            missing_paths.push(a.rel_path.clone());
+            details.push(format!("symlink_rejected:{}", a.rel_path));
+            continue;
+        }
+        match a.anchor_kind {
+            AnchorKind::DirListing => {
+                if !meta.is_dir() {
+                    missing_paths.push(a.rel_path.clone());
+                    details.push(format!("not_dir:{}", a.rel_path));
+                } else if dir_listing_hash(&full) != a.block_hash {
+                    modified_files.push(a.rel_path.clone());
+                    details.push(format!("dir_modified:{}", a.rel_path));
+                }
+            }
+            AnchorKind::FileStripped => {
+                let Ok(src) = read_file_safe_utf8(root, &a.rel_path) else {
+                    modified_files.push(a.rel_path.clone());
+                    continue;
+                };
+                let lang = Lang::from_path(&a.rel_path);
+                if file_stripped_hash(&src, lang) != a.block_hash {
+                    modified_files.push(a.rel_path.clone());
+                    details.push(format!("file_modified:{}", a.rel_path));
+                }
+            }
+            AnchorKind::SymbolBlock | AnchorKind::ConfigKey => {
+                let Ok(src) = read_file_safe_utf8(root, &a.rel_path) else {
+                    modified_files.push(a.rel_path.clone());
+                    continue;
+                };
+                let lang = Lang::from_path(&a.rel_path);
+                match extract_symbol_anchor(&src, lang, &a.symbol_name) {
+                    None => {
+                        missing_symbols.push(format!("{}:{}", a.rel_path, a.symbol_name));
+                        details.push(format!("symbol_missing:{}:{}", a.rel_path, a.symbol_name));
+                    }
+                    Some((cur_hash, _)) => {
+                        if cur_hash != a.block_hash {
+                            modified_symbols.push(format!("{}:{}", a.rel_path, a.symbol_name));
+                            details.push(format!("symbol_modified:{}:{}", a.rel_path, a.symbol_name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let drift_status = if !missing_paths.is_empty() {
+        DriftStatus::PathMissing
+    } else if !missing_symbols.is_empty() {
+        DriftStatus::SymbolMissing
+    } else if !modified_symbols.is_empty() {
+        DriftStatus::SymbolModified
+    } else if !modified_files.is_empty() {
+        DriftStatus::FileModified
+    } else {
+        DriftStatus::Ok
+    };
+
+    AnchorVerifyReport {
+        drift_status,
+        details,
+        missing_paths,
+        missing_symbols,
+        modified_symbols,
+        modified_files,
+    }
+}

@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod install;
 pub mod pins;
 pub mod portability;
+pub mod projects;
 
 pub use backup::{cmd_backup, cmd_restore};
 pub use config_cmds::{cmd_config, cmd_synonyms, ConfigAction, SynonymsAction};
@@ -11,6 +12,7 @@ pub use doctor::cmd_doctor;
 pub use install::{cmd_install_plugin, default_binary_path};
 pub use pins::{cmd_add_pin, cmd_review_pins, cmd_set_pin};
 pub use portability::{cmd_export, cmd_import, cmd_reindex};
+pub use projects::{cmd_project_merge, cmd_project_prune_unqualified};
 
 use ag_mem_types::{sha256_hex, AppResult};
 use std::collections::BTreeSet;

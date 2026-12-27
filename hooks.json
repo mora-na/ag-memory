@@ -17,7 +17,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "write_file|edit_file|run_command|exit_plan_mode",
+        "matcher": "write_file|edit_file|run_command|exit_plan_mode|call_mcp_tool|ag-memory_store.*",
         "hooks": [
           {
             "type": "command",

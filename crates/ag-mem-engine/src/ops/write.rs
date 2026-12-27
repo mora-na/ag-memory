@@ -3,16 +3,20 @@ use super::target::{
 };
 use super::update::op_update_in_tx;
 use super::{RecordOutcome, RecordRequest, UpdatePatch};
-use crate::dedup::{evaluate_pair_similarity, find_write_near_duplicate};
-use ag_mem_store::{compute_verified_binding, map_sqlite_err, NewMemoryInput, VaultStore};
+use crate::dedup::find_write_near_duplicates;
+use crate::quality_gate::{
+    apply_dream_body_gate, apply_interactive_body_gate, check_scope_mismatch, BodyGateVerdict,
+};
+use crate::reconcile;
+use ag_mem_store::{build_memory_anchors, map_sqlite_err, NewMemoryInput, VaultStore};
 use ag_mem_text::{
-    build_dedup_sig_blob, decode_dedup_sig_blob, expand_concepts_by_slot, tokenize_query,
+    assign_module_scopes, clip_utf8_safe, expand_concepts_by_slot, tokenize_query, RuleCorpus,
 };
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, ErrorCode, MemoryKind, MemoryLayer, MemoryStatus, Scope,
+    now_ts, AppError, AppResult, Config, ErrorCode, MemoryFull, MemoryOrigin, MemoryStatus, Scope,
 };
 use rusqlite::{params, OptionalExtension};
-use std::str::FromStr;
+use std::path::Path;
 
 /// Deterministically synthesize 3-6 bilingual alias seed tokens when `search_aliases` is sparse.
 pub fn seed_aliases_if_sparse(existing: &str, title: &str, symbols: &[String]) -> String {
@@ -55,8 +59,7 @@ pub fn seed_aliases_if_sparse(existing: &str, title: &str, symbols: &[String]) -
     merge_alias_strings(existing, &seeds.join(" "))
 }
 
-/// Record a new memory atomically inside `with_write_tx` with secret validation,
-/// strict status/supersedes checks, near-dedup merge, and alias warnings.
+/// Record a memory using default interactive options and lazy default `RuleCorpus`.
 pub fn op_record(
     vault: &VaultStore,
     project_id: &str,
@@ -65,15 +68,61 @@ pub fn op_record(
     req: &RecordRequest,
     cfg: &Config,
 ) -> AppResult<RecordOutcome> {
+    let slug = Path::new(root_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let corpus = if !root_path.is_empty() {
+        Some(RuleCorpus::load_default(Some(Path::new(root_path))))
+    } else {
+        Some(RuleCorpus::load_default(None))
+    };
+    op_record_with_options(
+        vault,
+        project_id,
+        root_path,
+        slug,
+        default_branch,
+        req,
+        cfg,
+        corpus.as_ref(),
+        matches!(req.origin, MemoryOrigin::GcFlash | MemoryOrigin::GcPro),
+    )
+}
+
+/// Full v9 atomic write path:
+/// - Zero silent `merged_near_dup` concatenation.
+/// - Quality gate (boilerplate body stripping / dream parrot hard reject).
+/// - Scope mismatch gate (interactive warning / dream hard reject).
+/// - RuleCorpus shadowing check for `convention` / `runbook`.
+/// - Atomic Vault-local `reconcile_tickets` CAS (`reconcile_required`, `keep_both`, `supersede`).
+/// - Automatic `module_scope` + `memory_scopes` + pure-Rust lexical `memory_anchors`.
+#[allow(clippy::too_many_arguments)]
+pub fn op_record_with_options(
+    vault: &VaultStore,
+    project_id: &str,
+    root_path: &str,
+    project_slug: &str,
+    default_branch: &str,
+    req: &RecordRequest,
+    cfg: &Config,
+    rule_corpus: Option<&RuleCorpus>,
+    strict_dream: bool,
+) -> AppResult<RecordOutcome> {
     if !matches!(req.status, MemoryStatus::Active | MemoryStatus::Conflict) {
         return Err(AppError::invalid(format!(
             "op_record accepts only status='active' or 'conflict', got '{}'",
             req.status.as_str()
         )));
     }
-    if req.status == MemoryStatus::Conflict
-        && req.supersedes_id.as_deref().map(str::trim).unwrap_or("").is_empty()
-    {
+    let eff_sup_id = req
+        .target_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| req.supersedes_id.as_deref().filter(|s| !s.trim().is_empty()))
+        .map(|s| s.trim().to_string());
+
+    if req.status == MemoryStatus::Conflict && eff_sup_id.is_none() {
         return Err(AppError::invalid(
             "status='conflict' requires supersedes_id pointing to an active memory",
         ));
@@ -112,45 +161,134 @@ pub fn op_record(
         .take(16)
         .collect();
 
+    let mut warnings = Vec::new();
+
+    // 1. Body Information Gain Gate
+    let body_verdict = if strict_dream {
+        apply_dream_body_gate(
+            title,
+            summary,
+            &req.why_context,
+            &req.body,
+            &clean_p,
+            &clean_syms,
+        )
+    } else {
+        apply_interactive_body_gate(
+            title,
+            summary,
+            &req.why_context,
+            &req.body,
+            &clean_p,
+            &clean_syms,
+        )
+    };
+    let effective_body = match body_verdict {
+        BodyGateVerdict::Accept { body, warning } => {
+            if let Some(w) = warning {
+                warnings.push(w);
+            }
+            body
+        }
+        BodyGateVerdict::Reject { code, reason } => {
+            return Ok(RecordOutcome {
+                action: "rejected".to_string(),
+                memory_id: String::new(),
+                warnings: vec![format!("{code}: {reason}")],
+                reconcile_token: None,
+                candidates: Vec::new(),
+                reject_code: Some(code.to_string()),
+            });
+        }
+    };
+
+    // 2. Scope Mismatch Gate
+    let scope_check = check_scope_mismatch(
+        req.scope,
+        root_path,
+        &clean_p,
+        title,
+        summary,
+        &req.why_context,
+        &effective_body,
+        project_slug,
+    );
+    if scope_check.mismatched {
+        if strict_dream {
+            return Ok(RecordOutcome {
+                action: "rejected".to_string(),
+                memory_id: String::new(),
+                warnings: vec![format!("DROPPED_SCOPE_MISMATCH: {}", scope_check.reason)],
+                reconcile_token: None,
+                candidates: Vec::new(),
+                reject_code: Some("DROPPED_SCOPE_MISMATCH".to_string()),
+            });
+        } else {
+            warnings.push(format!(
+                "SCOPE_MISMATCH_SUGGEST_GLOBAL: {}",
+                scope_check.reason
+            ));
+        }
+    }
+
+    // 3. Static RuleCorpus shadowing check
+    let mut rule_shadowed = false;
+    if let Some(corpus) = rule_corpus {
+        let sc = corpus.check_shadowed(req.kind, req.pinned, title, summary, &effective_body);
+        if sc.shadowed {
+            rule_shadowed = true;
+            let src = sc.matched_source.unwrap_or_default();
+            warnings.push(format!(
+                "RULE_SHADOWED: overlaps always-on rule '{src}' (novelty={:.2}, section_overlap={:.2})",
+                sc.novelty_ratio, sc.max_section_overlap
+            ));
+        }
+    }
+
     let scope_branch = ag_mem_store::normalize_scope_branch(
         req.scope,
         req.scope_branch.as_deref(),
         default_branch,
         default_branch,
     );
-    let mut warnings = Vec::new();
+
     let mut effective_aliases = req.search_aliases.trim().to_string();
-    if req.layer == MemoryLayer::L2Semantic {
-        let sparse_w = check_alias_warnings(&effective_aliases);
-        if !sparse_w.is_empty() {
-            let seeded = seed_aliases_if_sparse(&effective_aliases, title, &clean_syms);
-            if seeded != effective_aliases && tokenize_query(&seeded, &[]).len() >= 2 {
-                effective_aliases = seeded;
-                warnings.push("AUTO_SEEDED_ALIASES: synthesized deterministic alias seeds; enrich with colloquial bilingual terms during maintenance".to_string());
-            } else {
-                warnings.extend(sparse_w);
-            }
-        }
-        if req.body.trim().is_empty() {
-            warnings.push("EMPTY_L2_BODY: add concise actionable body (commands, constraints, edge cases) for L2_SEMANTIC memory".to_string());
-        }
-        if req.scope == Scope::Project
-            && clean_p.is_empty()
-            && !matches!(req.kind, MemoryKind::Convention | MemoryKind::Runbook)
-        {
-            warnings.push("PATHLESS_PROJECT_L2: bind repo-relative paths when applicable or move universal rules to scope='global'".to_string());
+    let sparse_w = check_alias_warnings(&effective_aliases);
+    if !sparse_w.is_empty() {
+        let seeded = seed_aliases_if_sparse(&effective_aliases, title, &clean_syms);
+        if seeded != effective_aliases && tokenize_query(&seeded, &[]).len() >= 2 {
+            effective_aliases = seeded;
+            warnings.push("AUTO_SEEDED_ALIASES: synthesized deterministic alias seeds".to_string());
+        } else {
+            warnings.extend(sparse_w);
         }
     }
-    let binding = if req.scope == Scope::Project && !clean_p.is_empty() {
-        compute_verified_binding(root_path, &clean_p)
-    } else {
-        String::new()
-    };
+
+    let mod_assign = assign_module_scopes(req.scope == Scope::Global, &clean_p);
     let now = now_ts();
-    let content_hash = VaultStore::compute_content_hash(req.kind, title, summary, &req.body);
+    let content_hash = VaultStore::compute_content_hash(req.kind, title, summary, &effective_body);
+    let rec_mode = req
+        .reconcile_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref m) = rec_mode {
+        if !matches!(m.as_str(), "create" | "supersede" | "keep_both") {
+            return Err(AppError::invalid(format!(
+                "invalid reconcile_mode '{m}'; expected 'create', 'supersede', or 'keep_both'"
+            )));
+        }
+    }
 
     vault.with_write_tx("op_record", |v| {
-        if let Some(ref sup_id) = req.supersedes_id {
+        // Validate explicit supersede target & CAS revision
+        if req.status == MemoryStatus::Active
+            && (rec_mode.as_deref() == Some("supersede") || eff_sup_id.is_some())
+        {
+            let sup_id = eff_sup_id.as_deref().ok_or_else(|| {
+                AppError::invalid("reconcile_mode='supersede' requires target_id or supersedes_id")
+            })?;
             let target = v.get_memory(sup_id)?.ok_or_else(|| {
                 AppError::coded(
                     ErrorCode::ConflictNotFound,
@@ -166,17 +304,7 @@ pub fn op_record(
                     ),
                 ));
             }
-            if req.status == MemoryStatus::Conflict && target.memory.status != MemoryStatus::Active
-            {
-                return Err(AppError::invalid(format!(
-                    "conflict supersedes_id {sup_id} must be active, got '{}'",
-                    target.memory.status.as_str()
-                )));
-            }
-            if target.memory.pinned
-                && req.status != MemoryStatus::Conflict
-                && !ag_mem_store::is_pin_admin_active()
-            {
+            if target.memory.pinned && !ag_mem_store::is_pin_admin_active() {
                 return Err(AppError::coded(
                     ErrorCode::PinnedImmutable,
                     format!(
@@ -184,10 +312,50 @@ pub fn op_record(
                     ),
                 ));
             }
+            if let Some(exp_rev) = req.expected_revision {
+                if target.memory.revision != exp_rev {
+                    return Err(AppError::coded(
+                        ErrorCode::ConflictRevisionMismatch,
+                        format!(
+                            "revision mismatch for {sup_id}: expected {exp_rev}, actual {}",
+                            target.memory.revision
+                        ),
+                    ));
+                }
+            }
+            if let Some(ref tok) = req.reconcile_token {
+                let _ = reconcile::consume_ticket(v, tok, project_id, &content_hash, now)?;
+            }
+        } else if req.status == MemoryStatus::Conflict {
+            let sup_id = eff_sup_id.as_deref().unwrap_or("");
+            let target = v.get_memory(sup_id)?.ok_or_else(|| {
+                AppError::coded(
+                    ErrorCode::ConflictNotFound,
+                    format!("supersedes_id not found: {sup_id}"),
+                )
+            })?;
+            if !project_id.is_empty() && target.memory.project_id != project_id {
+                return Err(AppError::coded(
+                    ErrorCode::ForbiddenWorkspace,
+                    format!(
+                        "supersedes_id {sup_id} belongs to project '{}', not '{}'",
+                        target.memory.project_id, project_id
+                    ),
+                ));
+            }
+            if target.memory.status != MemoryStatus::Active {
+                return Err(AppError::invalid(format!(
+                    "conflict supersedes_id {sup_id} must be active, got '{}'",
+                    target.memory.status.as_str()
+                )));
+            }
         }
 
-        // Exact dedup for active memories ONLY when NOT explicitly superseding another memory
-        if req.status == MemoryStatus::Active && req.supersedes_id.is_none() {
+        // Exact dedup for active memories when NOT explicitly superseding or forcing keep_both
+        if req.status == MemoryStatus::Active
+            && eff_sup_id.is_none()
+            && rec_mode.as_deref() != Some("keep_both")
+        {
             let existing_id: Option<String> = v
                 .conn()
                 .query_row(
@@ -224,13 +392,16 @@ pub fn op_record(
                     action: "duplicate_exact".to_string(),
                     memory_id: eid,
                     warnings: warnings.clone(),
+                    reconcile_token: None,
+                    candidates: Vec::new(),
+                    reject_code: None,
                 });
             }
         }
 
-        // Exact conflict dedup to keep GC retries idempotent
+        // Exact conflict dedup for idempotent GC/dream retries
         if req.status == MemoryStatus::Conflict {
-            if let Some(ref sup_id) = req.supersedes_id {
+            if let Some(ref sup_id) = eff_sup_id {
                 let existing_cf: Option<String> = v
                     .conn()
                     .query_row(
@@ -246,183 +417,170 @@ pub fn op_record(
                         action: "duplicate_conflict".to_string(),
                         memory_id: cid,
                         warnings: warnings.clone(),
+                        reconcile_token: None,
+                        candidates: Vec::new(),
+                        reject_code: None,
                     });
                 }
             }
         }
 
-        // Write-time near-dedup (active, non-supersede, non-pinned)
-        if req.status == MemoryStatus::Active && req.supersedes_id.is_none() && !req.pinned {
-            if let Some(dup) = find_write_near_duplicate(
+        // Near-dup & Rule-Shadow Reconciliation Ticket Gate (ZERO silent concatenation!)
+        let mut distinct_reason_val = req
+            .distinct_reason
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if req.status == MemoryStatus::Active && eff_sup_id.is_none() && !req.pinned {
+            let near_dups = find_write_near_duplicates(
                 v,
                 project_id,
                 &scope_branch,
                 req.kind,
-                req.layer,
                 title,
                 summary,
-                &req.body,
+                &effective_body,
                 &clean_syms,
                 &clean_p,
                 cfg,
-            )? {
-                if let Some(existing) = v.get_memory(&dup.memory_id)? {
-                    let mut merged_paths = existing.memory.paths.clone();
-                    for p in &clean_p {
-                        if !merged_paths.contains(p) {
-                            merged_paths.push(p.clone());
+                3,
+            )?;
+
+            let needs_reconcile = !near_dups.is_empty() || rule_shadowed;
+            if needs_reconcile && !strict_dream {
+                match rec_mode.as_deref() {
+                    Some("keep_both") => {
+                        if distinct_reason_val.is_empty() {
+                            return Err(AppError::invalid(
+                                "reconcile_mode='keep_both' requires a non-empty distinct_reason",
+                            ));
                         }
-                    }
-                    let mut merged_syms = existing.memory.symbols.clone();
-                    for s in &clean_syms {
-                        if !merged_syms.contains(s) {
-                            merged_syms.push(s.clone());
+                        if let Some(ref tok) = req.reconcile_token {
+                            let consumed =
+                                reconcile::consume_ticket(v, tok, project_id, &content_hash, now)?;
+                            if consumed.is_none() {
+                                return Err(AppError::invalid(
+                                    "invalid or expired reconcile_token",
+                                ));
+                            }
+                        } else if reconcile::find_recent_ticket(v, project_id, &content_hash, now)?
+                            .is_some()
+                        {
+                            return Err(AppError::invalid(
+                                "reconcile_token is required when resolving an active reconcile ticket with keep_both",
+                            ));
                         }
+                        distinct_reason_val = clip_utf8_safe(&distinct_reason_val, 300);
                     }
-                    let mut merged_tags = existing.memory.tags.clone();
-                    for t in &clean_tags {
-                        if !merged_tags.contains(t) {
-                            merged_tags.push(t.clone());
+                    None | Some("create") => {
+                        // Repeat blind retry with same content_hash and no token -> abort
+                        if req.reconcile_token.is_none()
+                            && reconcile::find_recent_ticket(v, project_id, &content_hash, now)?
+                                .is_some()
+                        {
+                            return Ok(RecordOutcome {
+                                action: "reconcile_aborted_duplicate_retry".to_string(),
+                                memory_id: String::new(),
+                                warnings: warnings.clone(),
+                                reconcile_token: None,
+                                candidates: Vec::new(),
+                                reject_code: Some("RECONCILE_DUPLICATE_RETRY".to_string()),
+                            });
                         }
+
+                        let mut cand_full: Vec<MemoryFull> = Vec::new();
+                        for d in &near_dups {
+                            if let Some(m) = v.get_memory(&d.memory_id)? {
+                                cand_full.push(m);
+                            }
+                        }
+                        let ticket =
+                            reconcile::issue_ticket(v, project_id, &content_hash, &cand_full, now)?;
+                        return Ok(RecordOutcome {
+                            action: "reconcile_required".to_string(),
+                            memory_id: String::new(),
+                            warnings: warnings.clone(),
+                            reconcile_token: Some(ticket.token),
+                            candidates: reconcile::snapshot_candidates(&cand_full),
+                            reject_code: None,
+                        });
                     }
-                    let merged_aliases =
-                        merge_alias_strings(&existing.memory.search_aliases, &req.search_aliases);
-                    let merged_why = if existing.memory.why_context.trim().is_empty()
-                        && !req.why_context.trim().is_empty()
-                    {
-                        Some(req.why_context.trim().to_string())
-                    } else if !req.why_context.trim().is_empty()
-                        && !existing.memory.why_context.contains(req.why_context.trim())
-                    {
-                        Some(format!(
-                            "{}\n{}",
-                            existing.memory.why_context.trim(),
-                            req.why_context.trim()
-                        ))
-                    } else {
-                        None
-                    };
-                    let append_body = if !req.body.trim().is_empty()
-                        && !existing.memory.body.contains(req.body.trim())
-                    {
-                        Some(req.body.trim().to_string())
-                    } else {
-                        None
-                    };
-                    let patch = UpdatePatch {
-                        summary: if summary.len() > existing.memory.summary.len() {
-                            Some(summary.to_string())
-                        } else {
-                            None
-                        },
-                        why_context: merged_why,
-                        append_body,
-                        search_aliases: Some(merged_aliases),
-                        paths: Some(merged_paths),
-                        symbols: Some(merged_syms),
-                        tags: Some(merged_tags),
-                        importance: Some(existing.memory.importance.max(req.importance)),
-                        ..UpdatePatch::default()
-                    };
-                    op_update_in_tx(v, project_id, root_path, &dup.memory_id, &patch, cfg)?;
-                    return Ok(RecordOutcome {
-                        action: "merged_near_dup".to_string(),
-                        memory_id: dup.memory_id,
-                        warnings: warnings.clone(),
-                    });
+                    Some(_) => {}
                 }
+            } else if !near_dups.is_empty() && strict_dream {
+                warnings.push(format!(
+                    "DREAM_NEAR_DUP_CANDIDATE:{}",
+                    near_dups[0].memory_id
+                ));
             }
         }
 
-        // Cross-kind same-layer near-duplicate advisory warning (non-blocking, does not overwrite)
-        if req.status == MemoryStatus::Active && req.supersedes_id.is_none() && cfg.dedup.enabled {
-            let incoming_blob = build_dedup_sig_blob(title, summary, &clean_syms, &clean_p);
-            let incoming_sig = decode_dedup_sig_blob(&incoming_blob);
-            if let Ok(mut stmt) = v.conn().prepare(
-                "SELECT m.id, m.kind, m.pinned, m.body, idx.dedup_sig_blob
-                 FROM memories m
-                 JOIN memory_search_index idx ON idx.doc_id = m.doc_id
-                 WHERE m.project_id = ?1 AND m.status = 'active' AND m.layer = ?2 AND m.kind != ?3
-                 LIMIT 200",
-            ) {
-                if let Ok(rows) = stmt.query_map(
-                    params![project_id, req.layer.as_str(), req.kind.as_str()],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)? != 0,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, Vec<u8>>(4)?,
-                        ))
-                    },
-                ) {
-                    for row in rows.flatten() {
-                        let (oid, okind_s, opinned, obody, oblob) = row;
-                        let okind = MemoryKind::from_str(&okind_s).unwrap_or(MemoryKind::Gotcha);
-                        let osig = decode_dedup_sig_blob(&oblob);
-                        if evaluate_pair_similarity(
-                            req.kind,
-                            req.layer,
-                            false,
-                            &req.body,
-                            &incoming_sig,
-                            okind,
-                            req.layer,
-                            opinned,
-                            &obody,
-                            &osig,
-                            false,
-                            false,
-                            0.85,
-                            0.82,
-                        )
-                        .is_some()
-                        {
-                            warnings.push(format!("CROSS_KIND_NEAR_DUP:{oid}"));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let new_id = VaultStore::generate_memory_id();
+        let built_anchors = if req.scope == Scope::Project && !clean_p.is_empty() && !root_path.is_empty() {
+            let b = build_memory_anchors(&new_id, root_path, &clean_p, &clean_syms);
+            warnings.extend(b.warnings);
+            b.anchors
+        } else {
+            Vec::new()
+        };
 
         let input = NewMemoryInput {
-            id: None,
+            id: Some(new_id.clone()),
             project_id: project_id.to_string(),
             scope: req.scope,
             scope_branch: scope_branch.clone(),
             kind: req.kind,
-            layer: req.layer,
             status: req.status,
             pinned: req.pinned,
             origin: req.origin,
-            title: ag_mem_text::clip_utf8_safe(title, 140),
-            summary: ag_mem_text::clip_utf8_safe(summary, 360),
-            why_context: ag_mem_text::clip_utf8_safe(req.why_context.trim(), 1200),
-            body: ag_mem_text::clip_utf8_safe(req.body.trim(), 4000),
-            search_aliases: ag_mem_text::clip_utf8_safe(effective_aliases.trim(), 400),
+            module_scope: mod_assign.primary,
+            module_scopes: mod_assign.scopes,
+            title: clip_utf8_safe(title, 140),
+            summary: clip_utf8_safe(summary, 360),
+            why_context: clip_utf8_safe(req.why_context.trim(), 1200),
+            body: clip_utf8_safe(&effective_body, 4000),
+            search_aliases: clip_utf8_safe(effective_aliases.trim(), 400),
             paths: clean_p.clone(),
             symbols: clean_syms.clone(),
             tags: clean_tags.clone(),
             importance: req.importance.clamp(1, 5),
             confidence: req.confidence.clamp(0.0, 1.0),
-            supersedes_id: req.supersedes_id.clone(),
-            verified_binding: binding.clone(),
+            supersedes_id: eff_sup_id.clone(),
+            distinct_reason: distinct_reason_val,
+            anchors: built_anchors,
             now,
         };
 
-        // Mark superseded target BEFORE inserting if active supersede to avoid idx_mem_active_hash collision
+        // Mark superseded target atomically BEFORE inserting to avoid idx_mem_active_hash collision
         if req.status == MemoryStatus::Active {
-            if let Some(ref sup_id) = req.supersedes_id {
+            if let Some(ref sup_id) = eff_sup_id {
                 let admin_ok = i64::from(ag_mem_store::is_pin_admin_active());
-                v.conn()
-                    .execute(
-                        "UPDATE memories SET status = 'superseded', updated_at = ?1
-                         WHERE id = ?2 AND (pinned = 0 OR ?3 = 1)",
-                        params![now, sup_id, admin_ok],
+                let updated = if let Some(exp_rev) = req.expected_revision {
+                    v.conn().execute(
+                        "UPDATE memories
+                         SET status = 'superseded', superseded_by = ?1, valid_until = ?2,
+                             revision = revision + 1, updated_at = ?2
+                         WHERE id = ?3 AND revision = ?4 AND status = 'active' AND (pinned = 0 OR ?5 = 1)",
+                        params![new_id, now, sup_id, exp_rev, admin_ok],
                     )
-                    .map_err(|e| map_sqlite_err("mark_superseded", e))?;
+                } else {
+                    v.conn().execute(
+                        "UPDATE memories
+                         SET status = 'superseded', superseded_by = ?1, valid_until = ?2,
+                             revision = revision + 1, updated_at = ?2
+                         WHERE id = ?3 AND status = 'active' AND (pinned = 0 OR ?4 = 1)",
+                        params![new_id, now, sup_id, admin_ok],
+                    )
+                }
+                .map_err(|e| map_sqlite_err("mark_superseded", e))?;
+                if updated == 0 {
+                    return Err(AppError::coded(
+                        ErrorCode::ConflictRevisionMismatch,
+                        format!("CAS supersede failed for {sup_id}"),
+                    ));
+                }
             }
         }
 
@@ -436,6 +594,9 @@ pub fn op_record(
             action: action.to_string(),
             memory_id: created.memory.id,
             warnings: warnings.clone(),
+            reconcile_token: None,
+            candidates: Vec::new(),
+            reject_code: None,
         })
     })
 }

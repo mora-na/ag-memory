@@ -2,14 +2,18 @@ use crate::recall_hooks::HookRunMeta;
 use crate::transcript::{
     classify_isolation, extract_tail_assistant_conclusion, scan_transcript_incremental,
 };
+use ag_mem_engine::render_index_map;
 use ag_mem_store::{
-    normalize_rel_path, normalize_scope_branch, resolve_workspace, OpenProfile, RuntimeStore,
-    TelemetryStore, VaultStore, WorkspaceContext,
+    normalize_rel_path, normalize_scope_branch, resolve_workspace_with_mode, OpenProfile,
+    ResolveMode, RuntimeStore, TelemetryStore, VaultStore, WorkspaceContext,
 };
-use ag_mem_text::{classify_command, is_secret_path, redact_secrets, scrub_text};
+use ag_mem_text::{
+    classify_command, contains_secret, derive_path_module, is_secret_path, redact_secrets,
+    scrub_text,
+};
 use ag_mem_types::{
-    conv_hash, now_ts, AppResult, Config, DataLayout, HookOutput, HookPayload, PendingCmdRecord,
-    RecallOutcomeRecord, Scope,
+    conv_hash, now_ts, sha256_hex, AppResult, Config, DataLayout, HookOutput, HookPayload,
+    PendingCmdRecord, Scope,
 };
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
@@ -17,8 +21,8 @@ use std::path::Path;
 
 const PENDING_CMD_TTL_SEC: i64 = 1800;
 const BG_CMD_TTL_SEC: i64 = 7200;
+const MAX_RESEARCH_CONCLUSIONS_PER_SESSION: i64 = 3;
 
-/// Crash-ordered 3-step `user_why` flush (Read Runtime -> Single Vault Txn w/ wal_idempotency -> Unconditional Monotonic Runtime Ack).
 #[allow(clippy::too_many_arguments)]
 pub fn flush_user_why_crash_ordered(
     runtime: &RuntimeStore,
@@ -112,9 +116,6 @@ impl ReconcileAction {
     }
 }
 
-/// Crash-ordered 4-state `pending_cmds` reconciliation (`pending -> backgrounded -> acked | expired`):
-/// Processes completions strictly in `(line_end_offset ASC, step_idx ASC)` order and advances
-/// cursor monotonically only when all unmatched pending commands are preserved.
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_pending_cmds_crash_ordered(
     layout: &DataLayout,
@@ -153,7 +154,6 @@ pub fn reconcile_pending_cmds_crash_ordered(
             });
             continue;
         }
-        // Check completion if already backgrounded (by task_id) OR launched+completed in same scan
         let known_tid = (!cmd.task_id.is_empty())
             .then(|| cmd.task_id.clone())
             .or_else(|| scan.bg_launched.get(&cmd.step_idx).map(|b| b.task_id.clone()));
@@ -328,154 +328,6 @@ pub fn reconcile_pending_cmds_crash_ordered(
     Ok(reconciled)
 }
 
-/// Crash-ordered `implicit_adopt` using independent `last_surfaced_at <= 600s` + `wal_idempotency` guard
-/// and atomic `merge_adopted_ids`.
-#[allow(clippy::too_many_arguments)]
-pub fn record_implicit_adopt_crash_ordered(
-    runtime: &RuntimeStore,
-    vault: &VaultStore,
-    chash: &str,
-    project_id: &str,
-    edited_rel_path: &str,
-    cfg: &Config,
-    now: i64,
-    simulate_crash_before_ack: bool,
-) -> AppResult<usize> {
-    let (newly_adopted, _fresh, _trace_id, _latency) = record_implicit_adopt_inner(
-        runtime,
-        vault,
-        chash,
-        project_id,
-        edited_rel_path,
-        cfg,
-        now,
-        simulate_crash_before_ack,
-    )?;
-    Ok(newly_adopted.len())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_implicit_adopt_inner(
-    runtime: &RuntimeStore,
-    vault: &VaultStore,
-    chash: &str,
-    project_id: &str,
-    edited_rel_path: &str,
-    cfg: &Config,
-    now: i64,
-    simulate_crash_before_ack: bool,
-) -> AppResult<(Vec<String>, Vec<String>, String, i64)> {
-    let Some(srow) = runtime.get_session_seen(chash)? else {
-        return Ok((Vec::new(), Vec::new(), String::new(), 0));
-    };
-    if srow.last_surfaced_at <= 0
-        || (now - srow.last_surfaced_at) > cfg.recall.implicit_adopt_window_sec
-    {
-        return Ok((Vec::new(), Vec::new(), String::new(), 0));
-    }
-
-    let trace_id = srow.last_recall_trace_id.clone();
-    let latency = (now - srow.last_surfaced_at).max(0);
-    let adopted_set: HashSet<String> = srow.adopted_ids.iter().cloned().collect();
-    let candidates: Vec<String> = srow
-        .surfaced_ids
-        .iter()
-        .filter(|id| id.starts_with("M-") && !adopted_set.contains(*id))
-        .cloned()
-        .collect();
-    if candidates.is_empty() {
-        return Ok((Vec::new(), Vec::new(), trace_id, latency));
-    }
-
-    let mut newly_adopted = Vec::new();
-    let mut fresh_adopted = Vec::new();
-    for mid in candidates {
-        let Some(mem) = vault.get_memory(&mid)? else {
-            continue;
-        };
-        if mem.memory.project_id != project_id || mem.memory.paths.is_empty() {
-            continue;
-        }
-        let path_match = mem.memory.paths.iter().any(|mp| {
-            mp == "."
-                || mp == edited_rel_path
-                || edited_rel_path.starts_with(&format!("{mp}/"))
-                || mp.starts_with(&format!("{edited_rel_path}/"))
-        });
-        if !path_match {
-            continue;
-        }
-
-        let idem_key = format!("adopt:{chash}:{mid}");
-        let exp = now + cfg.retention.wal_idempotency_days.max(1) * 86_400;
-        let mut inserted_fresh = false;
-        vault.with_write_tx("implicit_adopt", |v| {
-            let ins = v
-                .conn()
-                .execute(
-                    "INSERT INTO wal_idempotency(idempotency_key, event_type, created_at, expires_at)
-                     VALUES (?1, 'implicit_adopt', ?2, ?3)
-                     ON CONFLICT(idempotency_key) DO NOTHING",
-                    params![idem_key, now, exp],
-                )
-                .map_err(|e| ag_mem_store::map_sqlite_err("adopt_idem", e))?;
-            if ins > 0 {
-                v.record_implicit_adopt(std::slice::from_ref(&mid), now)?;
-                inserted_fresh = true;
-            }
-            Ok(())
-        })?;
-        if inserted_fresh {
-            fresh_adopted.push(mid.clone());
-        }
-        newly_adopted.push(mid);
-    }
-
-    // Drain pending_surfaced items belonging to this already-open project Vault (zero extra DB opens!)
-    let _ = flush_pending_surfaced_for_project(runtime, vault, chash, project_id, cfg, now);
-
-    if newly_adopted.is_empty() {
-        return Ok((newly_adopted, fresh_adopted, trace_id, latency));
-    }
-    if simulate_crash_before_ack {
-        return Ok((newly_adopted, fresh_adopted, trace_id, latency));
-    }
-
-    runtime.merge_adopted_ids(chash, &newly_adopted, now)?;
-    Ok((newly_adopted, fresh_adopted, trace_id, latency))
-}
-
-/// Crash-ordered drain of `pending_surfaced_json` entries matching `target_pid` into an already-open Vault.
-pub fn flush_pending_surfaced_for_project(
-    runtime: &RuntimeStore,
-    vault: &VaultStore,
-    chash: &str,
-    target_pid: &str,
-    cfg: &Config,
-    now: i64,
-) -> AppResult<usize> {
-    let Some(srow) = runtime.get_session_seen(chash)? else {
-        return Ok(0);
-    };
-    let batch: Vec<ag_mem_types::PendingSurfacedItem> = srow
-        .pending_surfaced
-        .into_iter()
-        .filter(|it| it.project_id == target_pid)
-        .collect();
-    if batch.is_empty() {
-        return Ok(0);
-    }
-    let idem_ttl = cfg
-        .retention
-        .wal_idempotency_days
-        .max(cfg.retention.session_seen_days + 1)
-        * 86_400;
-    let flushed_seqs = vault.flush_surfaced_idempotent(chash, &batch, idem_ttl, now)?;
-    let n = flushed_seqs.len();
-    runtime.ack_pending_surfaced_seqs(chash, &flushed_seqs, now)?;
-    Ok(n)
-}
-
 fn subagent_has_file_edits(vault: &VaultStore, project_id: &str, conv_id: &str) -> bool {
     vault
         .conn()
@@ -520,7 +372,160 @@ fn extract_edit_summary(args: &serde_json::Value) -> String {
     }
 }
 
-/// Handle `PostToolUse` hook (`write_file`, `edit_file`, `run_command`, `exit_plan_mode`).
+/// Extract queried paths/modules/ids when `PostToolUse` observes an `ag-memory_store` MCP call
+/// (supports both `call_mcp_tool` wrapper and direct `ag-memory_store*` tool names).
+fn extract_mcp_prefetch_keys(tool_name: &str, args: &serde_json::Value) -> Vec<String> {
+    let (eff_tool, eff_args) = if tool_name == "call_mcp_tool" {
+        let srv = args
+            .get("ServerName")
+            .or_else(|| args.get("server_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if srv != "ag-memory_store" {
+            return Vec::new();
+        }
+        let tn = args
+            .get("ToolName")
+            .or_else(|| args.get("tool_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let inner = args
+            .get("Arguments")
+            .or_else(|| args.get("arguments"))
+            .unwrap_or(&serde_json::Value::Null);
+        (tn, inner)
+    } else if let Some(rest) = tool_name.strip_prefix("ag-memory_store") {
+        let tn = rest.trim_start_matches(['_', '.', ':']);
+        (tn, args)
+    } else {
+        return Vec::new();
+    };
+
+    if !matches!(eff_tool, "search" | "get") {
+        return Vec::new();
+    }
+
+    let mut keys = Vec::new();
+    if let Some(ms) = eff_args.get("module_scope").and_then(|v| v.as_str()) {
+        let t = ms.trim().trim_end_matches('/');
+        if !t.is_empty() {
+            keys.push(format!("mod:{t}"));
+        }
+    }
+    if let Some(paths) = eff_args.get("paths").and_then(|v| v.as_array()) {
+        for p in paths.iter().filter_map(|v| v.as_str()) {
+            let t = p.trim();
+            if !t.is_empty() {
+                keys.push(t.to_string());
+                if let Some(m) = derive_path_module(t) {
+                    keys.push(format!("mod:{m}"));
+                }
+            }
+        }
+    }
+    if let Some(q) = eff_args.get("query").and_then(|v| v.as_str()) {
+        let qt = q.trim();
+        if !qt.is_empty() {
+            keys.push(format!("q:{}", qt.to_ascii_lowercase().chars().take(48).collect::<String>()));
+        }
+    }
+    if let Some(ids) = eff_args.get("ids").and_then(|v| v.as_array()) {
+        for id in ids.iter().filter_map(|v| v.as_str()) {
+            if id.starts_with("M-") {
+                keys.push(format!("id:{id}"));
+            }
+        }
+    }
+    if keys.is_empty() {
+        keys.push("*".to_string());
+    }
+    keys
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_zone3_edit_metric(
+    layout: &DataLayout,
+    rt: &RuntimeStore,
+    vault: &VaultStore,
+    ctx: &WorkspaceContext,
+    chash: &str,
+    rel_path: &str,
+    cfg: &Config,
+    now: i64,
+) {
+    let Some(mod_name) = derive_path_module(rel_path) else {
+        return;
+    };
+    let gv = VaultStore::open_with_profile_ro(&layout.global_vault_db(), OpenProfile::HookRo)
+        .ok()
+        .flatten();
+    let Ok(rendered) = render_index_map(
+        Some(vault),
+        Some(&ctx.project_id),
+        &ctx.slug,
+        gv.as_ref(),
+        cfg,
+        now,
+    ) else {
+        return;
+    };
+    if !rendered.zone3_gotcha_modules.contains(&mod_name) {
+        return;
+    }
+
+    let queried = rt
+        .get_session_seen(chash)
+        .ok()
+        .flatten()
+        .map(|s| s.queried_paths)
+        .unwrap_or_default();
+
+    let mod_key = format!("mod:{mod_name}");
+    let mod_low = mod_name.to_ascii_lowercase();
+    let prefetched = queried.iter().any(|k| {
+        k == "*"
+            || k == &mod_key
+            || k == rel_path
+            || k.starts_with("id:M-")
+            || rel_path.starts_with(&format!("{k}/"))
+            || (k.starts_with("q:") && k.contains(&mod_low))
+    });
+
+    let metric_type = if prefetched {
+        "zone3_prefetched_edit"
+    } else {
+        "zone3_blind_edit"
+    };
+    TelemetryStore::log_tool_metric_best_effort(
+        &layout.telemetry_db(),
+        &cfg.telemetry,
+        &ctx.project_id,
+        &ctx.slug,
+        chash,
+        metric_type,
+        &serde_json::json!({
+            "module_scope": mod_name,
+            "path": rel_path,
+        }),
+    );
+}
+
+fn is_substantive_research_conclusion(text: &str) -> bool {
+    let t = text.trim();
+    if t.chars().count() < 60 {
+        return false;
+    }
+    let has_tech_marker = t.contains("root cause")
+        || t.contains("根因")
+        || t.contains("结论")
+        || t.contains("方案")
+        || t.contains("原因")
+        || t.contains("约束")
+        || t.contains("`")
+        || t.contains("::");
+    has_tech_marker && !contains_secret(t)
+}
+
 pub fn handle_post_tool_use(
     payload: &HookPayload,
     layout: &DataLayout,
@@ -543,39 +548,65 @@ pub fn handle_post_tool_use(
 
     let now = now_ts();
     let transcript_path = payload.transcript_path.as_deref().unwrap_or("");
+    let tool_name_peek = payload
+        .tool_call
+        .as_ref()
+        .map(|t| t.name.as_str())
+        .unwrap_or("");
 
-    // Zero-write-lock fast-path for read-only subagents (`has_file_edits == 0`) on non-edit tools
-    if iso.is_subagent {
-        let tool_name_peek = payload
-            .tool_call
-            .as_ref()
-            .map(|t| t.name.as_str())
-            .unwrap_or("");
-        if !matches!(tool_name_peek, "write_file" | "edit_file") {
-            let has_edits = RuntimeStore::open_with_profile_ro(
-                &layout.runtime_db(),
-                OpenProfile::HookRo,
-            )
-            .ok()
-            .flatten()
-            .and_then(|rt_ro| rt_ro.get_session_has_file_edits(&chash).ok())
-            .unwrap_or(false);
-            if !has_edits {
+    // Handle MCP prefetch tracking (AC-12) before subagent read-only skip
+    if tool_name_peek == "call_mcp_tool" || tool_name_peek.starts_with("ag-memory_store") {
+        if let Some(ref tc) = payload.tool_call {
+            let keys = extract_mcp_prefetch_keys(&tc.name, &tc.args);
+            if !keys.is_empty() {
+                let rt = RuntimeStore::open_with_profile_rw(
+                    &layout.runtime_db(),
+                    OpenProfile::HookRw,
+                )?;
+                rt.merge_queried_paths(&chash, &keys, now)?;
                 return Ok(HookRunMeta {
                     output: HookOutput::empty(),
-                    outcome: "subagent_readonly_skip".to_string(),
+                    outcome: "mcp_prefetch_tracked".to_string(),
                     project_id: String::new(),
                     slug: String::new(),
                     conv_hash: chash,
                     skip_log: true,
-                    details: serde_json::json!({ "tool": tool_name_peek }),
+                    details: serde_json::json!({ "keys": keys.len() }),
                 });
             }
+        }
+        return Ok(HookRunMeta {
+            output: HookOutput::empty(),
+            outcome: "ignored_mcp".to_string(),
+            project_id: String::new(),
+            slug: String::new(),
+            conv_hash: chash,
+            skip_log: true,
+            details: serde_json::json!({}),
+        });
+    }
+
+    if iso.is_subagent && !matches!(tool_name_peek, "write_file" | "edit_file") {
+        let has_edits =
+            RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)
+                .ok()
+                .flatten()
+                .and_then(|rt_ro| rt_ro.get_session_has_file_edits(&chash).ok())
+                .unwrap_or(false);
+        if !has_edits {
+            return Ok(HookRunMeta {
+                output: HookOutput::empty(),
+                outcome: "subagent_readonly_skip".to_string(),
+                project_id: String::new(),
+                slug: String::new(),
+                conv_hash: chash,
+                skip_log: true,
+                details: serde_json::json!({ "tool": tool_name_peek }),
+            });
         }
     }
 
     let rt = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)?;
-
     let Some(tool_call) = &payload.tool_call else {
         let _ = reconcile_pending_cmds_crash_ordered(
             layout,
@@ -598,7 +629,6 @@ pub fn handle_post_tool_use(
         });
     };
 
-    // Always reconcile prior pending commands FIRST (including for run_command, before any early return!)
     let prior_rec = reconcile_pending_cmds_crash_ordered(
         layout,
         &rt,
@@ -635,7 +665,9 @@ pub fn handle_post_tool_use(
                     details: serde_json::json!({ "tool": tool_name }),
                 });
             }
-            let Some(ctx) = resolve_workspace(fallback_ws, Some(fallback_ws)) else {
+            let Ok(Some(ctx)) =
+                resolve_workspace_with_mode(fallback_ws, Some(fallback_ws), ResolveMode::AutoHook)
+            else {
                 return Ok(HookRunMeta {
                     output: HookOutput::empty(),
                     outcome: "excluded_workspace".to_string(),
@@ -651,12 +683,12 @@ pub fn handle_post_tool_use(
                 &layout.vaults_dir().join(&proj.vault_file),
                 OpenProfile::HookRw,
             )?;
-            if iso.is_subagent && !subagent_has_file_edits(&vault, &ctx.project_id, conv_id) {
+            if iso.is_subagent && !subagent_has_file_edits(&vault, &proj.project_id, conv_id) {
                 return Ok(HookRunMeta {
                     output: HookOutput::empty(),
                     outcome: "skipped_subagent".to_string(),
-                    project_id: ctx.project_id,
-                    slug: ctx.slug,
+                    project_id: proj.project_id,
+                    slug: proj.slug,
                     conv_hash: chash,
                     skip_log: true,
                     details: serde_json::json!({ "tool": tool_name }),
@@ -682,7 +714,7 @@ pub fn handle_post_tool_use(
                 normalize_scope_branch(Scope::Project, None, &ctx.branch, &ctx.default_branch);
             vault.append_wal_idempotent(
                 None,
-                &ctx.project_id,
+                &proj.project_id,
                 conv_id,
                 &norm_branch,
                 "plan_why",
@@ -694,14 +726,14 @@ pub fn handle_post_tool_use(
                 now,
                 cfg.retention.wal_idempotency_days,
             )?;
-            let (p_cnt, oldest) = vault.pending_wal_stats(&ctx.project_id)?;
-            rt.update_project_pending_stats(&ctx.project_id, p_cnt, oldest, now)?;
+            let (p_cnt, oldest) = vault.pending_wal_stats(&proj.project_id)?;
+            rt.update_project_pending_stats(&proj.project_id, p_cnt, oldest, now)?;
 
             Ok(HookRunMeta {
                 output: HookOutput::empty(),
                 outcome: "wal_appended".to_string(),
-                project_id: ctx.project_id,
-                slug: ctx.slug,
+                project_id: proj.project_id,
+                slug: proj.slug,
                 conv_hash: chash,
                 skip_log: false,
                 details: serde_json::json!({ "tool": tool_name, "event_type": "plan_why", "flushed_why": flushed }),
@@ -749,7 +781,9 @@ pub fn handle_post_tool_use(
                 raw_path.to_string()
             };
 
-            let Some(ctx) = resolve_workspace(&abs_path, Some(fallback_ws)) else {
+            let Ok(Some(mut ctx)) =
+                resolve_workspace_with_mode(&abs_path, Some(fallback_ws), ResolveMode::AutoHook)
+            else {
                 return Ok(HookRunMeta {
                     output: HookOutput::empty(),
                     outcome: "excluded_workspace".to_string(),
@@ -784,10 +818,15 @@ pub fn handle_post_tool_use(
             }
 
             let proj = rt.upsert_project(&ctx, now)?;
+            ctx.project_id = proj.project_id.clone();
+            ctx.slug = proj.slug.clone();
             let vault = VaultStore::open_with_profile_rw(
                 &layout.vaults_dir().join(&proj.vault_file),
                 OpenProfile::HookRw,
             )?;
+
+            // AC-12: Zone-3 prefetched vs blind edit observability
+            check_zone3_edit_metric(layout, &rt, &vault, &ctx, &chash, &rel_path, cfg, now);
 
             let flushed = flush_user_why_crash_ordered(
                 &rt,
@@ -801,40 +840,6 @@ pub fn handle_post_tool_use(
                 now,
                 false,
             )?;
-
-            let (adopted_ids, fresh_adopted, trace_id, adopt_latency) =
-                record_implicit_adopt_inner(
-                    &rt,
-                    &vault,
-                    &chash,
-                    &ctx.project_id,
-                    &rel_path,
-                    cfg,
-                    now,
-                    false,
-                )?;
-            let adopted = adopted_ids.len();
-            if !fresh_adopted.is_empty() {
-                for mid in &fresh_adopted {
-                    TelemetryStore::log_recall_outcome_best_effort(
-                        &layout.telemetry_db(),
-                        &cfg.telemetry,
-                        &RecallOutcomeRecord {
-                            ts: now,
-                            trace_id: trace_id.clone(),
-                            project_id: ctx.project_id.clone(),
-                            memory_id: mid.clone(),
-                            conv_hash: chash.clone(),
-                            outcome_type: "implicit_adopt".to_string(),
-                            root_cause: "none".to_string(),
-                            latency_to_outcome_sec: adopt_latency,
-                            weight: 0.7,
-                            details_json: "{}".to_string(),
-                            ..RecallOutcomeRecord::default()
-                        },
-                    );
-                }
-            }
 
             let bucket = now / 120;
             let idem_key = format!("edit:{chash}:{rel_path}:{bucket}");
@@ -885,7 +890,6 @@ pub fn handle_post_tool_use(
                     "tool": tool_name,
                     "path": rel_path,
                     "flushed_why": flushed,
-                    "implicit_adopted": adopted,
                 }),
             })
         }
@@ -906,13 +910,14 @@ pub fn handle_post_tool_use(
                     details: serde_json::json!({ "tool": tool_name, "prior_reconciled": prior_rec }),
                 });
             };
-            // Prefer payload.cwd over workspacePaths[0] for accurate multi-root/subdirectory targeting
             let cmd_ws = payload
                 .cwd
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(fallback_ws);
-            let Some(ctx) = resolve_workspace(cmd_ws, Some(fallback_ws)) else {
+            let Ok(Some(ctx)) =
+                resolve_workspace_with_mode(cmd_ws, Some(fallback_ws), ResolveMode::AutoHook)
+            else {
                 return Ok(HookRunMeta {
                     output: HookOutput::empty(),
                     outcome: "excluded_workspace".to_string(),
@@ -928,12 +933,12 @@ pub fn handle_post_tool_use(
                 &layout.vaults_dir().join(&proj.vault_file),
                 OpenProfile::HookRw,
             )?;
-            if iso.is_subagent && !subagent_has_file_edits(&vault, &ctx.project_id, conv_id) {
+            if iso.is_subagent && !subagent_has_file_edits(&vault, &proj.project_id, conv_id) {
                 return Ok(HookRunMeta {
                     output: HookOutput::empty(),
                     outcome: "skipped_subagent".to_string(),
-                    project_id: ctx.project_id,
-                    slug: ctx.slug,
+                    project_id: proj.project_id,
+                    slug: proj.slug,
                     conv_hash: chash,
                     skip_log: prior_rec == 0,
                     details: serde_json::json!({ "tool": tool_name }),
@@ -949,7 +954,7 @@ pub fn handle_post_tool_use(
                     &cmd_key,
                     &chash,
                     conv_id,
-                    &ctx.project_id,
+                    &proj.project_id,
                     &norm_branch,
                     step_idx,
                     &classified.category,
@@ -975,8 +980,8 @@ pub fn handle_post_tool_use(
                         "pending_cmd_recorded"
                     }
                     .to_string(),
-                    project_id: ctx.project_id,
-                    slug: ctx.slug,
+                    project_id: proj.project_id,
+                    slug: proj.slug,
                     conv_hash: chash,
                     skip_log: false,
                     details: serde_json::json!({
@@ -991,8 +996,8 @@ pub fn handle_post_tool_use(
             Ok(HookRunMeta {
                 output: HookOutput::empty(),
                 outcome: "skipped_no_step_idx".to_string(),
-                project_id: ctx.project_id,
-                slug: ctx.slug,
+                project_id: proj.project_id,
+                slug: proj.slug,
                 conv_hash: chash,
                 skip_log: true,
                 details: serde_json::json!({ "cat": classified.category }),
@@ -1010,7 +1015,6 @@ pub fn handle_post_tool_use(
     }
 }
 
-/// Handle `Stop` hook: skips `turn_stop` only on `USER_CANCELED | ERROR | TERMINAL_CUSTOM_HOOK`.
 pub fn handle_stop(
     payload: &HookPayload,
     layout: &DataLayout,
@@ -1034,7 +1038,6 @@ pub fn handle_stop(
     let now = now_ts();
     let transcript_path = payload.transcript_path.as_deref().unwrap_or("");
 
-    // Zero-write-lock fast-path for read-only subagents (`has_file_edits == 0`)
     if iso.is_subagent {
         let has_edits =
             RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)
@@ -1056,7 +1059,6 @@ pub fn handle_stop(
     }
 
     let rt = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)?;
-    // Throttled hourly cleanup of cross-session stale pending_cmds (stored in runtime_meta)
     let last_exp = rt
         .get_meta_i64("maintenance.last_pending_cmd_expire_at")
         .unwrap_or(0);
@@ -1098,17 +1100,18 @@ pub fn handle_stop(
     }
 
     let conclusion = extract_tail_assistant_conclusion(transcript_path, 600);
-
     let ws_list = payload.workspace_list();
     let mut seen_pids: HashSet<String> = HashSet::new();
     let mut emitted = 0usize;
     let mut first_pid = String::new();
 
     for ws in &ws_list {
-        let Some(mut ctx) = resolve_workspace(ws, Some(ws)) else {
+        let Ok(Some(mut ctx)) =
+            resolve_workspace_with_mode(ws, Some(ws), ResolveMode::AutoHook)
+        else {
             continue;
         };
-        if let Some(proj) = rt.get_project_by_root(&ctx.root_path)? {
+        if let Some(proj) = rt.find_existing_project_for_ctx(&ctx)? {
             ctx.project_id = proj.project_id;
             ctx.slug = proj.slug;
             ctx.vault_file = proj.vault_file;
@@ -1124,7 +1127,6 @@ pub fn handle_stop(
             continue;
         }
         let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::HookRw)?;
-        let _ = flush_pending_surfaced_for_project(&rt, &vault, &chash, &ctx.project_id, cfg, now);
         let ep_opt: Option<(i64, i64, String, i64)> = vault
             .conn()
             .query_row(
@@ -1136,64 +1138,83 @@ pub fn handle_stop(
             .optional()
             .map_err(|e| ag_mem_store::map_sqlite_err("stop_ep_sel", e))?;
 
-        let Some((edit_seq, last_stop_seq, paths_json, has_meaningful)) = ep_opt else {
-            continue;
-        };
-        if edit_seq <= last_stop_seq || has_meaningful == 0 {
-            continue;
-        }
-        if iso.is_subagent && !subagent_has_file_edits(&vault, &ctx.project_id, conv_id) {
-            continue;
-        }
-        let touched: Vec<String> = serde_json::from_str(&paths_json).unwrap_or_default();
-        let idem_key = format!("stop:{chash}:{edit_seq}");
-        let mut payload_val = serde_json::json!({
-            "touched_paths": touched.iter().take(24).collect::<Vec<_>>(),
-            "edit_seq": edit_seq,
-        });
-        if !conclusion.is_empty() {
-            payload_val["conclusion"] = serde_json::Value::String(conclusion.clone());
-        }
-        let payload_json = serde_json::to_string(&payload_val)?;
-        let norm_branch =
-            normalize_scope_branch(Scope::Project, None, &ctx.branch, &ctx.default_branch);
-        vault.append_wal_idempotent(
-            Some(&idem_key),
-            &ctx.project_id,
-            conv_id,
-            &norm_branch,
-            "turn_stop",
-            "stop",
-            &touched,
-            &payload_json,
-            false,
-            true,
-            now,
-            cfg.retention.wal_idempotency_days,
-        )?;
-        let (p_cnt, oldest) = vault.pending_wal_stats(&ctx.project_id)?;
-        let _ = rt.update_project_pending_stats(&ctx.project_id, p_cnt, oldest, now);
-        emitted += 1;
-    }
-
-    // Drain any `__global__` pending_surfaced items on Stop ONLY if present in queue
-    if let Ok(Some(srow)) = rt.get_session_seen(&chash) {
-        if srow
-            .pending_surfaced
-            .iter()
-            .any(|it| it.project_id == ag_mem_types::GLOBAL_PROJECT_ID)
-        {
-            let gv_path = layout.global_vault_db();
-            if gv_path.exists() {
-                if let Ok(gv) = VaultStore::open_with_profile_rw(&gv_path, OpenProfile::HookRw) {
-                    let _ = flush_pending_surfaced_for_project(
-                        &rt,
-                        &gv,
-                        &chash,
-                        ag_mem_types::GLOBAL_PROJECT_ID,
-                        cfg,
+        if let Some((edit_seq, last_stop_seq, paths_json, has_meaningful)) = ep_opt {
+            if edit_seq > last_stop_seq
+                && has_meaningful != 0
+                && (!iso.is_subagent || subagent_has_file_edits(&vault, &ctx.project_id, conv_id))
+            {
+                    let touched: Vec<String> = serde_json::from_str(&paths_json).unwrap_or_default();
+                    let idem_key = format!("stop:{chash}:{edit_seq}");
+                    let mut payload_val = serde_json::json!({
+                        "touched_paths": touched.iter().take(24).collect::<Vec<_>>(),
+                        "edit_seq": edit_seq,
+                    });
+                    if !conclusion.is_empty() {
+                        payload_val["conclusion"] = serde_json::Value::String(conclusion.clone());
+                    }
+                    let payload_json = serde_json::to_string(&payload_val)?;
+                    let norm_branch =
+                        normalize_scope_branch(Scope::Project, None, &ctx.branch, &ctx.default_branch);
+                    vault.append_wal_idempotent(
+                        Some(&idem_key),
+                        &ctx.project_id,
+                        conv_id,
+                        &norm_branch,
+                        "turn_stop",
+                        "stop",
+                        &touched,
+                        &payload_json,
+                        false,
+                        true,
                         now,
+                        cfg.retention.wal_idempotency_days,
+                    )?;
+                    let (p_cnt, oldest) = vault.pending_wal_stats(&ctx.project_id)?;
+                    let _ = rt.update_project_pending_stats(&ctx.project_id, p_cnt, oldest, now);
+                    emitted += 1;
+                    continue;
+            }
+        }
+
+        // 4-gate non-edit main-session `research_conclusion` WAL capture (max 3/session, idempotent)
+        if !iso.is_subagent && term_reason == "NO_TOOL_CALL" && is_substantive_research_conclusion(&conclusion) {
+            let mut s = rt.get_session_seen(&chash)?.unwrap_or_default();
+            if !s.has_file_edits && s.conclusion_emit_count < MAX_RESEARCH_CONCLUSIONS_PER_SESSION {
+                let ch: String = sha256_hex(conclusion.as_bytes()).chars().take(16).collect();
+                if ch != s.last_conclusion_hash {
+                    let idem_key = format!("rc:{chash}:{ch}");
+                    let payload_json = serde_json::to_string(&serde_json::json!({
+                        "conclusion": conclusion,
+                        "conclusion_hash": ch,
+                    }))?;
+                    let norm_branch = normalize_scope_branch(
+                        Scope::Project,
+                        None,
+                        &ctx.branch,
+                        &ctx.default_branch,
                     );
+                    vault.append_wal_idempotent(
+                        Some(&idem_key),
+                        &ctx.project_id,
+                        conv_id,
+                        &norm_branch,
+                        "research_conclusion",
+                        "stop",
+                        &[],
+                        &payload_json,
+                        true,
+                        false,
+                        now,
+                        cfg.retention.wal_idempotency_days,
+                    )?;
+                    let (p_cnt, oldest) = vault.pending_wal_stats(&ctx.project_id)?;
+                    let _ = rt.update_project_pending_stats(&ctx.project_id, p_cnt, oldest, now);
+                    s.conv_hash = chash.clone();
+                    s.last_conclusion_hash = ch;
+                    s.conclusion_emit_count += 1;
+                    s.updated_at = now;
+                    let _ = rt.upsert_session_seen(&s);
+                    emitted += 1;
                 }
             }
         }

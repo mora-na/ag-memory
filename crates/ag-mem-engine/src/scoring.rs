@@ -1,7 +1,6 @@
 use ag_mem_text::{decode_term_sig_blob, QueryTokenKind, FIELD_ALIAS, FIELD_CORE, FIELD_DETAIL};
 use ag_mem_types::{
-    path_matches_prefix, Config, DriftStatus, MemoryKind, MemoryLayer, PreGateCandidate,
-    QueryMode, Scope, SearchHit,
+    path_matches_prefix, Config, DriftStatus, MemoryKind, MemoryStatus, Scope, SearchHit,
 };
 use std::collections::HashMap;
 
@@ -11,13 +10,9 @@ pub struct QuerySlot {
     pub direct_hash: Option<u64>,
     pub is_prefix: bool,
     pub kind: QueryTokenKind,
-    /// PRE-IDF base weight (Exact=1.0, UnmatchedBigram=0.55, SoftGeneric=0.25).
     pub base_weight: f64,
-    /// Zone weight (`1.0` for Zone A prose / PrecisionQuery, `0.85` for Zone B error anchors).
     pub zone_weight: f64,
-    /// Post-IDF effective slot weight (`base_weight * w_idf * zone_weight`).
     pub slot_weight: f64,
-    /// Per-slot IDF factor.
     pub idf: f64,
     /// Alternative DNF conjunction clauses: `(token_hashes, weight_multiplier)`.
     pub alternatives: Vec<(Vec<u64>, f64)>,
@@ -29,8 +24,10 @@ pub struct CandidateRow {
     pub project_id: String,
     pub scope: Scope,
     pub scope_branch: String,
+    pub module_scope: String,
+    pub revision: i64,
     pub kind: MemoryKind,
-    pub layer: MemoryLayer,
+    pub status: MemoryStatus,
     pub pinned: bool,
     pub title: String,
     pub summary: String,
@@ -40,10 +37,8 @@ pub struct CandidateRow {
     pub updated_at: i64,
     pub drift_status: DriftStatus,
     pub hit_count: i64,
-    pub surfaced_count: i64,
     pub useful_count: i64,
     pub dismissed_count: i64,
-    pub implicit_adopt_count: i64,
     pub term_sig_blob: Vec<u8>,
     pub idx_core: String,
     pub idx_alias: String,
@@ -54,14 +49,12 @@ pub struct CandidateRow {
 #[derive(Debug, Clone)]
 pub struct ScoredCandidate {
     pub hit: SearchHit,
-    pub raw_undampened: f64,
+    pub raw_score: f64,
     pub hit_count: i64,
-    pub surfaced_count: i64,
     pub useful_count: i64,
-    pub implicit_adopt_count: i64,
 }
 
-/// Continuous Laplace-smoothed IDF over `N in [3, 15]` (eliminates the legacy `N=8` step cliff).
+/// Continuous Laplace-smoothed IDF over `N in [3, 15]`.
 pub fn smoothed_idf(n_docs: i64, df: i64, kind: QueryTokenKind) -> f64 {
     if kind == QueryTokenKind::SoftGeneric || df <= 0 || n_docs <= 3 {
         return 1.0;
@@ -90,7 +83,6 @@ pub fn effective_bm25(n_docs: i64, bm25_raw: f64, domain_weight: f64) -> f64 {
 }
 
 /// Small-table hybrid score for `wal_episodes` staging recall.
-/// Revives staging recall when `N_ep` is 1..5 (where raw FTS5 BM25 collapses to ~0).
 pub fn score_staging_hybrid(
     n_episodes: i64,
     raw_bm25: f64,
@@ -117,20 +109,20 @@ fn best_prefix_field_weight(tok: &str, c: &CandidateRow) -> Option<f64> {
     None
 }
 
-/// Pure, IO-free `ScoringKernel` shared bit-for-bit by live retrieval and offline Shadow-Replay.
+/// Pure, IO-free `ScoringKernel` for explicit MCP retrieval (zero auto-recall dampening).
+/// Applies `0.80x` penalty to `DriftStatus::UnverifiedTtl`.
 #[allow(clippy::too_many_arguments)]
 pub fn score_candidates(
     candidates: Vec<CandidateRow>,
     slots: &[QuerySlot],
     typo_by_slot: &std::collections::BTreeMap<String, Vec<(u64, f64)>>,
-    mode: QueryMode,
     n_docs: i64,
     query_paths: &[String],
     current_branch: &str,
     project_slug: &str,
     matched_via: &str,
     sort_by: &str,
-    cfg: &Config,
+    _cfg: &Config,
     now: i64,
 ) -> Vec<ScoredCandidate> {
     if candidates.is_empty() {
@@ -138,19 +130,10 @@ pub fn score_candidates(
     }
 
     let total_slot_w: f64 = slots.iter().map(|s| s.slot_weight).sum();
-    let eff_denom = match mode {
-        QueryMode::PrecisionQuery => {
-            if total_slot_w > 6.0 {
-                6.0 + 0.6 * (total_slot_w - 6.0)
-            } else {
-                total_slot_w.max(1e-9)
-            }
-        }
-        QueryMode::NaturalPrompt => {
-            let core_part = total_slot_w.min(4.0);
-            let tail = (total_slot_w - 4.0).max(0.0);
-            (core_part + 1.2 * (1.0 + tail).ln()).max(1e-9)
-        }
+    let eff_denom = if total_slot_w > 6.0 {
+        6.0 + 0.6 * (total_slot_w - 6.0)
+    } else {
+        total_slot_w.max(1e-9)
     };
 
     let mut out = Vec::with_capacity(candidates.len());
@@ -164,22 +147,18 @@ pub fn score_candidates(
         let mut direct_cov_w = 0.0f64;
         let mut exp_cov_w = 0.0f64;
         let mut field_quality_w = 0.0f64;
-        let mut core_alias_hit_w = 0.0f64;
         let mut domain_weight = 0.0f64;
         let mut dom_idf = 0.0f64;
 
         for slot in slots {
             let mut best_direct = 0.0f64;
             let mut best_direct_fq = 0.0f64;
-            let mut hit_core_or_alias = false;
 
             if let Some(h) = slot.direct_hash {
                 if let Some(&(mask, tf)) = sig_map.get(&h) {
                     let fw = if (mask & FIELD_CORE) != 0 {
-                        hit_core_or_alias = true;
                         1.0
                     } else if (mask & FIELD_ALIAS) != 0 {
-                        hit_core_or_alias = true;
                         0.90
                     } else if (mask & FIELD_DETAIL) != 0 {
                         0.65
@@ -195,9 +174,6 @@ pub fn score_candidates(
             if best_direct == 0.0 && slot.is_prefix {
                 if let Some(ref tok) = slot.direct_token {
                     if let Some(fw) = best_prefix_field_weight(tok, &c) {
-                        if fw >= 0.90 {
-                            hit_core_or_alias = true;
-                        }
                         best_direct = 0.85;
                         best_direct_fq = 0.85 * fw;
                     }
@@ -207,9 +183,6 @@ pub fn score_candidates(
             if best_direct > 0.0 {
                 direct_cov_w += best_direct * slot.slot_weight;
                 field_quality_w += best_direct_fq.min(1.0) * slot.slot_weight;
-                if hit_core_or_alias {
-                    core_alias_hit_w += best_direct * slot.slot_weight;
-                }
                 if slot.kind != QueryTokenKind::SoftGeneric {
                     domain_weight += best_direct * slot.base_weight;
                     dom_idf += best_direct * slot.base_weight * slot.idf;
@@ -219,21 +192,17 @@ pub fn score_candidates(
 
             let mut best_alt = 0.0f64;
             let mut best_alt_fq = 0.0f64;
-            let mut alt_core_or_alias = false;
             for (alt_hashes, weight) in &slot.alternatives {
                 if alt_hashes.is_empty() {
                     continue;
                 }
                 let mut all_present = true;
                 let mut min_fw = 1.0f64;
-                let mut any_ca = false;
                 for ah in alt_hashes {
                     if let Some(&(mask, _)) = sig_map.get(ah) {
                         let fw = if (mask & FIELD_CORE) != 0 {
-                            any_ca = true;
                             1.0
                         } else if (mask & FIELD_ALIAS) != 0 {
-                            any_ca = true;
                             0.92
                         } else {
                             0.70
@@ -251,7 +220,6 @@ pub fn score_candidates(
                     if cand_val > best_alt {
                         best_alt = cand_val;
                         best_alt_fq = 0.78 * min_fw;
-                        alt_core_or_alias = any_ca;
                     }
                 }
             }
@@ -259,9 +227,6 @@ pub fn score_candidates(
             if best_alt > 0.0 {
                 exp_cov_w += best_alt * slot.slot_weight;
                 field_quality_w += best_alt_fq * slot.slot_weight;
-                if alt_core_or_alias {
-                    core_alias_hit_w += best_alt * slot.slot_weight;
-                }
                 if slot.kind != QueryTokenKind::SoftGeneric {
                     domain_weight += best_alt * slot.base_weight;
                     dom_idf += best_alt * slot.base_weight * slot.idf;
@@ -302,22 +267,7 @@ pub fn score_candidates(
 
         let cov_direct = (direct_cov_w / eff_denom).min(1.0);
         let cov_exp = ((exp_cov_w + typo_cov_w) / eff_denom).min(0.55);
-        let cov_prompt = (cov_direct + cov_exp * (1.0 - cov_direct * 0.5)).min(1.0);
-
-        let coverage = match mode {
-            QueryMode::PrecisionQuery => cov_prompt,
-            QueryMode::NaturalPrompt => {
-                // Same-source CORE|ALIAS document coverage capped at 1.4x cov_prompt
-                // (prevents short-title alias false-positive explosions on long prompts).
-                let core_alias_terms = (c.idx_core.split_whitespace().count()
-                    + c.idx_alias.split_whitespace().count())
-                .clamp(3, 12) as f64;
-                let cov_doc = (core_alias_hit_w / core_alias_terms.min(6.0)).min(1.0);
-                let beta = ((total_slot_w - 4.0) / 4.0).clamp(0.0, 0.30);
-                let anchored_doc = cov_doc.min(1.4 * cov_prompt);
-                ((1.0 - beta) * cov_prompt + beta * anchored_doc).clamp(0.0, 1.0)
-            }
-        };
+        let coverage = (cov_direct + cov_exp * (1.0 - cov_direct * 0.5)).min(1.0);
 
         let bm25_eff = effective_bm25(n_docs, c.bm25_raw, dom_idf.max(domain_weight));
         let field_cov = (field_quality_w / eff_denom).min(1.0);
@@ -336,9 +286,6 @@ pub fn score_candidates(
         }
 
         score += ((c.importance - 3) as f64) * 0.025;
-        if c.layer == MemoryLayer::L2Semantic {
-            score += 0.03;
-        }
         let age_days = ((now - c.updated_at).max(0) as f64) / 86_400.0;
         let recency = 1.0 / (1.0 + age_days / 120.0);
         score += 0.04 * recency;
@@ -351,14 +298,13 @@ pub fn score_candidates(
             }
         }
 
-        let pos = (c.useful_count * 2 + c.implicit_adopt_count) as f64;
+        let pos = (c.useful_count * 2) as f64;
         let neg = (c.dismissed_count * 2) as f64;
         if pos > 0.0 || neg > 0.0 {
             let fb = ((pos - neg) / (pos + neg + 4.0)).clamp(-0.15, 0.12);
             score += fb;
         }
 
-        // Wire previously-dead `hit_count` signal into scoring (capped logarithmic boost)
         if c.hit_count > 0 {
             let hit_boost = 0.04 * ((1.0 + c.hit_count as f64).ln() / 11.0_f64.ln()).min(1.0);
             score += hit_boost;
@@ -366,26 +312,14 @@ pub fn score_candidates(
 
         match c.drift_status {
             DriftStatus::PathMissing | DriftStatus::SymbolMissing => score -= 0.08,
+            DriftStatus::SymbolModified => score -= 0.05,
             DriftStatus::FileModified => score -= 0.02,
+            DriftStatus::UnverifiedTtl => score *= 0.80,
             DriftStatus::Ok => {}
         }
 
-        let raw_undampened = score.clamp(0.0, 1.5);
-        let final_score = apply_dampening(
-            raw_undampened,
-            c.pinned,
-            c.surfaced_count,
-            c.useful_count,
-            c.implicit_adopt_count,
-            c.hit_count,
-            cfg,
-        )
-        .clamp(0.0, 1.5);
-
-        let eff_dom = match mode {
-            QueryMode::PrecisionQuery => domain_weight,
-            QueryMode::NaturalPrompt => dom_idf.max(domain_weight),
-        };
+        let final_score = score.clamp(0.0, 1.5);
+        let eff_dom = domain_weight;
 
         out.push(ScoredCandidate {
             hit: SearchHit {
@@ -394,8 +328,10 @@ pub fn score_candidates(
                 project_id: c.project_id,
                 slug: project_slug.to_string(),
                 kind: c.kind,
-                layer: c.layer,
+                status: c.status,
                 scope_branch: c.scope_branch,
+                module_scope: c.module_scope,
+                revision: c.revision,
                 pinned: c.pinned,
                 title: c.title,
                 summary: c.summary,
@@ -409,11 +345,9 @@ pub fn score_candidates(
                 updated_at: c.updated_at,
                 matched_via: matched_via.to_string(),
             },
-            raw_undampened: (raw_undampened * 10_000.0).round() / 10_000.0,
+            raw_score: (final_score * 10_000.0).round() / 10_000.0,
             hit_count: c.hit_count,
-            surfaced_count: c.surfaced_count,
             useful_count: c.useful_count,
-            implicit_adopt_count: c.implicit_adopt_count,
         });
     }
 
@@ -433,63 +367,4 @@ pub fn score_candidates(
         });
     }
     out
-}
-
-/// Pure dampening helper reused verbatim by online `ScoringKernel` and offline Shadow-Replay.
-pub fn apply_dampening(
-    raw_undampened: f64,
-    pinned: bool,
-    surfaced_count: i64,
-    useful_count: i64,
-    implicit_adopt_count: i64,
-    hit_count: i64,
-    cfg: &Config,
-) -> f64 {
-    if !pinned
-        && surfaced_count >= cfg.recall.dampen_min_surfaced
-        && useful_count == 0
-        && implicit_adopt_count == 0
-        && hit_count == 0
-    {
-        let excess = (surfaced_count - cfg.recall.dampen_min_surfaced) / 5 + 1;
-        let dampen = cfg.recall.dampen_decay_base.powi(excess.min(6) as i32);
-        raw_undampened * dampen.max(cfg.recall.dampen_factor.min(0.95))
-    } else {
-        raw_undampened
-    }
-}
-
-/// Single shared gating predicate for live `PreInvocation` AND offline Shadow-Replay.
-pub fn evaluate_recall_gate(
-    cand: &PreGateCandidate,
-    cfg: &Config,
-    deferred_cooldown_check: bool,
-) -> &'static str {
-    if cand.prev_surfaced {
-        return "prev_surfaced";
-    }
-    let eff_score = apply_dampening(
-        cand.raw_undampened,
-        cand.pinned,
-        cand.surfaced_count,
-        cand.useful_count,
-        cand.implicit_adopt_count,
-        cand.hit_count,
-        cfg,
-    );
-    if cand.coverage < cfg.recall.min_cov_star {
-        return "min_cov";
-    }
-    if eff_score < cfg.recall.min_score {
-        return "min_score";
-    }
-    if cand.domain_weight < cfg.recall.min_domain_weight {
-        return "min_dom_w";
-    }
-    if deferred_cooldown_check
-        && (eff_score < 0.55 || cand.coverage < 0.45 || cand.domain_weight < 1.0)
-    {
-        return "cooldown_high_bar";
-    }
-    "none"
 }

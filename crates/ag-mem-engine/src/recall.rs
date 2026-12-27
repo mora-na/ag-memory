@@ -3,13 +3,12 @@ use crate::scoring::{
 };
 use ag_mem_store::VaultStore;
 use ag_mem_text::{
-    char_trigrams, compute_cjk_ratio, expand_concepts_by_slot, fnv1a_64, is_cjk,
-    preprocess_natural_prompt, tokenize_query_ranked, tokenize_query_slots, LearnedVocabSnapshot,
-    QueryTokenKind, SynonymsStore, LEARNED_ALIAS_WEIGHT,
+    char_trigrams, expand_concepts_by_slot, fnv1a_64, fts_oov_pair_expr, is_cjk,
+    tokenize_query, tokenize_query_slots, QueryTokenKind, SynonymsStore,
 };
 use ag_mem_types::{
-    path_matches_prefix, AppResult, Config, DriftStatus, MemoryKind, MemoryLayer,
-    PreGateCandidate, QueryMode, Scope, SearchHit, StagingHit,
+    path_matches_prefix, AppResult, Config, DriftStatus, MemoryKind, MemoryStatus, Scope,
+    SearchHit, StagingHit,
 };
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -18,10 +17,10 @@ use std::str::FromStr;
 #[derive(Debug, Clone, Default)]
 pub struct SearchOptions {
     pub query: String,
-    pub mode: QueryMode,
     pub paths: Vec<String>,
+    pub module_scope: Option<String>,
     pub kinds: Vec<MemoryKind>,
-    pub layer: Option<MemoryLayer>,
+    pub include_cold: bool,
     pub since_ts: Option<i64>,
     pub before_ts: Option<i64>,
     pub sort_by: String,
@@ -34,21 +33,18 @@ pub struct SearchOptions {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct PreGateDiagnostics {
+pub struct SearchDiagnostics {
     pub query_len_chars: usize,
-    pub cjk_ratio: f64,
     pub slot_count: usize,
     pub domain_weight_total: f64,
-    pub unmatched_bigram_ratio: f64,
     pub candidate_count: usize,
-    pub pre_gate_candidates: Vec<PreGateCandidate>,
     pub raw_scored: Vec<ScoredCandidate>,
 }
 
 #[derive(Debug, Clone)]
-pub struct SearchTraceOutput {
+pub struct SearchOutput {
     pub hits: Vec<SearchHit>,
-    pub diagnostics: PreGateDiagnostics,
+    pub diagnostics: SearchDiagnostics,
 }
 
 fn fts_escape_token(tok: &str) -> String {
@@ -56,7 +52,6 @@ fn fts_escape_token(tok: &str) -> String {
     format!("\"{clean}\"")
 }
 
-/// Controlled prefix: only for pure ASCII identifier tokens len >= 5 with at least one letter.
 fn should_prefix(tok: &str) -> bool {
     tok.len() >= 5
         && tok.is_ascii()
@@ -96,8 +91,7 @@ fn load_doc_freq_map(vault: &VaultStore, terms: &[String]) -> HashMap<String, i6
         .join(",");
     let sql = format!("SELECT term, doc FROM memories_fts_vocab WHERE term IN ({placeholders})");
     if let Ok(mut stmt) = vault.conn().prepare(&sql) {
-        let bind: Vec<rusqlite::types::Value> =
-            terms.iter().map(|t| t.clone().into()).collect();
+        let bind: Vec<rusqlite::types::Value> = terms.iter().map(|t| t.clone().into()).collect();
         if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(bind), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         }) {
@@ -109,7 +103,7 @@ fn load_doc_freq_map(vault: &VaultStore, terms: &[String]) -> HashMap<String, i6
     map
 }
 
-/// Public wrapper preserving the existing `search_vault` API over `search_vault_with_trace`.
+/// Public v9 MCP search entrypoint (3-layer zero-ML FTS + `OovRun` DNF + `typo_3gram` fallback).
 pub fn search_vault(
     vault: &VaultStore,
     project_id: &str,
@@ -118,87 +112,46 @@ pub fn search_vault(
     synonyms: Option<&SynonymsStore>,
     now: i64,
 ) -> AppResult<Vec<SearchHit>> {
-    Ok(search_vault_with_trace(vault, project_id, opts, cfg, synonyms, None, now)?.hits)
+    Ok(search_vault_with_diagnostics(vault, project_id, opts, cfg, synonyms, now)?.hits)
 }
 
-/// Unified v8 search entrypoint powered by `ScoringKernel`, Stage 0 `NaturalPrompt` denoising,
-/// Zero-Reindex `LearnedVocabSnapshot` DNF folding, continuous Laplace IDF + `K_bm25(N)`,
-/// `SoftGeneric` FTS OR starvation guard, and `hit_count` feedback wiring.
-pub fn search_vault_with_trace(
+pub fn search_vault_with_diagnostics(
     vault: &VaultStore,
     project_id: &str,
     opts: &SearchOptions,
     cfg: &Config,
     synonyms: Option<&SynonymsStore>,
-    learned_vocab: Option<&LearnedVocabSnapshot>,
     now: i64,
-) -> AppResult<SearchTraceOutput> {
+) -> AppResult<SearchOutput> {
     let limit = opts.limit.clamp(1, 50);
     if opts.query.trim().is_empty() {
-        return Ok(SearchTraceOutput {
-            hits: browse_vault_without_query(vault, project_id, opts, limit)?,
-            diagnostics: PreGateDiagnostics::default(),
+        let mut hits = browse_vault_without_query(vault, project_id, opts, limit)?;
+        if opts.include_cold {
+            let mut cold = search_cold_archived_like(vault, project_id, &[], opts, 5)?;
+            hits.append(&mut cold);
+        }
+        return Ok(SearchOutput {
+            hits,
+            diagnostics: SearchDiagnostics::default(),
         });
     }
 
-    let (eff_query, eff_paths, zone_b_tokens, cjk_ratio) = if opts.mode == QueryMode::NaturalPrompt {
-        let den = preprocess_natural_prompt(&opts.query);
-        let mut merged_paths = opts.paths.clone();
-        for p in den.path_hints {
-            if !merged_paths.contains(&p) {
-                merged_paths.push(p);
-            }
-        }
-        let zb: HashSet<String> = den
-            .zone_b_anchors
-            .iter()
-            .flat_map(|line| tokenize_query_ranked(line, &cfg.recall.extra_stop_words, 24))
-            .collect();
-        (den.denoised_text, merged_paths, zb, den.cjk_ratio)
-    } else {
-        (
-            opts.query.clone(),
-            opts.paths.clone(),
-            HashSet::new(),
-            compute_cjk_ratio(&opts.query),
-        )
-    };
-
-    let query_slots = tokenize_query_slots(&eff_query, &cfg.recall.extra_stop_words, 64);
+    let eff_query = opts.query.as_str();
+    let query_slots = tokenize_query_slots(eff_query, &cfg.recall.extra_stop_words, 64);
     if query_slots.is_empty() {
-        return Ok(SearchTraceOutput {
+        return Ok(SearchOutput {
             hits: Vec::new(),
-            diagnostics: PreGateDiagnostics {
+            diagnostics: SearchDiagnostics {
                 query_len_chars: opts.query.chars().count(),
-                cjk_ratio,
-                ..PreGateDiagnostics::default()
+                ..SearchDiagnostics::default()
             },
         });
     }
 
     let query_tokens: Vec<String> = query_slots.iter().map(|s| s.token.clone()).collect();
-    let unmatched_cnt = query_slots
-        .iter()
-        .filter(|s| s.kind == QueryTokenKind::UnmatchedBigram)
-        .count();
-    let unmatched_bigram_ratio = unmatched_cnt as f64 / query_slots.len().max(1) as f64;
     let has_non_soft_slot = query_slots
         .iter()
         .any(|s| s.kind != QueryTokenKind::SoftGeneric);
-
-    // Load active Zero-Reindex learned vocab if caller did not supply a cached snapshot
-    let owned_vocab;
-    let vocab_ref: Option<&LearnedVocabSnapshot> = if let Some(v) = learned_vocab {
-        Some(v)
-    } else {
-        let entries = vault.list_active_learned_vocab(512).unwrap_or_default();
-        if entries.is_empty() {
-            None
-        } else {
-            owned_vocab = LearnedVocabSnapshot::from_entries(&entries);
-            Some(&owned_vocab)
-        }
-    };
 
     let n_docs: i64 = vault
         .conn()
@@ -212,7 +165,7 @@ pub fn search_vault_with_trace(
 
     let l2_by_slot = expand_concepts_by_slot(&query_tokens);
     let l3_slots = synonyms
-        .map(|s| s.expand_slots(&eff_query, &query_tokens, Some(&opts.project_slug)))
+        .map(|s| s.expand_slots(eff_query, &query_tokens, Some(&opts.project_slug)))
         .unwrap_or_default();
 
     let mut folded_phrase_toks: HashSet<String> = HashSet::new();
@@ -220,19 +173,6 @@ pub fn search_vault_with_trace(
         if pg.folded_tokens.len() > 1 {
             for t in &pg.folded_tokens {
                 folded_phrase_toks.insert(t.clone());
-            }
-        }
-    }
-
-    // Zero-Reindex `cjk_compound` folding (matches raw query text without modifying static FTS index)
-    let mut learned_compound_slots: Vec<Vec<String>> = Vec::new();
-    if let Some(vsnap) = vocab_ref {
-        for (term, atoms) in &vsnap.cjk_compounds {
-            if eff_query.contains(term.as_str()) {
-                for a in atoms {
-                    folded_phrase_toks.insert(a.clone());
-                }
-                learned_compound_slots.push(atoms.clone());
             }
         }
     }
@@ -246,10 +186,45 @@ pub fn search_vault_with_trace(
         if folded_phrase_toks.contains(tok) {
             continue;
         }
+        let include_in_fts = !has_non_soft_slot || qslot.kind != QueryTokenKind::SoftGeneric;
+
+        // Folded OOV CJK run (`L >= 3`): DNF conjunction of adjacent bigrams
+        if !qslot.oov_bigrams.is_empty() {
+            let mut alternatives: Vec<(Vec<u64>, f64)> = Vec::new();
+            let conj_hashes: Vec<u64> = qslot
+                .oov_bigrams
+                .iter()
+                .map(|b| fnv1a_64(b.as_bytes()))
+                .collect();
+            alternatives.push((conj_hashes, 1.0));
+            for bg in &qslot.oov_bigrams {
+                alternatives.push((vec![fnv1a_64(bg.as_bytes())], 0.45));
+            }
+            if include_in_fts {
+                if let Some(expr) = fts_oov_pair_expr(&qslot.oov_bigrams) {
+                    if seen_fts.insert(expr.clone()) {
+                        fts_parts.push(expr);
+                    }
+                }
+            }
+            let df = df_map.get(tok).copied().unwrap_or(0);
+            let w_idf = smoothed_idf(n_docs, df, qslot.kind);
+            slots.push(QuerySlot {
+                direct_token: None,
+                direct_hash: None,
+                is_prefix: false,
+                kind: qslot.kind,
+                base_weight: qslot.base_weight,
+                zone_weight: 1.0,
+                slot_weight: qslot.base_weight * w_idf,
+                idf: w_idf,
+                alternatives,
+            });
+            continue;
+        }
+
         let is_pref = should_prefix(tok);
         let mut alternatives: Vec<(Vec<u64>, f64)> = Vec::new();
-        // Suppress SoftGeneric from FTS MATCH OR clause when any specific slot exists
-        let include_in_fts = !has_non_soft_slot || qslot.kind != QueryTokenKind::SoftGeneric;
 
         for sub2 in &qslot.sub_alternatives {
             alternatives.push((vec![fnv1a_64(sub2.as_bytes())], 0.55));
@@ -272,7 +247,6 @@ pub fn search_vault_with_trace(
                 }
             }
         }
-        let has_human_syn = l3_slots.by_slot.contains_key(tok);
         if let Some(dnf_clauses) = l3_slots.by_slot.get(tok) {
             for cl in dnf_clauses {
                 let hashes: Vec<u64> = cl.iter().map(|t| fnv1a_64(t.as_bytes())).collect();
@@ -282,24 +256,6 @@ pub fn search_vault_with_trace(
                 for expr in build_fts_clause_for_alt_tokens(dnf_clauses) {
                     if seen_fts.insert(expr.clone()) {
                         fts_parts.push(expr);
-                    }
-                }
-            }
-        }
-        // Human `synonyms.toml` always takes precedence over learned `cooccur_alias`
-        if !has_human_syn {
-            if let Some(vsnap) = vocab_ref {
-                if let Some(learned_cls) = vsnap.cooccur_aliases.get(&tok.to_ascii_lowercase()) {
-                    for cl in learned_cls {
-                        let hashes: Vec<u64> = cl.iter().map(|t| fnv1a_64(t.as_bytes())).collect();
-                        alternatives.push((hashes, LEARNED_ALIAS_WEIGHT));
-                    }
-                    if include_in_fts {
-                        for expr in build_fts_clause_for_alt_tokens(learned_cls) {
-                            if seen_fts.insert(expr.clone()) {
-                                fts_parts.push(expr);
-                            }
-                        }
                     }
                 }
             }
@@ -318,12 +274,7 @@ pub fn search_vault_with_trace(
 
         let df = df_map.get(tok).copied().unwrap_or(0);
         let w_idf = smoothed_idf(n_docs, df, qslot.kind);
-        let zone_weight = if opts.mode == QueryMode::NaturalPrompt && zone_b_tokens.contains(tok) {
-            0.85
-        } else {
-            1.0
-        };
-        let slot_weight = qslot.base_weight * w_idf * zone_weight;
+        let slot_weight = qslot.base_weight * w_idf;
 
         slots.push(QuerySlot {
             direct_token: Some(tok.clone()),
@@ -331,14 +282,13 @@ pub fn search_vault_with_trace(
             is_prefix: is_pref,
             kind: qslot.kind,
             base_weight: qslot.base_weight,
-            zone_weight,
+            zone_weight: 1.0,
             slot_weight,
             idf: w_idf,
             alternatives,
         });
     }
 
-    // Add multi-token DNF PhraseSlot entries from `synonyms.toml`
     for pg in &l3_slots.phrase_groups {
         if pg.folded_tokens.len() <= 1 && pg.self_clauses.len() <= 1 {
             continue;
@@ -365,42 +315,6 @@ pub fn search_vault_with_trace(
         for expr in build_fts_clause_for_alt_tokens(&pg.alt_clauses) {
             if seen_fts.insert(expr.clone()) {
                 fts_parts.push(expr);
-            }
-        }
-        slots.push(QuerySlot {
-            direct_token: None,
-            direct_hash: None,
-            is_prefix: false,
-            kind: QueryTokenKind::Exact,
-            base_weight: 1.0,
-            zone_weight: 1.0,
-            slot_weight: 1.0,
-            idf: 1.0,
-            alternatives,
-        });
-    }
-
-    // Zero-Reindex `cjk_compound` slots: full atom conjunction at 1.0 + individual atoms at 0.55 fallback
-    for atoms in learned_compound_slots {
-        let mut alternatives: Vec<(Vec<u64>, f64)> = Vec::new();
-        let conj_hashes: Vec<u64> = atoms.iter().map(|t| fnv1a_64(t.as_bytes())).collect();
-        alternatives.push((conj_hashes, 1.0));
-        let conj_expr = format!(
-            "({})",
-            atoms
-                .iter()
-                .map(|t| fts_escape_token(t))
-                .collect::<Vec<_>>()
-                .join(" AND ")
-        );
-        if seen_fts.insert(conj_expr.clone()) {
-            fts_parts.push(conj_expr);
-        }
-        for a in &atoms {
-            alternatives.push((vec![fnv1a_64(a.as_bytes())], 0.55));
-            let esc = fts_escape_token(a);
-            if seen_fts.insert(esc.clone()) {
-                fts_parts.push(esc);
             }
         }
         slots.push(QuerySlot {
@@ -452,9 +366,8 @@ pub fn search_vault_with_trace(
         candidates,
         &slots,
         &typo_by_slot,
-        opts.mode,
         n_docs,
-        &eff_paths,
+        &opts.paths,
         &opts.current_branch,
         &opts.project_slug,
         &matched_via,
@@ -463,42 +376,21 @@ pub fn search_vault_with_trace(
         now,
     );
 
-    let pre_gate_candidates: Vec<PreGateCandidate> = scored
-        .iter()
-        .take(12)
-        .map(|sc| PreGateCandidate {
-            id: sc.hit.id.clone(),
-            scope: sc.hit.scope.as_str().to_string(),
-            raw_undampened: sc.raw_undampened,
-            score: sc.hit.score,
-            coverage: sc.hit.coverage,
-            domain_weight: sc.hit.domain_weight,
-            hit_count: sc.hit_count,
-            surfaced_count: sc.surfaced_count,
-            useful_count: sc.useful_count,
-            implicit_adopt_count: sc.implicit_adopt_count,
-            pinned: sc.hit.pinned,
-            prev_surfaced: false,
-            blocked_by: "none".to_string(),
-        })
-        .collect();
+    let mut hits: Vec<SearchHit> = scored.iter().take(limit).map(|sc| sc.hit.clone()).collect();
 
-    let hits: Vec<SearchHit> = scored
-        .iter()
-        .take(limit)
-        .map(|sc| sc.hit.clone())
-        .collect();
+    if opts.include_cold {
+        let cold_toks = tokenize_query(eff_query, &cfg.recall.extra_stop_words);
+        let mut cold_hits = search_cold_archived_like(vault, project_id, &cold_toks, opts, 5)?;
+        hits.append(&mut cold_hits);
+    }
 
-    Ok(SearchTraceOutput {
+    Ok(SearchOutput {
         hits,
-        diagnostics: PreGateDiagnostics {
+        diagnostics: SearchDiagnostics {
             query_len_chars: opts.query.chars().count(),
-            cjk_ratio,
             slot_count: slots.len(),
             domain_weight_total,
-            unmatched_bigram_ratio,
             candidate_count,
-            pre_gate_candidates,
             raw_scored: scored,
         },
     })
@@ -513,22 +405,43 @@ fn query_fts_candidates(
 ) -> AppResult<Vec<CandidateRow>> {
     let mut sql = String::from(
         "SELECT
-            m.id, m.project_id, m.scope, m.scope_branch, m.kind, m.layer, m.pinned,
+            m.id, m.project_id, m.scope, m.scope_branch, m.module_scope, m.revision,
+            m.kind, m.status, m.pinned,
             m.title, m.summary, m.paths_json, m.symbols_json, m.importance, m.updated_at,
-            s.drift_status, s.hit_count, s.surfaced_count, s.useful_count, s.dismissed_count, s.implicit_adopt_count,
+            s.drift_status, s.hit_count, s.useful_count, s.dismissed_count,
             idx.term_sig_blob, idx.idx_core, idx.idx_alias, idx.idx_detail,
             bm25(memories_fts, 3.2, 2.4, 1.0) AS bm25_score
          FROM memories_fts
          JOIN memory_search_index idx ON idx.doc_id = memories_fts.rowid
          JOIN memories m ON m.doc_id = idx.doc_id
-         JOIN memory_state s ON s.memory_id = m.id
-         WHERE memories_fts MATCH ?1
+         JOIN memory_state s ON s.memory_id = m.id",
+    );
+    let mut bind_vals: Vec<rusqlite::types::Value> =
+        vec![match_expr.to_string().into(), project_id.to_string().into()];
+
+    if opts
+        .module_scope
+        .as_deref()
+        .is_some_and(|ms| !ms.trim().is_empty())
+    {
+        sql.push_str(" JOIN memory_scopes ms ON ms.memory_id = m.id");
+    }
+
+    sql.push_str(
+        " WHERE memories_fts MATCH ?1
            AND m.project_id = ?2
            AND m.status = 'active'",
     );
 
-    let mut bind_vals: Vec<rusqlite::types::Value> =
-        vec![match_expr.to_string().into(), project_id.to_string().into()];
+    if let Some(ms) = opts
+        .module_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sql.push_str(&format!(" AND ms.module_scope = ?{}", bind_vals.len() + 1));
+        bind_vals.push(ms.trim_end_matches('/').to_string().into());
+    }
 
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {
         let def_br = if opts.default_branch.trim().is_empty() {
@@ -543,10 +456,6 @@ fn query_fts_candidates(
         ));
         bind_vals.push(opts.current_branch.clone().into());
         bind_vals.push(def_br.to_string().into());
-    }
-    if let Some(layer) = opts.layer {
-        sql.push_str(&format!(" AND m.layer = ?{}", bind_vals.len() + 1));
-        bind_vals.push(layer.as_str().to_string().into());
     }
     if let Some(since) = opts.since_ts {
         sql.push_str(&format!(" AND m.updated_at >= ?{}", bind_vals.len() + 1));
@@ -586,6 +495,89 @@ fn query_fts_candidates(
     Ok(out)
 }
 
+/// Optional scan of up to 5 `cold_archived` entries when `include_cold = true`.
+fn search_cold_archived_like(
+    vault: &VaultStore,
+    project_id: &str,
+    tokens: &[String],
+    opts: &SearchOptions,
+    cap: usize,
+) -> AppResult<Vec<SearchHit>> {
+    let mut sql = String::from(
+        "SELECT
+            m.id, m.project_id, m.scope, m.scope_branch, m.module_scope, m.revision,
+            m.kind, m.status, m.pinned, m.title, m.summary, m.paths_json, m.symbols_json,
+            m.importance, m.updated_at, s.drift_status
+         FROM memories m
+         JOIN memory_state s ON s.memory_id = m.id
+         WHERE m.project_id = ?1 AND m.status = 'cold_archived'",
+    );
+    let mut binds: Vec<rusqlite::types::Value> = vec![project_id.to_string().into()];
+    if !tokens.is_empty() {
+        let mut ors = Vec::new();
+        for tok in tokens.iter().take(6) {
+            let p = format!("%{tok}%");
+            let idx = binds.len() + 1;
+            ors.push(format!(
+                "(LOWER(m.title) LIKE ?{idx} OR LOWER(m.summary) LIKE ?{idx} OR LOWER(m.search_aliases) LIKE ?{idx})"
+            ));
+            binds.push(p.to_ascii_lowercase().into());
+        }
+        sql.push_str(&format!(" AND ({})", ors.join(" OR ")));
+    }
+    sql.push_str(&format!(" ORDER BY m.updated_at DESC LIMIT ?{}", binds.len() + 1));
+    binds.push((cap.min(5) as i64).into());
+
+    let mut stmt = vault
+        .conn()
+        .prepare(&sql)
+        .map_err(|e| ag_mem_store::map_sqlite_err("cold_search_prep", e))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(binds), |r| {
+            let scope_s: String = r.get(2)?;
+            let kind_s: String = r.get(6)?;
+            let status_s: String = r.get(7)?;
+            let paths_json: String = r.get(11)?;
+            let symbols_json: String = r.get(12)?;
+            let drift_s: String = r.get(15)?;
+            let raw_title: String = r.get(9)?;
+            let title = if raw_title.starts_with("[COLD-ARCHIVED]") {
+                raw_title
+            } else {
+                format!("[COLD-ARCHIVED] {raw_title}")
+            };
+            Ok(SearchHit {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                scope: Scope::from_str(&scope_s).unwrap_or(Scope::Project),
+                slug: opts.project_slug.clone(),
+                scope_branch: r.get(3)?,
+                module_scope: r.get(4)?,
+                revision: r.get(5)?,
+                kind: MemoryKind::from_str(&kind_s).unwrap_or(MemoryKind::Gotcha),
+                status: MemoryStatus::from_str(&status_s).unwrap_or(MemoryStatus::ColdArchived),
+                pinned: r.get::<_, i64>(8)? != 0,
+                title,
+                summary: r.get(10)?,
+                paths: serde_json::from_str(&paths_json).unwrap_or_default(),
+                symbols: serde_json::from_str(&symbols_json).unwrap_or_default(),
+                importance: r.get(13)?,
+                updated_at: r.get(14)?,
+                drift_status: DriftStatus::from_str(&drift_s).unwrap_or(DriftStatus::Ok),
+                score: 0.25,
+                coverage: 0.0,
+                domain_weight: 0.0,
+                matched_via: "cold_archived".to_string(),
+            })
+        })
+        .map_err(|e| ag_mem_store::map_sqlite_err("cold_search_q", e))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| ag_mem_store::map_sqlite_err("cold_search_row", e))?);
+    }
+    Ok(out)
+}
+
 fn browse_vault_without_query(
     vault: &VaultStore,
     project_id: &str,
@@ -594,14 +586,34 @@ fn browse_vault_without_query(
 ) -> AppResult<Vec<SearchHit>> {
     let mut sql = String::from(
         "SELECT
-            m.id, m.project_id, m.scope, m.scope_branch, m.kind, m.layer, m.pinned,
+            m.id, m.project_id, m.scope, m.scope_branch, m.module_scope, m.revision,
+            m.kind, m.status, m.pinned,
             m.title, m.summary, m.paths_json, m.symbols_json, m.importance, m.updated_at,
             s.drift_status
          FROM memories m
-         JOIN memory_state s ON s.memory_id = m.id
-         WHERE m.project_id = ?1 AND m.status = 'active'",
+         JOIN memory_state s ON s.memory_id = m.id",
     );
     let mut bind_vals: Vec<rusqlite::types::Value> = vec![project_id.to_string().into()];
+
+    if opts
+        .module_scope
+        .as_deref()
+        .is_some_and(|ms| !ms.trim().is_empty())
+    {
+        sql.push_str(" JOIN memory_scopes ms ON ms.memory_id = m.id");
+    }
+
+    sql.push_str(" WHERE m.project_id = ?1 AND m.status = 'active'");
+
+    if let Some(ms) = opts
+        .module_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sql.push_str(&format!(" AND ms.module_scope = ?{}", bind_vals.len() + 1));
+        bind_vals.push(ms.trim_end_matches('/').to_string().into());
+    }
 
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {
         let def_br = if opts.default_branch.trim().is_empty() {
@@ -616,10 +628,6 @@ fn browse_vault_without_query(
         ));
         bind_vals.push(opts.current_branch.clone().into());
         bind_vals.push(def_br.to_string().into());
-    }
-    if let Some(layer) = opts.layer {
-        sql.push_str(&format!(" AND m.layer = ?{}", bind_vals.len() + 1));
-        bind_vals.push(layer.as_str().to_string().into());
     }
     if let Some(since) = opts.since_ts {
         sql.push_str(&format!(" AND m.updated_at >= ?{}", bind_vals.len() + 1));
@@ -643,7 +651,6 @@ fn browse_vault_without_query(
     } else {
         sql.push_str(" ORDER BY m.pinned DESC, m.importance DESC, m.updated_at DESC");
     }
-    // Stream without premature LIMIT when path-filtering so older matching entries aren't starved
     if opts.paths.is_empty() {
         sql.push_str(&format!(" LIMIT ?{}", bind_vals.len() + 1));
         bind_vals.push((limit as i64).into());
@@ -656,26 +663,28 @@ fn browse_vault_without_query(
     let rows = stmt
         .query_map(rusqlite::params_from_iter(bind_vals), |r| {
             let scope_s: String = r.get(2)?;
-            let kind_s: String = r.get(4)?;
-            let layer_s: String = r.get(5)?;
-            let paths_json: String = r.get(9)?;
-            let symbols_json: String = r.get(10)?;
-            let drift_s: String = r.get(13)?;
+            let kind_s: String = r.get(6)?;
+            let status_s: String = r.get(7)?;
+            let paths_json: String = r.get(11)?;
+            let symbols_json: String = r.get(12)?;
+            let drift_s: String = r.get(15)?;
             Ok(SearchHit {
                 id: r.get(0)?,
                 project_id: r.get(1)?,
                 scope: Scope::from_str(&scope_s).unwrap_or(Scope::Project),
                 slug: opts.project_slug.clone(),
                 scope_branch: r.get(3)?,
+                module_scope: r.get(4)?,
+                revision: r.get(5)?,
                 kind: MemoryKind::from_str(&kind_s).unwrap_or(MemoryKind::Gotcha),
-                layer: MemoryLayer::from_str(&layer_s).unwrap_or(MemoryLayer::L2Semantic),
-                pinned: r.get::<_, i64>(6)? != 0,
-                title: r.get(7)?,
-                summary: r.get(8)?,
+                status: MemoryStatus::from_str(&status_s).unwrap_or(MemoryStatus::Active),
+                pinned: r.get::<_, i64>(8)? != 0,
+                title: r.get(9)?,
+                summary: r.get(10)?,
                 paths: serde_json::from_str(&paths_json).unwrap_or_default(),
                 symbols: serde_json::from_str(&symbols_json).unwrap_or_default(),
-                importance: r.get(11)?,
-                updated_at: r.get(12)?,
+                importance: r.get(13)?,
+                updated_at: r.get(14)?,
                 drift_status: DriftStatus::from_str(&drift_s).unwrap_or(DriftStatus::Ok),
                 score: 0.5,
                 coverage: 1.0,
@@ -708,11 +717,6 @@ fn browse_vault_without_query(
 
 type TypoSlotMatches = BTreeMap<String, Vec<(u64, f64)>>;
 
-/// Partitioned 0-hit typo fallback over `memories_fts_vocab`.
-/// - ASCII/identifier (`len >= 4`): range `term >= '0' AND term < '{'` covering `0-9`, `_`, `a-z`.
-/// - CJK (`len >= 2`): range `term >= '㐀'` (U+3400).
-///
-/// Returns `(per_slot_hash_candidates, flattened_terms)`.
 fn find_vocab_typo_matches(
     vault: &VaultStore,
     query_tokens: &[String],
@@ -898,7 +902,6 @@ fn simple_edit_distance(a: &str, b: &str) -> usize {
     prev[bc.len()]
 }
 
-/// Search recent uncompacted WAL staging episodes via `wal_staging_fts` (branch-filtered by default).
 pub fn search_staging(
     vault: &VaultStore,
     project_id: &str,
@@ -907,11 +910,12 @@ pub fn search_staging(
     limit: usize,
     extra_stop_words: &[String],
 ) -> AppResult<Vec<StagingHit>> {
-    search_staging_scoped(
+    search_staging_scoped_with_paths(
         vault,
         project_id,
         slug,
         query,
+        &[],
         "*",
         true,
         limit,
@@ -1073,31 +1077,31 @@ pub fn search_staging_scoped_with_paths(
 
 fn row_to_candidate(r: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateRow> {
     let scope_s: String = r.get(2)?;
-    let kind_s: String = r.get(4)?;
-    let layer_s: String = r.get(5)?;
-    let paths_json: String = r.get(9)?;
-    let symbols_json: String = r.get(10)?;
-    let drift_s: String = r.get(13)?;
+    let kind_s: String = r.get(6)?;
+    let status_s: String = r.get(7)?;
+    let paths_json: String = r.get(11)?;
+    let symbols_json: String = r.get(12)?;
+    let drift_s: String = r.get(15)?;
     Ok(CandidateRow {
         id: r.get(0)?,
         project_id: r.get(1)?,
         scope: Scope::from_str(&scope_s).unwrap_or(Scope::Project),
         scope_branch: r.get(3)?,
+        module_scope: r.get(4)?,
+        revision: r.get(5)?,
         kind: MemoryKind::from_str(&kind_s).unwrap_or(MemoryKind::Gotcha),
-        layer: MemoryLayer::from_str(&layer_s).unwrap_or(MemoryLayer::L2Semantic),
-        pinned: r.get::<_, i64>(6)? != 0,
-        title: r.get(7)?,
-        summary: r.get(8)?,
+        status: MemoryStatus::from_str(&status_s).unwrap_or(MemoryStatus::Active),
+        pinned: r.get::<_, i64>(8)? != 0,
+        title: r.get(9)?,
+        summary: r.get(10)?,
         paths: serde_json::from_str(&paths_json).unwrap_or_default(),
         symbols: serde_json::from_str(&symbols_json).unwrap_or_default(),
-        importance: r.get(11)?,
-        updated_at: r.get(12)?,
+        importance: r.get(13)?,
+        updated_at: r.get(14)?,
         drift_status: DriftStatus::from_str(&drift_s).unwrap_or(DriftStatus::Ok),
-        hit_count: r.get(14)?,
-        surfaced_count: r.get(15)?,
-        useful_count: r.get(16)?,
-        dismissed_count: r.get(17)?,
-        implicit_adopt_count: r.get(18)?,
+        hit_count: r.get(16)?,
+        useful_count: r.get(17)?,
+        dismissed_count: r.get(18)?,
         term_sig_blob: r.get(19)?,
         idx_core: r.get(20)?,
         idx_alias: r.get(21)?,

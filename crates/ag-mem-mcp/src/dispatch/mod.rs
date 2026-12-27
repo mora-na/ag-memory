@@ -16,12 +16,7 @@ use ag_mem_store::{ConfigStore, RuntimeStore, TelemetryWriter, VaultStore, Works
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{AppError, AppResult, DataLayout, ErrorCode, Scope};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-
-const RECENT_SEARCH_TTL_SEC: i64 = 120;
-const RECENT_SEARCH_CAP: usize = 32;
 
 #[derive(Debug, Clone, Default)]
 pub struct DispatchTelemetryMeta {
@@ -38,43 +33,6 @@ pub struct DispatchResult {
     pub meta: DispatchTelemetryMeta,
 }
 
-/// Bounded 120s TTL ring caching recent MCP `search` hit IDs per `project_id`
-/// for Two-Tier `rescue_search` causal attribution without requiring `conversation_id`.
-type RecentSearchMap = HashMap<String, VecDeque<(i64, Vec<String>)>>;
-
-#[derive(Clone, Default)]
-pub struct RecentMcpSearchCache {
-    inner: Arc<Mutex<RecentSearchMap>>,
-}
-
-impl RecentMcpSearchCache {
-    pub fn record(&self, project_id: &str, ts: i64, ids: Vec<String>) {
-        if project_id.is_empty() || ids.is_empty() {
-            return;
-        }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ring = g.entry(project_id.to_string()).or_default();
-        while ring.front().is_some_and(|(t, _)| ts - *t > RECENT_SEARCH_TTL_SEC) {
-            ring.pop_front();
-        }
-        if ring.len() >= RECENT_SEARCH_CAP {
-            ring.pop_front();
-        }
-        ring.push_back((ts, ids));
-    }
-
-    pub fn contains_recent(&self, project_id: &str, memory_id: &str, now: i64) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ring) = g.get_mut(project_id) else {
-            return false;
-        };
-        while ring.front().is_some_and(|(t, _)| now - *t > RECENT_SEARCH_TTL_SEC) {
-            ring.pop_front();
-        }
-        ring.iter().any(|(_, ids)| ids.iter().any(|id| id == memory_id))
-    }
-}
-
 pub struct McpContext {
     pub layout: DataLayout,
     pub config_store: ConfigStore,
@@ -82,7 +40,6 @@ pub struct McpContext {
     pub policy: WorkspacePolicy,
     pub ro_pool: VaultRoPool,
     pub hit_buffer: HitBuffer,
-    pub recent_searches: RecentMcpSearchCache,
     pub scope_locks: ScopeLockTable,
     pub telemetry: TelemetryWriter,
 }
@@ -106,7 +63,6 @@ impl McpContext {
             policy,
             ro_pool: VaultRoPool::new(),
             hit_buffer,
-            recent_searches: RecentMcpSearchCache::default(),
             scope_locks,
             telemetry,
         }
@@ -177,7 +133,6 @@ pub(super) fn find_vault_for_lease(
     ))
 }
 
-/// Resolve canonical per-vault scope key so `workspace_path` and `project_id` share one lock.
 pub fn write_scope_key(ctx: &McpContext, tool_name: &str, args: &Value) -> String {
     if let Some(s) = args.get("scope").and_then(Value::as_str) {
         if s.eq_ignore_ascii_case("global") {

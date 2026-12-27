@@ -1,16 +1,14 @@
 use super::{check_project_allowed, find_vault_for_lease, json_str_vec, McpContext};
 use ag_mem_engine::{
     gc_commit_batch, gc_prepare_batch, gc_prune_all, gc_release_lease, gc_renew_lease, op_archive,
-    op_feedback, op_propose_pin, op_record, op_resolve_conflict, op_update,
-    pick_due_project_for_gc, resolve_target, run_tier0_sweep, AliasPatch, CommitUpsertItem,
-    LowRiskMerge, PreparedBatch, RecordRequest, ResolutionFields, UpdatePatch,
+    op_feedback, op_propose_pin, op_record, op_resolve_conflict, op_restore, op_update,
+    pick_due_project_for_gc, read_code_slice, resolve_target, run_tier0_sweep, AliasPatch,
+    CommitUpsertItem, LowRiskMerge, PreparedBatch, RecordRequest, ResolutionFields, UpdatePatch,
 };
-use ag_mem_store::{
-    normalize_scope_branch, OpenProfile, RuntimeStore, TelemetryStore, VaultStore,
-};
+use ag_mem_store::{normalize_scope_branch, OpenProfile, RuntimeStore, VaultStore};
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, FeedbackVerdict, MemoryKind, MemoryLayer, MemoryOrigin,
-    MemoryStatus, RecallOutcomeRecord, ResolutionAction, Scope,
+    now_ts, AppError, AppResult, Config, FeedbackVerdict, MemoryKind, MemoryOrigin, MemoryStatus,
+    ResolutionAction, Scope, ToolMetricRecord,
 };
 use serde_json::{json, Value};
 use std::str::FromStr;
@@ -31,12 +29,6 @@ pub(super) fn tool_record(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
         args.get("kind")
             .and_then(Value::as_str)
             .ok_or_else(|| AppError::invalid("kind is required"))?,
-    )
-    .map_err(AppError::invalid)?;
-    let layer = MemoryLayer::from_str(
-        args.get("layer")
-            .and_then(Value::as_str)
-            .unwrap_or("L2_SEMANTIC"),
     )
     .map_err(AppError::invalid)?;
     let status = MemoryStatus::from_str(
@@ -61,9 +53,8 @@ pub(super) fn tool_record(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
     let req = RecordRequest {
         scope,
         kind,
-        layer,
         status,
-        pinned: false, // MCP NEVER sets pinned=1!
+        pinned: false,
         origin: MemoryOrigin::McpAgent,
         title: args
             .get("title")
@@ -103,11 +94,51 @@ pub(super) fn tool_record(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             .and_then(Value::as_str)
             .map(ToString::to_string),
         scope_branch: Some(norm_branch),
+        reconcile_mode: args
+            .get("reconcile_mode")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        target_id: args
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        expected_revision: args.get("expected_revision").and_then(Value::as_i64),
+        reconcile_token: args
+            .get("reconcile_token")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        distinct_reason: args
+            .get("distinct_reason")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
     };
 
     let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
     let root_path = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
     let out = op_record(&vault, &pid, root_path, def_branch, &req, cfg)?;
+    let now = now_ts();
+    if out
+        .warnings
+        .iter()
+        .any(|w| w.starts_with("SCOPE_MISMATCH_SUGGEST_GLOBAL"))
+    {
+        ctx.telemetry.log_tool_metric(&ToolMetricRecord {
+            ts: now,
+            project_id: pid.clone(),
+            metric_type: "scope_mismatch".to_string(),
+            detail_json: json!({ "title": req.title }).to_string(),
+            ..ToolMetricRecord::default()
+        });
+    }
+    if out.action == "rejected" {
+        ctx.telemetry.log_tool_metric(&ToolMetricRecord {
+            ts: now,
+            project_id: pid,
+            metric_type: "quality_gate_reject".to_string(),
+            detail_json: json!({ "code": out.reject_code }).to_string(),
+            ..ToolMetricRecord::default()
+        });
+    }
     Ok(serde_json::to_value(out)?)
 }
 
@@ -147,6 +178,8 @@ pub(super) fn tool_mutate(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             Ok(json!({
                 "action": "updated",
                 "memory_id": updated.memory.id,
+                "revision": updated.memory.revision,
+                "drift_status": updated.state.drift_status.as_str(),
                 "updated_at": updated.memory.updated_at,
             }))
         }
@@ -157,6 +190,19 @@ pub(super) fn tool_mutate(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 .ok_or_else(|| AppError::invalid("memory_id is required for archive"))?;
             op_archive(&vault, &pid, mid)?;
             Ok(json!({ "action": "archived", "memory_id": mid }))
+        }
+        "restore" => {
+            let mid = args
+                .get("memory_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::invalid("memory_id is required for restore"))?;
+            let restored = op_restore(&vault, &pid, root_path, mid)?;
+            Ok(json!({
+                "action": "restored",
+                "memory_id": restored.memory.id,
+                "status": restored.memory.status.as_str(),
+                "drift_status": restored.state.drift_status.as_str(),
+            }))
         }
         "propose_pin" => {
             let mid = args
@@ -183,26 +229,6 @@ pub(super) fn tool_mutate(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             )
             .map_err(AppError::invalid)?;
             op_feedback(&vault, &pid, mid, verdict)?;
-            let outcome_type = match verdict {
-                FeedbackVerdict::Useful => "feedback_useful",
-                FeedbackVerdict::Irrelevant => "feedback_irrelevant",
-                FeedbackVerdict::Outdated => "feedback_outdated",
-            };
-            let now = now_ts();
-            let trace_id = find_last_trace_for_memory(ctx, &pid, mid, now);
-            ctx.telemetry.log_recall_outcome(&RecallOutcomeRecord {
-                ts: now,
-                trace_id,
-                project_id: pid.clone(),
-                memory_id: mid.to_string(),
-                conv_hash: String::new(),
-                outcome_type: outcome_type.to_string(),
-                root_cause: "none".to_string(),
-                latency_to_outcome_sec: 0,
-                weight: 1.0,
-                details_json: "{}".to_string(),
-                ..RecallOutcomeRecord::default()
-            });
             Ok(json!({ "action": "feedback_recorded", "memory_id": mid, "verdict": verdict }))
         }
         "resolve_conflict" => {
@@ -261,10 +287,8 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
-            let rt = RuntimeStore::open_with_profile_rw(
-                &ctx.layout.runtime_db(),
-                OpenProfile::McpRw,
-            )?;
+            let rt =
+                RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
             let rep = run_tier0_sweep(
                 &vault,
                 Some(&rt),
@@ -277,7 +301,7 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             )?;
             Ok(serde_json::to_value(rep)?)
         }
-        "prepare_batch" => {
+        "prepare_dream" | "prepare_batch" => {
             let model_tier = args
                 .get("model_tier")
                 .and_then(Value::as_str)
@@ -312,6 +336,32 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             let batch = gc_prepare_batch(&vault, &pid, &slug, &root_path, model_tier, limit, cfg)?;
             Ok(serde_json::to_value(batch)?)
         }
+        "read_code_slice" => {
+            let lid = args
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::invalid("lease_id is required"))?;
+            let rel_path = args
+                .get("rel_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::invalid("rel_path is required"))?;
+            let start_line = args
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as usize;
+            let max_lines = args
+                .get("max_lines")
+                .and_then(Value::as_u64)
+                .unwrap_or(40) as usize;
+            let (vp, proj_opt) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
+            let root_path = proj_opt
+                .as_ref()
+                .map(|p| p.root_path.as_str())
+                .unwrap_or("");
+            let vault = VaultStore::open_with_profile_ro(&vp, OpenProfile::McpRo)?
+                .ok_or_else(|| AppError::invalid("vault not found for lease"))?;
+            read_code_slice(&vault, lid, root_path, rel_path, start_line, max_lines)
+        }
         "renew_lease" => {
             let lid = args
                 .get("lease_id")
@@ -333,14 +383,12 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 .ok_or_else(|| AppError::invalid("lease_id is required"))?;
             let (vp, _) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
-            let rt = RuntimeStore::open_with_profile_rw(
-                &ctx.layout.runtime_db(),
-                OpenProfile::McpRw,
-            )?;
+            let rt =
+                RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
             gc_release_lease(&vault, Some(&rt), lid)?;
             Ok(json!({ "lease_id": lid, "status": "released" }))
         }
-        "commit_batch" => {
+        "commit_dream" | "commit_batch" => {
             let lid = args
                 .get("lease_id")
                 .and_then(Value::as_str)
@@ -367,12 +415,14 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 .as_ref()
                 .map(|p| p.default_branch.as_str())
                 .unwrap_or("*");
+            let pid_log = proj_opt
+                .as_ref()
+                .map(|p| p.project_id.clone())
+                .unwrap_or_default();
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
-            let rt = RuntimeStore::open_with_profile_rw(
-                &ctx.layout.runtime_db(),
-                OpenProfile::McpRw,
-            )?;
-            gc_commit_batch(
+            let rt =
+                RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
+            let res = gc_commit_batch(
                 &vault,
                 Some(&rt),
                 lid,
@@ -383,7 +433,26 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 &alias_patches,
                 &low_risk_merges,
                 cfg,
-            )
+            )?;
+            if let Some(rej) = res.get("rejected_items").and_then(Value::as_array) {
+                for item in rej {
+                    let metric_type = if item.get("code").and_then(Value::as_str)
+                        == Some("DROPPED_SCOPE_MISMATCH")
+                    {
+                        "scope_mismatch"
+                    } else {
+                        "quality_gate_reject"
+                    };
+                    ctx.telemetry.log_tool_metric(&ToolMetricRecord {
+                        ts: now_ts(),
+                        project_id: pid_log.clone(),
+                        metric_type: metric_type.to_string(),
+                        detail_json: item.to_string(),
+                        ..ToolMetricRecord::default()
+                    });
+                }
+            }
+            Ok(res)
         }
         "gc_prune" => {
             let target_pid = if ws.is_some() || pid_arg.is_some() {
@@ -398,21 +467,4 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
         }
         other => Err(AppError::invalid(format!("unknown gc_ops action: {other}"))),
     }
-}
-
-fn find_last_trace_for_memory(ctx: &McpContext, project_id: &str, memory_id: &str, now: i64) -> String {
-    let Ok(Some(tel)) = TelemetryStore::open_ro(&ctx.layout.telemetry_db()) else {
-        return String::new();
-    };
-    let Ok(traces) = tel.query_recent_hook_traces(Some(project_id), now - 1800, 64) else {
-        return String::new();
-    };
-    for tr in traces {
-        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&tr.injected_ids_json) {
-            if ids.iter().any(|id| id == memory_id) {
-                return tr.trace_id;
-            }
-        }
-    }
-    String::new()
 }

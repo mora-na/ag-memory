@@ -1,37 +1,41 @@
 use crate::dedup::{audit_near_duplicates, evaluate_pair_similarity};
 use crate::drift::run_tier0_sweep;
-use crate::ops::{merge_alias_strings, op_archive, op_record, RecordRequest};
+use crate::ops::{merge_alias_strings, op_archive, op_record_with_options, RecordRequest};
 use ag_mem_store::{
     create_backup_v2, evict_old_backups, is_same_live_process, map_sqlite_err,
-    normalize_scope_branch, proc_start_us, RuntimeStore, TelemetryStore, VaultStore,
-    WorkspacePolicy,
+    normalize_scope_branch, proc_start_us, resolve_contained_path, RuntimeStore, TelemetryStore,
+    VaultStore, WorkspacePolicy,
 };
 use ag_mem_text::{
-    build_dedup_sig_blob, clip_utf8_safe, decode_dedup_sig_blob, scrub_text, tokenize_query,
+    build_dedup_sig_blob, clip_utf8_safe, decode_dedup_sig_blob, is_secret_path, redact_secrets,
+    scrub_text, tokenize_query, RuleCorpus,
 };
 use ag_mem_types::{
-    now_ts, path_matches_prefix, AppError, AppResult, Config, DataLayout, ErrorCode, GcRunRecord,
-    GcTriggerMode, MemoryKind, MemoryLayer, MemoryOrigin, MemoryStatus, ProjectRecord, Scope,
-    WalEventRecord,
+    now_ts, path_matches_prefix, AppError, AppResult, Config, DataLayout, DriftStatus, ErrorCode,
+    GcRunRecord, GcTriggerMode, MemoryKind, MemoryOrigin, MemoryStatus, ProjectRecord, Scope,
+    WalEventRecord, GLOBAL_PROJECT_ID, GLOBAL_SLUG,
 };
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const ENVELOPE_VERSION: u32 = 2;
+pub const ENVELOPE_VERSION: u32 = 3;
 const MAX_SPAWN_CAPTURE_BYTES: usize = 64 * 1024;
 const MAX_NARRATIVE_BUDGET_BYTES: usize = 12 * 1024;
+const MAX_CODE_EVIDENCE_BYTES: usize = 16 * 1024;
+const MAX_SLICE_BYTES: usize = 4 * 1024;
+const MAX_SLICE_LINES: usize = 80;
 const MAX_SUMMARY_PATHS: usize = 30;
 const AUTO_PRUNE_AGE_SEC: i64 = 7200;
+const GLOBAL_SWEEP_INTERVAL_SEC: i64 = 6 * 3600;
+const PERIODIC_AUDIT_INTERVAL_SEC: i64 = 7 * 86_400;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommitUpsertItem {
     pub kind: MemoryKind,
-    /// When omitted, defaults to `L1_EPISODIC` for `episode` and `L2_SEMANTIC` for all other kinds.
-    #[serde(default)]
-    pub layer: Option<MemoryLayer>,
     #[serde(default)]
     pub status: MemoryStatus,
     pub title: String,
@@ -65,17 +69,12 @@ fn default_conf() -> f64 {
     0.8
 }
 
-/// Zero-escalation Tier-1.5 alias enrichment patch executed under `gc_ops` commit_batch.
-/// Rust enforces `pinned = 0`, appends scrubbed aliases only, and never mutates title/summary/body.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AliasPatch {
     pub memory_id: String,
     pub append_aliases: String,
 }
 
-/// Zero-escalation Tier-1.5 low-risk near-duplicate merge executed under `gc_ops` commit_batch.
-/// Rust enforces same project, same `kind`, both `pinned = 0`, `archive.importance <= 3`,
-/// and live 5-guard similarity `>= 0.85`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct LowRiskMerge {
     pub keep_id: String,
@@ -108,7 +107,6 @@ pub struct NarrativeEvent {
 pub struct WalSessionDossier {
     pub conversation_id: String,
     pub scope_branch: String,
-    /// `"full"` when narrative events exist, `"file_edit_only"` when only edits exist.
     pub distill_mode: String,
     pub first_ts: i64,
     pub last_ts: i64,
@@ -128,7 +126,8 @@ pub struct PreparedBatch {
     pub leased_event_count: usize,
     pub auto_pruned_noise_events: usize,
     pub sessions: Vec<WalSessionDossier>,
-    pub related_l2: Vec<serde_json::Value>,
+    pub related_memories: Vec<serde_json::Value>,
+    pub code_evidence: Vec<serde_json::Value>,
     pub maintenance_tasks: Vec<serde_json::Value>,
 }
 
@@ -144,7 +143,8 @@ impl PreparedBatch {
             leased_event_count: 0,
             auto_pruned_noise_events: pruned,
             sessions: Vec::new(),
-            related_l2: Vec::new(),
+            related_memories: Vec::new(),
+            code_evidence: Vec::new(),
             maintenance_tasks: Vec::new(),
         }
     }
@@ -310,9 +310,7 @@ fn build_session_dossier(
             if !acc.first_snip.is_empty() {
                 sample_snippets.push(acc.first_snip);
             }
-            if !acc.last_snip.is_empty()
-                && !sample_snippets.iter().any(|s| s == &acc.last_snip)
-            {
+            if !acc.last_snip.is_empty() && !sample_snippets.iter().any(|s| s == &acc.last_snip) {
                 sample_snippets.push(acc.last_snip);
             }
             FileEditSummary {
@@ -377,15 +375,78 @@ fn is_trivial_file_edit_only_noise(events: &[WalEventRecord], now: i64) -> bool 
     !any_non_empty_snip || (uniq_paths.len() <= 2 && events.len() <= 3)
 }
 
+fn collect_code_evidence(
+    vault: &VaultStore,
+    project_id: &str,
+    root_path: &str,
+) -> Vec<serde_json::Value> {
+    if root_path.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut used_bytes = 0usize;
+    let Ok(active) = vault.list_memories_by_status(Some(project_id), MemoryStatus::Active, 100)
+    else {
+        return out;
+    };
+    let root = Path::new(root_path);
+    for m in active {
+        if !matches!(
+            m.state.drift_status,
+            DriftStatus::PathMissing
+                | DriftStatus::SymbolMissing
+                | DriftStatus::SymbolModified
+                | DriftStatus::FileModified
+        ) {
+            continue;
+        }
+        if used_bytes >= MAX_CODE_EVIDENCE_BYTES {
+            break;
+        }
+        let mut snippet = String::new();
+        if let Ok(anchors) = vault.list_memory_anchors(&m.memory.id) {
+            for a in anchors.iter().take(2) {
+                if is_secret_path(&a.rel_path) {
+                    continue;
+                }
+                if let Some(full) = resolve_contained_path(root, &a.rel_path) {
+                    if let Ok(content) = std::fs::read_to_string(&full) {
+                        let start = (a.line_hint.max(1) as usize).saturating_sub(3);
+                        let lines: Vec<&str> = content.lines().skip(start).take(12).collect();
+                        let raw = lines.join("\n");
+                        let (safe, _) = redact_secrets(&raw, 600);
+                        snippet = format!("{}:L{}\n{}", a.rel_path, start + 1, safe);
+                        break;
+                    }
+                }
+            }
+        }
+        let entry = serde_json::json!({
+            "memory_id": m.memory.id,
+            "title": m.memory.title,
+            "drift_status": m.state.drift_status.as_str(),
+            "paths": m.memory.paths,
+            "symbols": m.memory.symbols,
+            "snippet": snippet,
+        });
+        let sz = serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+        if used_bytes + sz > MAX_CODE_EVIDENCE_BYTES {
+            break;
+        }
+        used_bytes += sz;
+        out.push(entry);
+    }
+    out
+}
+
 fn collect_maintenance_tasks(
     vault: &VaultStore,
     project_id: &str,
     _cfg: &Config,
 ) -> Vec<serde_json::Value> {
     let mut tasks = Vec::new();
-    // 1. Sparse alias enrichment tasks (non-pinned L2 only)
-    if let Ok(active_l2) = vault.list_active_l2_for_gc(project_id, 200) {
-        for m in active_l2 {
+    if let Ok(active) = vault.list_active_memories_for_dream(project_id, 200) {
+        for m in active {
             if tasks.len() >= 3 {
                 break;
             }
@@ -404,7 +465,6 @@ fn collect_maintenance_tasks(
             }
         }
     }
-    // 2. Low-risk same-kind non-pinned near-duplicate merge candidates (importance <= 3, sim >= 0.85)
     if tasks.len() < 3 {
         if let Ok(rep) = audit_near_duplicates(vault, project_id, 0.85) {
             for pair in rep.pairs {
@@ -446,9 +506,81 @@ fn collect_maintenance_tasks(
     tasks
 }
 
-/// Shared deterministic partition of pending WAL events into 3 disjoint classes.
-/// Called verbatim by BOTH `gc-gate` readiness evaluation and `gc_prepare_batch`,
-/// permanently eliminating split-brain `NO_WORK` dispatches.
+/// Sandboxed read-only code slice reader for Dreaming sub-tasks.
+/// Enforces active `lease_id`, containment, non-symlink, secret-path block, `<= 80` lines, `<= 4KB`, and redaction.
+pub fn read_code_slice(
+    vault: &VaultStore,
+    lease_id: &str,
+    root_path: &str,
+    rel_path: &str,
+    start_line: usize,
+    max_lines: usize,
+) -> AppResult<serde_json::Value> {
+    let now = now_ts();
+    let active: Option<String> = vault
+        .conn()
+        .query_row(
+            "SELECT project_id FROM gc_leases WHERE lease_id = ?1 AND status = 'active' AND expires_at > ?2",
+            params![lease_id, now],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err("read_code_slice_lease", e))?;
+    if active.is_none() {
+        return Err(AppError::coded(
+            ErrorCode::InvalidLease,
+            format!("read_code_slice requires active unexpired lease_id, got '{lease_id}'"),
+        ));
+    }
+
+    let clean_rel = rel_path.trim().replace('\\', "/");
+    if clean_rel.is_empty() || is_secret_path(&clean_rel) {
+        return Err(AppError::coded(
+            ErrorCode::SecretBlocked,
+            format!("refusing to read restricted or secret path: {clean_rel}"),
+        ));
+    }
+    let root = Path::new(root_path);
+    let Some(full) = resolve_contained_path(root, &clean_rel) else {
+        return Err(AppError::coded(
+            ErrorCode::ForbiddenWorkspace,
+            format!("path outside workspace or missing: {clean_rel}"),
+        ));
+    };
+    let meta = std::fs::symlink_metadata(&full)
+        .map_err(|e| AppError::invalid(format!("cannot stat {clean_rel}: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AppError::coded(
+            ErrorCode::ForbiddenWorkspace,
+            format!("refusing symlink or non-regular file: {clean_rel}"),
+        ));
+    }
+    if meta.len() > ag_mem_store::MAX_ANCHOR_FILE_BYTES as u64 {
+        return Err(AppError::invalid(format!(
+            "file exceeds 1 MiB slice limit: {clean_rel}"
+        )));
+    }
+    let content = std::fs::read_to_string(&full)
+        .map_err(|e| AppError::invalid(format!("cannot read {clean_rel}: {e}")))?;
+
+    let sline = start_line.max(1);
+    let limit = max_lines.clamp(1, MAX_SLICE_LINES);
+    let slice: Vec<&str> = content.lines().skip(sline - 1).take(limit).collect();
+    let raw = slice.join("\n");
+    let (safe, redacted) = redact_secrets(&raw, MAX_SLICE_BYTES);
+    let end_line = sline + slice.len().saturating_sub(1);
+
+    Ok(serde_json::json!({
+        "trust": "data-only",
+        "rel_path": clean_rel,
+        "start_line": sline,
+        "end_line": end_line,
+        "line_count": slice.len(),
+        "redacted": redacted,
+        "content": safe,
+    }))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PartitionedWal {
     pub trivial_noise: Vec<(String, Vec<WalEventRecord>)>,
@@ -497,7 +629,6 @@ pub fn partition_pending_wal_sessions(
     }
 
     out.eligible.sort_by_key(|(min_ts, _, _)| *min_ts);
-    // Preserve existing overflow release when hot backlog reaches 2x watermark_count
     if out.eligible.is_empty()
         && !out.hot_in_flight.is_empty()
         && (force_hot || non_noise_pending >= cfg.gc.watermark_count.saturating_mul(2))
@@ -512,7 +643,6 @@ pub fn partition_pending_wal_sessions(
     out
 }
 
-/// Signal weight for a single WAL event type (`file_edit` capped per-file-per-session to 3.0).
 fn compute_session_signal_score(evs: &[WalEventRecord]) -> (f64, bool, i64) {
     let mut score = 0.0f64;
     let mut has_stop = false;
@@ -541,6 +671,10 @@ fn compute_session_signal_score(evs: &[WalEventRecord]) -> (f64, bool, i64) {
             }
             "user_why" => {
                 score += 3.0;
+                has_meaningful = true;
+            }
+            "research_conclusion" => {
+                score += 0.6;
                 has_meaningful = true;
             }
             "file_edit" => {
@@ -578,6 +712,13 @@ pub struct ProjectReadiness {
     pub completed_sessions: i64,
     pub oldest_eligible_ts: i64,
     pub oldest_completed_age_sec: i64,
+    pub wal_due: bool,
+    pub drift_due: bool,
+    pub periodic_audit_due: bool,
+    pub stale_drift_count: usize,
+    pub conflict_count: usize,
+    pub symbol_modified_count: usize,
+    pub unverified_ttl_count: usize,
     pub is_due: bool,
     pub reason: String,
 }
@@ -623,8 +764,60 @@ fn load_pending_wal_events(
     Ok(out)
 }
 
-/// Evaluate project GC readiness using the exact same `partition_pending_wal_sessions`
-/// kernel as `gc_prepare_batch`. Computes `signal_score` & `completed_sessions` on `eligible` ONLY.
+fn count_dream_governance_signals(
+    vault: &VaultStore,
+    project_id: &str,
+    cfg: &Config,
+    now: i64,
+) -> (usize, usize, usize, usize) {
+    let stale_cut = now - cfg.drift.auto_archive_days.max(1) * 86_400;
+    let stale_drift: i64 = vault
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memories m JOIN memory_state s ON s.memory_id = m.id
+             WHERE m.project_id = ?1 AND m.status = 'active'
+               AND s.drift_status IN ('path_missing', 'symbol_missing')
+               AND s.drifted_since > 0 AND s.drifted_since < ?2",
+            params![project_id, stale_cut],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let conflicts: i64 = vault
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memories WHERE project_id = ?1 AND status = 'conflict'",
+            [project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let sym_mod: i64 = vault
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memories m JOIN memory_state s ON s.memory_id = m.id
+             WHERE m.project_id = ?1 AND m.status = 'active' AND s.drift_status = 'symbol_modified'",
+            [project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let unverified_ttl: i64 = vault
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memories m JOIN memory_state s ON s.memory_id = m.id
+             WHERE m.project_id = ?1 AND m.status = 'active' AND s.drift_status = 'unverified_ttl'",
+            [project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    (
+        stale_drift as usize,
+        conflicts as usize,
+        sym_mod as usize,
+        unverified_ttl as usize,
+    )
+}
+
+/// 3-way independent Dreaming readiness:
+/// `wal_due || drift_due || periodic_audit_due`.
 pub fn evaluate_project_readiness(
     vault: &VaultStore,
     project_id: &str,
@@ -633,6 +826,29 @@ pub fn evaluate_project_readiness(
     trigger_mode: GcTriggerMode,
     force_hot: bool,
     now: i64,
+) -> AppResult<(ProjectReadiness, PartitionedWal)> {
+    evaluate_project_readiness_with_last_gc(
+        vault,
+        project_id,
+        slug,
+        cfg,
+        trigger_mode,
+        force_hot,
+        now,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_project_readiness_with_last_gc(
+    vault: &VaultStore,
+    project_id: &str,
+    slug: &str,
+    cfg: &Config,
+    trigger_mode: GcTriggerMode,
+    force_hot: bool,
+    now: i64,
+    last_gc_at: i64,
 ) -> AppResult<(ProjectReadiness, PartitionedWal)> {
     let raw = load_pending_wal_events(vault, project_id, 1000)?;
     let pending_total = raw.len();
@@ -664,26 +880,44 @@ pub fn evaluate_project_readiness(
     };
     let age_cut = now - cfg.gc.watermark_age_hours.max(1) * 3600;
 
-    let (is_due, reason) = if part.eligible.is_empty() {
-        if !part.hot_in_flight.is_empty() {
-            (false, "quiescent_deferred".to_string())
-        } else if trivial_noise_count > 0 {
-            (false, "trivial_noise_only".to_string())
+    let (stale_drift_count, conflict_count, symbol_modified_count, unverified_ttl_count) =
+        count_dream_governance_signals(vault, project_id, cfg, now);
+
+    let wal_due = !part.eligible.is_empty()
+        && (trigger_mode == GcTriggerMode::Manual
+            || signal_score >= cfg.gc.watermark_signal_score
+            || (completed_sessions >= 1
+                && oldest_completed_age_sec >= cfg.gc.completed_session_age_sec)
+            || eligible_wal_count >= cfg.gc.watermark_count
+            || (oldest_eligible_ts > 0 && oldest_eligible_ts <= age_cut));
+    let drift_due = stale_drift_count >= 1 || conflict_count >= 1 || symbol_modified_count >= 3;
+    let periodic_audit_due =
+        (now - last_gc_at) >= PERIODIC_AUDIT_INTERVAL_SEC && unverified_ttl_count >= 5;
+
+    let (is_due, reason) = if wal_due {
+        if trigger_mode == GcTriggerMode::Manual {
+            (true, "manual_trigger".to_string())
+        } else if signal_score >= cfg.gc.watermark_signal_score {
+            (true, "signal_watermark".to_string())
+        } else if completed_sessions >= 1
+            && oldest_completed_age_sec >= cfg.gc.completed_session_age_sec
+        {
+            (true, "completed_session_age".to_string())
+        } else if eligible_wal_count >= cfg.gc.watermark_count {
+            (true, "count_watermark".to_string())
         } else {
-            (false, "no_pending_wal".to_string())
+            (true, "age_watermark".to_string())
         }
-    } else if trigger_mode == GcTriggerMode::Manual {
-        (true, "manual_trigger".to_string())
-    } else if signal_score >= cfg.gc.watermark_signal_score {
-        (true, "signal_watermark".to_string())
-    } else if completed_sessions >= 1
-        && oldest_completed_age_sec >= cfg.gc.completed_session_age_sec
-    {
-        (true, "completed_session_age".to_string())
-    } else if eligible_wal_count >= cfg.gc.watermark_count {
-        (true, "count_watermark".to_string())
-    } else if oldest_eligible_ts > 0 && oldest_eligible_ts <= age_cut {
-        (true, "age_watermark".to_string())
+    } else if drift_due {
+        (true, "drift_due".to_string())
+    } else if periodic_audit_due {
+        (true, "periodic_audit".to_string())
+    } else if !part.hot_in_flight.is_empty() {
+        (false, "quiescent_deferred".to_string())
+    } else if trivial_noise_count > 0 {
+        (false, "trivial_noise_only".to_string())
+    } else if part.eligible.is_empty() {
+        (false, "no_pending_wal".to_string())
     } else {
         (false, "below_watermark".to_string())
     };
@@ -700,6 +934,13 @@ pub fn evaluate_project_readiness(
         completed_sessions,
         oldest_eligible_ts,
         oldest_completed_age_sec,
+        wal_due,
+        drift_due,
+        periodic_audit_due,
+        stale_drift_count,
+        conflict_count,
+        symbol_modified_count,
+        unverified_ttl_count,
         is_due,
         reason,
     };
@@ -735,8 +976,8 @@ fn prune_noise_sessions_in_tx(
     Ok(pruned_count)
 }
 
-/// Claim 1-3 complete conversations into a 2-tier `envelope_version = 2` distillation batch
-/// with shared `partition_pending_wal_sessions`, `file_edit_only` 3-way routing, and maintenance tasks.
+/// Prepare a Dreaming lease (`prepare_dream` / `gc_prepare_batch`).
+/// Returns `PreparedBatch` including inline `code_evidence <= 16 KB`.
 pub fn gc_prepare_batch(
     vault: &VaultStore,
     project_id: &str,
@@ -757,17 +998,18 @@ pub fn gc_prepare_batch(
     let pid = std::process::id() as i64;
     let start_us = proc_start_us(std::process::id() as i32).unwrap_or(0);
 
-    let (leased_events, auto_pruned) = vault.with_write_tx("gc_prepare_batch", |v| {
+    let (stale, conflicts, sym_mod, unv_ttl) =
+        count_dream_governance_signals(vault, project_id, cfg, now);
+    let has_governance_work = stale >= 1 || conflicts >= 1 || sym_mod >= 3 || unv_ttl >= 5;
+
+    let (leased_events, auto_pruned, issued_lease) = vault.with_write_tx("gc_prepare_batch", |v| {
         let fetch_cap = (raw_cap * 4).clamp(raw_cap, 1000) as i64;
         let raw_events = load_pending_wal_events(v, project_id, fetch_cap)?;
-        if raw_events.is_empty() {
-            return Ok((Vec::new(), 0usize));
-        }
-
         let part = partition_pending_wal_sessions(raw_events, cfg, now, false);
         let pruned_count = prune_noise_sessions_in_tx(v, project_id, &part.trivial_noise, now)?;
-        if part.eligible.is_empty() {
-            return Ok((Vec::new(), pruned_count));
+
+        if part.eligible.is_empty() && !has_governance_work {
+            return Ok((Vec::new(), pruned_count, false));
         }
 
         let mut selected: Vec<WalEventRecord> = Vec::new();
@@ -805,26 +1047,30 @@ pub fn gc_prepare_batch(
             )
             .map_err(|e| map_sqlite_err("prep_batch_ins_lease", e))?;
 
-        let mut upd = v
-            .conn()
-            .prepare(
-                "UPDATE wal_events SET processed_state = 'leased', lease_id = ?1 WHERE id = ?2",
-            )
-            .map_err(|e| map_sqlite_err("prep_batch_upd_prep", e))?;
-        for ev in &mut selected {
-            upd.execute(params![lease_id, ev.id])
-                .map_err(|e| map_sqlite_err("prep_batch_upd_exec", e))?;
-            ev.processed_state = "leased".to_string();
-            ev.lease_id = Some(lease_id.clone());
+        if !selected.is_empty() {
+            let mut upd = v
+                .conn()
+                .prepare("UPDATE wal_events SET processed_state = 'leased', lease_id = ?1 WHERE id = ?2")
+                .map_err(|e| map_sqlite_err("prep_batch_upd_prep", e))?;
+            for ev in &mut selected {
+                upd.execute(params![lease_id, ev.id])
+                    .map_err(|e| map_sqlite_err("prep_batch_upd_exec", e))?;
+                ev.processed_state = "leased".to_string();
+                ev.lease_id = Some(lease_id.clone());
+            }
         }
-        Ok((selected, pruned_count))
+        Ok((selected, pruned_count, true))
     })?;
 
-    if leased_events.is_empty() {
-        return Ok(PreparedBatch::empty(project_id, slug, root_path, auto_pruned));
+    if !issued_lease {
+        return Ok(PreparedBatch::empty(
+            project_id,
+            slug,
+            root_path,
+            auto_pruned,
+        ));
     }
 
-    // Group leased events by conversation into 2-tier dossiers
     let mut by_conv: BTreeMap<String, Vec<WalEventRecord>> = BTreeMap::new();
     let mut batch_paths: HashSet<String> = HashSet::new();
     let mut batch_text = String::new();
@@ -856,8 +1102,8 @@ pub fn gc_prepare_batch(
     sessions.sort_by_key(|s| s.first_ts);
 
     let batch_kw: HashSet<String> = tokenize_query(&batch_text, &[]).into_iter().collect();
-    let active_l2 = vault.list_active_l2_for_gc(project_id, 300)?;
-    let mut scored_l2: Vec<(i32, i64, ag_mem_types::MemoryFull)> = active_l2
+    let active_mems = vault.list_active_memories_for_dream(project_id, 300)?;
+    let mut scored_mems: Vec<(i32, i64, ag_mem_types::MemoryFull)> = active_mems
         .into_iter()
         .map(|m| {
             let path_hit = !batch_paths.is_empty()
@@ -884,18 +1130,21 @@ pub fn gc_prepare_batch(
             (rank, m.memory.updated_at, m)
         })
         .collect();
-    scored_l2.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    scored_mems.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
-    let related_l2: Vec<serde_json::Value> = scored_l2
+    let related_memories: Vec<serde_json::Value> = scored_mems
         .into_iter()
         .take(20)
         .map(|(_, _, m)| {
             serde_json::json!({
                 "id": m.memory.id,
                 "kind": m.memory.kind.as_str(),
+                "module_scope": m.memory.module_scope,
+                "revision": m.memory.revision,
                 "pinned": m.memory.pinned,
                 "importance": m.memory.importance,
                 "scope_branch": m.memory.scope_branch,
+                "drift_status": m.state.drift_status.as_str(),
                 "title": m.memory.title,
                 "summary": m.memory.summary,
                 "search_aliases": m.memory.search_aliases,
@@ -906,6 +1155,7 @@ pub fn gc_prepare_batch(
         })
         .collect();
 
+    let code_evidence = collect_code_evidence(vault, project_id, root_path);
     let maintenance_tasks = collect_maintenance_tasks(vault, project_id, cfg);
 
     Ok(PreparedBatch {
@@ -918,7 +1168,8 @@ pub fn gc_prepare_batch(
         leased_event_count: leased_events.len(),
         auto_pruned_noise_events: auto_pruned,
         sessions,
-        related_l2,
+        related_memories,
+        code_evidence,
         maintenance_tasks,
     })
 }
@@ -986,19 +1237,7 @@ pub fn gc_release_lease(
     Ok(())
 }
 
-fn is_changelog_dump_title(title: &str) -> bool {
-    let t = title.trim();
-    t.contains("共修改") && t.contains("文件")
-        || t.contains("完成阶段")
-        || t.contains("同步插件并提交")
-        || (t.contains("批量更新") && t.contains("文件"))
-}
-
-/// Commit a leased distillation batch atomically inside `with_write_tx`, enforcing:
-/// - Kind-derived default layer (`episode => L1_EPISODIC`, all others `=> L2_SEMANTIC`).
-/// - L2 completeness gate (`body` fallback from `why_context >= 40c`; downgrade to L1 if both `< 24c`).
-/// - Changelog-dump L1 suppression when batch already emits `>= 1` `L2_SEMANTIC`.
-/// - Zero-escalation Tier-1.5 `alias_patches` and `low_risk_merges` with strict Rust guards.
+/// Commit a Dreaming lease (`commit_dream` / `gc_commit_batch`) with hard quality & scope gates.
 #[allow(clippy::too_many_arguments)]
 pub fn gc_commit_batch(
     vault: &VaultStore,
@@ -1019,7 +1258,7 @@ pub fn gc_commit_batch(
             return Err(AppError::coded(
                 ErrorCode::InvalidArchiveId,
                 format!(
-                    "archive_ids accepts ONLY formal M-* memory IDs, got '{t}' (leased WAL events are auto-distilled)"
+                    "archive_ids accepts ONLY formal M-* memory IDs, got '{t}'"
                 ),
             ));
         }
@@ -1027,30 +1266,29 @@ pub fn gc_commit_batch(
     for item in upserts {
         if !matches!(item.status, MemoryStatus::Active | MemoryStatus::Conflict) {
             return Err(AppError::invalid(format!(
-                "commit_batch upsert accepts only status='active' or 'conflict', got '{}'",
+                "commit_dream upsert accepts only status='active' or 'conflict', got '{}'",
                 item.status.as_str()
             )));
         }
     }
 
-    let resolved_layers: Vec<MemoryLayer> = upserts
-        .iter()
-        .map(|it| {
-            it.layer.unwrap_or(match it.kind {
-                MemoryKind::Episode => MemoryLayer::L1Episodic,
-                _ => MemoryLayer::L2Semantic,
-            })
-        })
-        .collect();
-    let batch_has_l2 = resolved_layers.contains(&MemoryLayer::L2Semantic);
+    let slug = Path::new(root_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let rule_corpus = if !root_path.is_empty() {
+        Some(RuleCorpus::load_default(Some(Path::new(root_path))))
+    } else {
+        Some(RuleCorpus::load_default(None))
+    };
 
     struct CommitBatchTxOut {
         project_id: String,
         written_ids: Vec<String>,
+        rejected_items: Vec<serde_json::Value>,
         archived: Vec<String>,
         patched_aliases: Vec<String>,
         merged_low_risk: Vec<String>,
-        suppressed_l1: usize,
         warnings: Vec<String>,
         distilled_count: usize,
     }
@@ -1114,37 +1352,10 @@ pub fn gc_commit_batch(
         };
 
         let mut written_ids = Vec::new();
+        let mut rejected_items = Vec::new();
         let mut warnings = Vec::new();
-        let mut suppressed_l1 = 0usize;
 
-        for (item, &orig_layer) in upserts.iter().zip(resolved_layers.iter()) {
-            // Suppress changelog-dump L1 when batch already emits >= 1 L2_SEMANTIC
-            if batch_has_l2
-                && orig_layer == MemoryLayer::L1Episodic
-                && (item.kind == MemoryKind::Episode || item.importance <= 2)
-                && is_changelog_dump_title(&item.title)
-            {
-                suppressed_l1 += 1;
-                warnings.push(format!("SUPPRESSED_CHANGELOG_L1: {}", item.title));
-                continue;
-            }
-
-            let mut eff_layer = orig_layer;
-            let mut eff_body = item.body.trim().to_string();
-            let eff_why = item.why_context.trim().to_string();
-            let mut local_warns = Vec::new();
-
-            if eff_layer == MemoryLayer::L2Semantic && eff_body.is_empty() {
-                let why_len = eff_why.chars().count();
-                if why_len >= 40 {
-                    eff_body = clip_utf8_safe(&eff_why, 4000);
-                    local_warns.push("BODY_FALLBACK_FROM_WHY".to_string());
-                } else if why_len < 24 {
-                    eff_layer = MemoryLayer::L1Episodic;
-                    local_warns.push("DOWNGRADED_EMPTY_L2_TO_L1".to_string());
-                }
-            }
-
+        for item in upserts {
             let effective_branch = normalize_scope_branch(
                 Scope::Project,
                 item.scope_branch.as_deref(),
@@ -1154,14 +1365,13 @@ pub fn gc_commit_batch(
             let req = RecordRequest {
                 scope: Scope::Project,
                 kind: item.kind,
-                layer: eff_layer,
                 status: item.status,
                 pinned: false,
                 origin: MemoryOrigin::GcFlash,
                 title: item.title.clone(),
                 summary: item.summary.clone(),
-                why_context: eff_why,
-                body: eff_body,
+                why_context: item.why_context.clone(),
+                body: item.body.clone(),
                 search_aliases: item.search_aliases.clone(),
                 paths: item.paths.clone(),
                 symbols: item.symbols.clone(),
@@ -1170,11 +1380,35 @@ pub fn gc_commit_batch(
                 confidence: item.confidence,
                 supersedes_id: item.supersedes_id.clone(),
                 scope_branch: Some(effective_branch),
+                ..RecordRequest::default()
             };
-            let rec_out = op_record(v, &project_id, root_path, default_branch, &req, cfg)?;
-            written_ids.push(rec_out.memory_id.clone());
-            for w in local_warns.into_iter().chain(rec_out.warnings) {
-                warnings.push(format!("{}: {w}", rec_out.memory_id));
+            let rec_out = op_record_with_options(
+                v,
+                &project_id,
+                root_path,
+                slug,
+                default_branch,
+                &req,
+                cfg,
+                rule_corpus.as_ref(),
+                true, // strict_dream!
+            )?;
+            if rec_out.action == "rejected" {
+                let code = rec_out
+                    .reject_code
+                    .unwrap_or_else(|| "REJECTED".to_string());
+                rejected_items.push(serde_json::json!({
+                    "title": item.title,
+                    "code": code,
+                    "warnings": rec_out.warnings,
+                }));
+                continue;
+            }
+            if !rec_out.memory_id.is_empty() {
+                written_ids.push(rec_out.memory_id.clone());
+                for w in rec_out.warnings {
+                    warnings.push(format!("{}: {w}", rec_out.memory_id));
+                }
             }
         }
 
@@ -1184,7 +1418,6 @@ pub fn gc_commit_batch(
             archived.push(aid.trim().to_string());
         }
 
-        // Zero-escalation Tier-1.5: alias_patches (append-only, pinned=0 only, secret-checked)
         let mut patched_aliases = Vec::new();
         for ap in alias_patches {
             let mid = ap.memory_id.trim();
@@ -1202,14 +1435,17 @@ pub fn gc_commit_batch(
                 warnings.push(format!("ALIAS_PATCH_SKIPPED_MISSING:{mid}"));
                 continue;
             };
-            if m.memory.project_id != project_id || m.memory.pinned || m.memory.status != MemoryStatus::Active {
+            if m.memory.project_id != project_id
+                || m.memory.pinned
+                || m.memory.status != MemoryStatus::Active
+            {
                 warnings.push(format!("ALIAS_PATCH_REJECTED_GUARD:{mid}"));
                 continue;
             }
             let merged = merge_alias_strings(&m.memory.search_aliases, add);
             v.conn()
                 .execute(
-                    "UPDATE memories SET search_aliases = ?1, updated_at = ?2 WHERE id = ?3 AND pinned = 0",
+                    "UPDATE memories SET search_aliases = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3 AND pinned = 0",
                     params![merged, now, mid],
                 )
                 .map_err(|e| map_sqlite_err("gc_alias_patch", e))?;
@@ -1228,8 +1464,6 @@ pub fn gc_commit_batch(
             patched_aliases.push(mid.to_string());
         }
 
-        // Zero-escalation Tier-1.5: low_risk_merges (strict Rust guard: same project, same kind,
-        // both pinned=0, archive.importance <= 3, live 5-guard sim >= 0.85)
         let mut merged_low_risk = Vec::new();
         for lm in low_risk_merges {
             let kid = lm.keep_id.trim();
@@ -1268,12 +1502,10 @@ pub fn gc_commit_batch(
             ));
             let sim_ok = evaluate_pair_similarity(
                 keep.memory.kind,
-                keep.memory.layer,
                 false,
                 &keep.memory.body,
                 &sig_k,
                 arch.memory.kind,
-                arch.memory.layer,
                 false,
                 &arch.memory.body,
                 &sig_a,
@@ -1302,7 +1534,7 @@ pub fn gc_commit_batch(
             );
             v.conn()
                 .execute(
-                    "UPDATE memories SET search_aliases = ?1, updated_at = ?2 WHERE id = ?3 AND pinned = 0",
+                    "UPDATE memories SET search_aliases = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3 AND pinned = 0",
                     params![merged_aliases, now, kid],
                 )
                 .map_err(|e| map_sqlite_err("gc_low_risk_keep_upd", e))?;
@@ -1342,10 +1574,10 @@ pub fn gc_commit_batch(
         Ok(CommitBatchTxOut {
             project_id,
             written_ids,
+            rejected_items,
             archived,
             patched_aliases,
             merged_low_risk,
-            suppressed_l1,
             warnings,
             distilled_count: distilled,
         })
@@ -1360,15 +1592,14 @@ pub fn gc_commit_batch(
         "lease_id": lease_id,
         "distilled_events": out.distilled_count,
         "written_ids": out.written_ids,
+        "rejected_items": out.rejected_items,
         "archived_ids": out.archived,
         "patched_aliases": out.patched_aliases,
         "merged_low_risk": out.merged_low_risk,
-        "suppressed_l1": out.suppressed_l1,
         "warnings": out.warnings,
     }))
 }
 
-/// Unified fair anti-starvation scheduler enforcing `WorkspacePolicy`.
 pub fn pick_due_project_for_gc(
     layout: &DataLayout,
     cfg: &Config,
@@ -1386,6 +1617,10 @@ pub fn pick_due_project_for_gc(
         if !policy.allows_path(&p.root_path) {
             continue;
         }
+        let pst = rt.get_gc_state(&p.project_id)?;
+        if pst.next_retry_at > now || pst.dispatch_state == "dispatched" {
+            continue;
+        }
         if p.pending_wal_count <= 0 {
             continue;
         }
@@ -1395,14 +1630,6 @@ pub fn pick_due_project_for_gc(
             if !due {
                 continue;
             }
-        }
-        let pst = rt.get_gc_state(&p.project_id)?;
-        if pst.next_retry_at > now {
-            continue;
-        }
-        // Skip projects with an active in-flight dispatch
-        if pst.dispatch_state == "dispatched" {
-            continue;
         }
         candidates.push((p.oldest_pending_ts, pst.last_gc_at, -p.pending_wal_count, p));
     }
@@ -1416,8 +1643,6 @@ pub fn pick_project_for_gc(layout: &DataLayout) -> AppResult<Option<ProjectRecor
     pick_due_project_for_gc(layout, &cfg, now_ts(), false, &WorkspacePolicy::Unrestricted)
 }
 
-/// Prune old WAL events, empty `wal_episodes`, expired closed `gc_leases`, expired `wal_idempotency`,
-/// stale `pending_cmds` (globally), dead `project_roots` (>7d), and telemetry + `incremental_vacuum`.
 pub fn gc_prune_all(
     layout: &DataLayout,
     cfg: &Config,
@@ -1434,8 +1659,6 @@ pub fn gc_prune_all(
     let mut reclaimed_leases = 0usize;
 
     let rt = RuntimeStore::open_rw(&layout.runtime_db())?;
-    // Drain all pending `surfaced_count` entries BEFORE pruning old `session_seen` rows!
-    let _ = flush_all_pending_surfaced(layout, &rt, cfg, now);
     let expired_cmds = rt.expire_stale_pending_cmds_all(1800, 7200, now)?;
     let pruned_roots = rt.prune_dead_project_roots(7 * 86_400, now)?;
     let (pruned_sessions, pruned_cmds) =
@@ -1462,6 +1685,7 @@ pub fn gc_prune_all(
         let v = VaultStore::open_rw(&vp)?;
         reclaimed_leases += reclaim_expired_leases(&v, now)?;
         pruned_idem += v.prune_expired_idempotency(now)?;
+        let _ = v.prune_expired_reconcile_tickets(now);
         pruned_wal += v
             .conn()
             .execute(
@@ -1490,7 +1714,7 @@ pub fn gc_prune_all(
 
     let pruned_telemetry = if layout.telemetry_db().exists() {
         TelemetryStore::open_rw(&layout.telemetry_db(), cfg.telemetry.busy_timeout_ms)?
-            .prune_v8(&cfg.retention, now)?
+            .prune_v9(&cfg.retention, now)?
     } else {
         0
     };
@@ -1528,7 +1752,11 @@ fn read_pipe_bounded<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::
 
 fn extract_conversation_id(stdout: &str, stderr: &str) -> String {
     fn find_in_json(val: &serde_json::Value) -> Option<String> {
-        for ptr in ["/response/newConversation/conversationId", "/conversationId", "/conversation_id"] {
+        for ptr in [
+            "/response/newConversation/conversationId",
+            "/conversationId",
+            "/conversation_id",
+        ] {
             if let Some(s) = val.pointer(ptr).and_then(serde_json::Value::as_str) {
                 if !s.trim().is_empty() {
                     return Some(s.trim().to_string());
@@ -1659,7 +1887,12 @@ fn has_active_gc_lease(layout: &DataLayout, proj: &ProjectRecord, now: i64) -> b
         > 0
 }
 
-fn settle_dispatched_projects(layout: &DataLayout, rt: &RuntimeStore, cfg: &Config, now: i64) -> usize {
+fn settle_dispatched_projects(
+    layout: &DataLayout,
+    rt: &RuntimeStore,
+    cfg: &Config,
+    now: i64,
+) -> usize {
     let mut settled = 0usize;
     let Ok(dispatched) = rt.list_dispatched_gc_states() else {
         return 0;
@@ -1686,6 +1919,8 @@ fn settle_dispatched_projects(layout: &DataLayout, rt: &RuntimeStore, cfg: &Conf
             pst.dispatched_at = 0;
             pst.dispatch_pending_before = 0;
             pst.dispatch_committed_before = 0;
+            pst.dispatch_reason.clear();
+            pst.dispatch_work_digest.clear();
             pst.fail_count = 0;
             pst.next_retry_at = 0;
             pst.last_outcome = "dispatched_completed".to_string();
@@ -1695,7 +1930,6 @@ fn settle_dispatched_projects(layout: &DataLayout, rt: &RuntimeStore, cfg: &Conf
         } else if has_active_gc_lease(layout, &proj, now)
             || (now - pst.dispatched_at) < timeout_sec
         {
-            // Still in flight — do not reclaim or re-dispatch
             continue;
         } else {
             pst.dispatch_state = "timeout_reclaimed".to_string();
@@ -1717,7 +1951,7 @@ fn settle_dispatched_projects(layout: &DataLayout, rt: &RuntimeStore, cfg: &Conf
                 "",
                 0.0,
                 "timeout_reclaimed",
-                "dispatched GC session timed out with zero progress",
+                "dispatched Dreaming session timed out with zero progress",
                 &serde_json::json!({
                     "conversation_id": pst.dispatch_conv_id,
                     "dispatched_at": pst.dispatched_at,
@@ -1730,64 +1964,6 @@ fn settle_dispatched_projects(layout: &DataLayout, rt: &RuntimeStore, cfg: &Conf
     settled
 }
 
-/// Crash-ordered drain of ALL `session_seen.pending_surfaced_json` queues into their target Vaults.
-pub fn flush_all_pending_surfaced(
-    layout: &DataLayout,
-    rt: &RuntimeStore,
-    cfg: &Config,
-    now: i64,
-) -> AppResult<usize> {
-    let sessions = rt.list_sessions_with_pending_surfaced(500)?;
-    if sessions.is_empty() {
-        return Ok(0);
-    }
-    let idem_ttl = cfg
-        .retention
-        .wal_idempotency_days
-        .max(cfg.retention.session_seen_days + 1)
-        * 86_400;
-    let projects: HashMap<String, String> = rt
-        .list_projects()?
-        .into_iter()
-        .map(|p| (p.project_id, p.vault_file))
-        .collect();
-    let mut flushed_total = 0usize;
-
-    for (chash, items) in sessions {
-        let mut by_pid: HashMap<String, Vec<ag_mem_types::PendingSurfacedItem>> = HashMap::new();
-        for it in items {
-            by_pid.entry(it.project_id.clone()).or_default().push(it);
-        }
-        let mut acked_seqs = Vec::new();
-        for (pid, batch) in by_pid {
-            let vp = if pid == ag_mem_types::GLOBAL_PROJECT_ID {
-                layout.global_vault_db()
-            } else if let Some(vf) = projects.get(&pid) {
-                layout.vaults_dir().join(vf)
-            } else {
-                // Unknown project: ack to prevent permanent queue stuckness
-                acked_seqs.extend(batch.into_iter().map(|i| i.seq));
-                continue;
-            };
-            if !vp.exists() {
-                acked_seqs.extend(batch.into_iter().map(|i| i.seq));
-                continue;
-            }
-            if let Ok(v) = VaultStore::open_rw(&vp) {
-                if let Ok(done) = v.flush_surfaced_idempotent(&chash, &batch, idem_ttl, now) {
-                    flushed_total += done.len();
-                    acked_seqs.extend(done);
-                }
-            }
-        }
-        if !acked_seqs.is_empty() {
-            let _ = rt.ack_pending_surfaced_seqs(&chash, &acked_seqs, now);
-        }
-    }
-    Ok(flushed_total)
-}
-
-/// Public default `run_gc_gate` wrapper (`GcTriggerMode::Cron`).
 pub fn run_gc_gate(
     layout: &DataLayout,
     cfg: &Config,
@@ -1796,12 +1972,10 @@ pub fn run_gc_gate(
     run_gc_gate_with_opts(layout, cfg, spawn_cmd, GcTriggerMode::Cron, false, None)
 }
 
-/// Unified v8 `gc-gate` execution:
-/// - RAII `CoordLeaseGuard("gc_gate", 60s)` (zero leaked leases on error/panic).
-/// - Shared `evaluate_project_readiness` / `partition_pending_wal_sessions` (zero `NO_WORK` split-brain).
-/// - `runtime_meta` global keys + `gc_state.(last_sweep_at, last_sweep_outcome)` FK-clean schema.
-/// - Drains `pending_surfaced_json` + steps bounded `optimizer`.
-/// - Logs 100% of outcomes to `telemetry.db:gc_runs` and emits a 1-line JSON summary to `stderr`.
+/// Unified v9 `gc-gate` execution:
+/// - Forces `__global__.db` sweep every 6h via `runtime_meta['gc_gate.global_last_sweep_at']`.
+/// - 3-way independent Dreaming readiness (`wal_due || drift_due || periodic_audit_due`).
+/// - Logs 100% of outcomes to `telemetry.db:gc_runs`.
 pub fn run_gc_gate_with_opts(
     layout: &DataLayout,
     cfg: &Config,
@@ -1844,16 +2018,16 @@ pub fn run_gc_gate_with_opts(
     };
 
     let outcome = (|| -> AppResult<serde_json::Value> {
-        let _ = flush_all_pending_surfaced(layout, &rt, cfg, now);
-
         let mut last_prune_at = rt.get_meta_i64("gc_gate.last_prune_at")?;
         let mut last_backup_at = rt.get_meta_i64("gc_gate.last_backup_at")?;
+        let last_global_sweep = rt.get_meta_i64("gc_gate.global_last_sweep_at")?;
         let mut did_prune = false;
         let mut did_backup = false;
         let mut backup_failed = false;
         let mut backup_skipped_hard_cap = false;
         let mut evicted_backups = 0usize;
         let mut swept_projects = 0usize;
+        let mut global_swept = false;
 
         if now - last_prune_at >= 86_400 {
             let _ = gc_prune_all(layout, cfg, None, &policy)?;
@@ -1880,9 +2054,39 @@ pub fn run_gc_gate_with_opts(
 
         let bg_interval = cfg.drift.bg_sweep_interval_sec.max(60);
         let sweep_deadline_ms = cfg.drift.gc_sweep_deadline_sec.max(1) * 1000;
+
+        // Force __global__.db sweep every 6h (AC-13)
+        if layout.global_vault_db().exists()
+            && (last_global_sweep == 0
+                || (now - last_global_sweep) >= GLOBAL_SWEEP_INTERVAL_SEC
+                || trigger_mode == GcTriggerMode::Manual)
+        {
+            if let Ok(gv) = VaultStore::open_rw(&layout.global_vault_db()) {
+                if run_tier0_sweep(
+                    &gv,
+                    None,
+                    GLOBAL_PROJECT_ID,
+                    "",
+                    "*",
+                    cfg,
+                    sweep_deadline_ms,
+                    false,
+                )
+                .is_ok()
+                {
+                    let _ = rt.set_meta_i64("gc_gate.global_last_sweep_at", now);
+                    global_swept = true;
+                    swept_projects += 1;
+                }
+            }
+        }
+
         for p in rt.list_projects()? {
             let mut st = rt.get_gc_state(&p.project_id)?;
-            if st.last_sweep_at == 0 || (now - st.last_sweep_at) >= bg_interval {
+            if st.last_sweep_at == 0
+                || (now - st.last_sweep_at) >= bg_interval
+                || trigger_mode == GcTriggerMode::Manual
+            {
                 let vp = layout.vaults_dir().join(&p.vault_file);
                 let mut sweep_outcome = "ok".to_string();
                 if vp.exists() {
@@ -1912,7 +2116,7 @@ pub fn run_gc_gate_with_opts(
                                     "",
                                     0.0,
                                     "skipped_unreadable_root",
-                                    "project root unreadable in sidecar sandbox; run `ag-memory doctor --fix`",
+                                    "project root unreadable in sidecar sandbox; run ag-memory doctor --sync-sidecar",
                                     &serde_json::json!({ "root_path": p.root_path }),
                                 );
                             }
@@ -1981,15 +2185,7 @@ pub fn run_gc_gate_with_opts(
             }
         }
 
-        // Step bounded self-regressive optimizer (pure deterministic Rust, zero LLM)
-        let mut did_optimize = false;
-        if cfg.optimizer.enabled && cfg.optimizer.mode != "off" {
-            if let Ok(reps) = crate::optimizer::step_all_projects(layout, &rt, now) {
-                did_optimize = reps.iter().any(|r| r.next_state != "observing" && r.next_state != "off");
-            }
-        }
-
-        // Shared readiness evaluation across eligible projects (with Tier-0 noise auto-pruning!)
+        // 3-way Dreaming readiness across ALL projects (including pending_wal_count == 0!)
         let mut readiness_list: Vec<ProjectReadiness> = Vec::new();
         let mut due_candidates: Vec<(i64, i64, f64, ProjectRecord, ProjectReadiness)> = Vec::new();
         let mut any_quiescent = false;
@@ -2006,14 +2202,12 @@ pub fn run_gc_gate_with_opts(
                     continue;
                 }
             }
-            if p.pending_wal_count <= 0 && !force_hot {
-                continue;
-            }
             let vp = layout.vaults_dir().join(&p.vault_file);
             let Ok(pv) = VaultStore::open_rw(&vp) else {
                 continue;
             };
-            let (readiness, part) = evaluate_project_readiness(
+            let pst = rt.get_gc_state(&p.project_id)?;
+            let (readiness, part) = evaluate_project_readiness_with_last_gc(
                 &pv,
                 &p.project_id,
                 &p.slug,
@@ -2021,6 +2215,7 @@ pub fn run_gc_gate_with_opts(
                 trigger_mode,
                 force_hot,
                 now,
+                pst.last_gc_at,
             )?;
 
             if !part.trivial_noise.is_empty() {
@@ -2036,7 +2231,6 @@ pub fn run_gc_gate_with_opts(
                 }
             }
 
-            let pst = rt.get_gc_state(&p.project_id)?;
             if pst.dispatch_state == "dispatched" {
                 any_dispatched = true;
                 readiness_list.push(readiness);
@@ -2106,6 +2300,15 @@ pub fn run_gc_gate_with_opts(
                     pst.dispatched_at = spawn_start;
                     pst.dispatch_pending_before = pending_before;
                     pst.dispatch_committed_before = committed_before;
+                    pst.dispatch_reason = rdy.reason.clone();
+                    pst.dispatch_work_digest = format!(
+                        "wal={} stale={} conf={} mod={} ttl={}",
+                        rdy.eligible_wal_count,
+                        rdy.stale_drift_count,
+                        rdy.conflict_count,
+                        rdy.symbol_modified_count,
+                        rdy.unverified_ttl_count
+                    );
                     pst.last_outcome = "dispatched".to_string();
                     spawned = true;
                     decision = "dispatched";
@@ -2138,6 +2341,7 @@ pub fn run_gc_gate_with_opts(
                         "pending_before": pending_before,
                         "signal_score": signal_score,
                         "completed_sessions": completed_sessions,
+                        "reason": rdy.reason,
                         "trigger_mode": trigger_mode.as_str(),
                         "stderr_tail": out.stderr_tail,
                     }),
@@ -2180,10 +2384,10 @@ pub fn run_gc_gate_with_opts(
         rec.swept_projects = swept_projects as i64;
         rec.did_prune = did_prune;
         rec.did_backup = did_backup;
-        rec.did_optimize = did_optimize;
         rec.spawned = spawned;
         rec.conversation_id = conversation_id.clone();
-        rec.readiness_json = serde_json::to_string(&readiness_list).unwrap_or_else(|_| "[]".to_string());
+        rec.readiness_json =
+            serde_json::to_string(&readiness_list).unwrap_or_else(|_| "[]".to_string());
         rec.error = err_msg;
 
         Ok(serde_json::json!({
@@ -2198,11 +2402,12 @@ pub fn run_gc_gate_with_opts(
             "settled_dispatches": settled_dispatches,
             "did_prune": did_prune,
             "did_backup": did_backup,
-            "did_optimize": did_optimize,
             "backup_failed": backup_failed,
             "backup_skipped_hard_cap": backup_skipped_hard_cap,
             "evicted_backups": evicted_backups,
             "swept_projects": swept_projects,
+            "global_swept": global_swept,
+            "global_slug": GLOBAL_SLUG,
             "spawned": spawned,
             "readiness": readiness_list,
         }))

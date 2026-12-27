@@ -9,22 +9,19 @@ pub use conflict::op_resolve_conflict;
 pub use inspect::{op_inspect, op_inspect_filtered};
 pub use read::{op_get, op_get_cancellable, op_get_ro};
 pub use target::{
-    check_alias_warnings, clean_paths, merge_alias_strings, resolve_target, validate_no_secrets,
+    check_alias_warnings, clean_paths, merge_alias_strings, resolve_target,
+    resolve_target_with_mode, validate_no_secrets,
 };
-pub use update::{op_archive, op_feedback, op_propose_pin, op_update};
-pub use write::{op_record, seed_aliases_if_sparse};
+pub use update::{op_archive, op_feedback, op_propose_pin, op_restore, op_update, op_verify};
+pub use write::{op_record, op_record_with_options, seed_aliases_if_sparse};
 
-use ag_mem_types::{
-    AppError, ErrorCode, MemoryKind, MemoryLayer, MemoryOrigin, MemoryStatus, Scope,
-};
+use ag_mem_types::{AppError, ErrorCode, MemoryKind, MemoryOrigin, MemoryStatus, Scope};
 use rusqlite::InterruptHandle;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Cooperative + SQLite `InterruptHandle` cancellation slot shared across MCP and engine ops.
-/// Holds all attached handles for the request so opening multiple vaults (e.g. `tool_get` opening
-/// both project + global vaults) never clobbers an earlier connection's `InterruptHandle`.
 #[derive(Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
@@ -89,7 +86,6 @@ impl CancelToken {
 pub struct RecordRequest {
     pub scope: Scope,
     pub kind: MemoryKind,
-    pub layer: MemoryLayer,
     pub status: MemoryStatus,
     pub pinned: bool,
     pub origin: MemoryOrigin,
@@ -105,13 +101,59 @@ pub struct RecordRequest {
     pub confidence: f64,
     pub supersedes_id: Option<String>,
     pub scope_branch: Option<String>,
+    /// Optional explicit reconciliation mode: `"create" | "supersede" | "keep_both"`.
+    pub reconcile_mode: Option<String>,
+    /// Target memory ID for `reconcile_mode = "supersede"`.
+    pub target_id: Option<String>,
+    /// Optimistic CAS revision required when superseding an existing memory.
+    pub expected_revision: Option<i64>,
+    /// Ticket returned by a previous `reconcile_required` response.
+    pub reconcile_token: Option<String>,
+    /// Required reason when `reconcile_mode = "keep_both"`.
+    pub distinct_reason: Option<String>,
+}
+
+impl Default for RecordRequest {
+    fn default() -> Self {
+        Self {
+            scope: Scope::Project,
+            kind: MemoryKind::Gotcha,
+            status: MemoryStatus::Active,
+            pinned: false,
+            origin: MemoryOrigin::McpAgent,
+            title: String::new(),
+            summary: String::new(),
+            why_context: String::new(),
+            body: String::new(),
+            search_aliases: String::new(),
+            paths: Vec::new(),
+            symbols: Vec::new(),
+            tags: Vec::new(),
+            importance: 3,
+            confidence: 0.8,
+            supersedes_id: None,
+            scope_branch: None,
+            reconcile_mode: None,
+            target_id: None,
+            expected_revision: None,
+            reconcile_token: None,
+            distinct_reason: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RecordOutcome {
-    pub action: String, // "created" | "merged_near_dup" | "duplicate_exact" | "conflict_created" | "duplicate_conflict"
+    /// `"created" | "duplicate_exact" | "conflict_created" | "duplicate_conflict" | "reconcile_required" | "reconcile_aborted_duplicate_retry" | "rejected"`
+    pub action: String,
     pub memory_id: String,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconcile_token: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reject_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -129,12 +171,13 @@ pub struct UpdatePatch {
     pub importance: Option<i64>,
     #[serde(default)]
     pub verify_ok: bool,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResolutionFields {
     pub kind: Option<MemoryKind>,
-    pub layer: Option<MemoryLayer>,
     pub title: Option<String>,
     pub summary: Option<String>,
     pub why_context: Option<String>,
@@ -145,4 +188,6 @@ pub struct ResolutionFields {
     pub tags: Option<Vec<String>>,
     pub scope_branch: Option<String>,
     pub importance: Option<i64>,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
 }

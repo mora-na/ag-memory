@@ -1,6 +1,6 @@
 use super::verify_manifest;
 use ag_mem_store::{
-    ensure_data_layout, ensure_dir_secure, migrate_with_pre_backup_v7_to_v8, move_to_trash,
+    ensure_data_layout, ensure_dir_secure, migrate_with_pre_backup_v8_to_v9, move_to_trash,
     write_file_atomic_secure, OpenProfile, RuntimeStore,
 };
 use ag_mem_text::SynonymsStore;
@@ -36,6 +36,34 @@ fn resolve_cron_tz(cfg: &Config) -> Option<String> {
     let link = std::fs::read_link("/etc/localtime").ok()?;
     let s = link.to_string_lossy();
     s.split_once("zoneinfo/").map(|(_, z)| z.to_string())
+}
+
+/// Parent-prefix deduplication: if parent path `A` covers child path `B`, keep only `A`.
+pub fn dedup_parent_prefix_paths<I: IntoIterator<Item = String>>(paths: I) -> Vec<String> {
+    let mut norm: Vec<String> = paths
+        .into_iter()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            std::fs::canonicalize(&s)
+                .map(|p| p.to_string_lossy().trim_end_matches('/').to_string())
+                .unwrap_or(s)
+        })
+        .collect();
+    norm.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    norm.dedup();
+    let mut kept: Vec<String> = Vec::new();
+    for p in norm {
+        let p_path = Path::new(&p);
+        let covered = kept.iter().any(|parent| {
+            p == *parent || p_path.starts_with(Path::new(parent))
+        });
+        if !covered {
+            kept.push(p);
+        }
+    }
+    kept.sort();
+    kept
 }
 
 fn trash_untracked_legacy_files(target_dir: &Path, expected: &BTreeSet<String>) -> Vec<String> {
@@ -88,7 +116,7 @@ fn render_installed_mcp_config(dest_bin: &Path, data_dir_abs: &Path) -> AppResul
     Ok(serde_json::to_vec_pretty(&cfg)?)
 }
 
-fn collect_sidecar_ro_paths(
+pub fn collect_sidecar_ro_paths(
     layout: &DataLayout,
     plugin_root_abs: &Path,
     agentapi_dir: &Path,
@@ -110,7 +138,6 @@ fn collect_sidecar_ro_paths(
                 }
             }
         }
-        // Include linked worktrees and secondary checkouts registered in `project_roots`
         if let Ok(mut stmt) = rt.conn().prepare("SELECT root_path FROM project_roots") {
             if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                 for rp in rows.flatten() {
@@ -127,16 +154,75 @@ fn collect_sidecar_ro_paths(
             ro.insert(t.to_string());
         }
     }
-    ro.into_iter().collect()
+    dedup_parent_prefix_paths(ro)
 }
 
-/// Sync native single binary + plugin assets to `target_dir`:
-/// - Auto-backs up via canonical online SQLite Backup v2 (incl. `telemetry.db`) to `backups/pre-v8-<ts>/`,
-///   migrates Schema v7 -> v8, and compacts `config.toml` v1 -> sparse v2.
-/// - Renders installed `mcp_config.json` with canonical absolute `command` + `env.AG_MEMORY_DIR`.
-/// - Trashes untracked legacy files via `move_to_trash`.
-/// - Writes & bidirectionally verifies `MANIFEST.sha256`.
-/// - Renders `sidecar.json` with `CRON_TZ=<tz> <cron>` and registered `project_roots` `read_only_paths`.
+/// Render `sidecar.json` with parent-prefix deduplicated `read_only_paths`.
+pub fn sync_sidecar_json(
+    layout: &DataLayout,
+    plugin_dir: &Path,
+    sidecar_dir: Option<&Path>,
+) -> AppResult<String> {
+    let tmpl_path = plugin_dir.join("templates/sidecar.json.tmpl");
+    if !tmpl_path.exists() {
+        return Err(AppError::invalid(format!(
+            "sidecar template missing at {}",
+            tmpl_path.display()
+        )));
+    }
+    let cfg = layout.load_config_checked().0;
+    let data_dir_abs = std::fs::canonicalize(&layout.root).unwrap_or_else(|_| layout.root.clone());
+    let plugin_root_abs =
+        std::fs::canonicalize(plugin_dir).unwrap_or_else(|_| plugin_dir.to_path_buf());
+    let agentapi_bin = locate_agentapi_bin().ok_or_else(|| {
+        AppError::invalid(
+            "agentapi binary not found (checked ~/.gemini/antigravity/bin/agentapi and PATH)",
+        )
+    })?;
+    let agentapi_dir = agentapi_bin
+        .parent()
+        .ok_or_else(|| AppError::invalid("unable to determine agentapi parent directory"))?;
+    let trash_dir = dirs::home_dir()
+        .ok_or_else(|| AppError::invalid("unable to resolve HOME for .Trash"))?
+        .join(".Trash");
+
+    let cron_expr = match resolve_cron_tz(&cfg) {
+        Some(tz) => format!("CRON_TZ={tz} {}", cfg.gc.cron),
+        None => cfg.gc.cron.clone(),
+    };
+    let raw_tmpl = std::fs::read_to_string(&tmpl_path)?;
+    let rendered = raw_tmpl
+        .replace("{{PLUGIN_ROOT}}", &plugin_root_abs.display().to_string())
+        .replace("{{AG_MEMORY_DIR}}", &data_dir_abs.display().to_string())
+        .replace("{{GC_CRON}}", &cron_expr)
+        .replace("{{MAX_BATCHES}}", &cfg.gc.max_batches_per_run.to_string())
+        .replace("{{BATCH_LIMIT}}", &cfg.gc.batch_limit.to_string())
+        .replace("{{AGENTAPI_BIN}}", &agentapi_bin.display().to_string())
+        .replace("{{AGENTAPI_DIR}}", &agentapi_dir.display().to_string())
+        .replace("{{TRASH_DIR}}", &trash_dir.display().to_string());
+
+    if rendered.contains("{{") || rendered.contains("}}") {
+        return Err(AppError::invalid(
+            "sidecar.json.tmpl contains unresolved {{...}} placeholders after rendering",
+        ));
+    }
+    let mut sc_val: serde_json::Value = serde_json::from_str(&rendered)
+        .map_err(|e| AppError::invalid(format!("rendered sidecar.json is not valid JSON: {e}")))?;
+    let ro_paths = collect_sidecar_ro_paths(layout, &plugin_root_abs, agentapi_dir, &cfg);
+    sc_val["sandbox"]["read_only_paths"] = serde_json::json!(ro_paths);
+
+    let sc_dir = match sidecar_dir {
+        Some(d) => d.to_path_buf(),
+        None => dirs::home_dir()
+            .ok_or_else(|| AppError::invalid("unable to resolve HOME for sidecar dir"))?
+            .join(".gemini/config/sidecars/ag-memory-gc"),
+    };
+    ensure_dir_secure(&sc_dir, 0o700)?;
+    let sc_file = sc_dir.join("sidecar.json");
+    write_file_atomic_secure(&sc_file, &serde_json::to_vec_pretty(&sc_val)?, 0o600)?;
+    Ok(sc_file.display().to_string())
+}
+
 pub fn cmd_install_plugin(
     layout: &DataLayout,
     source_dir: &Path,
@@ -153,9 +239,9 @@ pub fn cmd_install_plugin(
         || layout.global_vault_db().exists()
         || layout.config_path().exists()
     {
-        migrate_with_pre_backup_v7_to_v8(layout)?
+        migrate_with_pre_backup_v8_to_v9(layout)?
     } else {
-        ag_mem_store::MigrationV8Report {
+        ag_mem_store::MigrationV9Report {
             backup_dir: None,
             migrated_dbs: Vec::new(),
             config_compacted: false,
@@ -165,19 +251,19 @@ pub fn cmd_install_plugin(
     let migration_info = serde_json::json!({
         "migrated": !mig_report.migrated_dbs.is_empty() || mig_report.config_compacted,
         "files": mig_report.migrated_dbs,
-        "pre_v8_backup": mig_report.backup_dir,
+        "pre_v9_backup": mig_report.backup_dir,
         "config_compacted": mig_report.config_compacted,
-        "config_pruned_defaults_count": mig_report.config_pruned_defaults.len(),
+        "config_pruned_keys_count": mig_report.config_pruned_defaults.len(),
     });
     ensure_data_layout(layout)?;
-    let data_dir_abs =
-        std::fs::canonicalize(&layout.root).unwrap_or_else(|_| layout.root.clone());
+    let data_dir_abs = std::fs::canonicalize(&layout.root).unwrap_or_else(|_| layout.root.clone());
 
     let static_files: &[&str] = &[
         "plugin.json",
         "hooks.json",
         "rules/AGENTS.md",
         "skills/memory-ops/SKILL.md",
+        "skills/memory-ops/references/dreaming-and-v9.md",
         "templates/sidecar.json.tmpl",
         "assets/logo.svg",
         "README.md",
@@ -187,20 +273,17 @@ pub fn cmd_install_plugin(
     let mut manifest_entries: Vec<(String, String)> = Vec::new();
     let mut expected_set: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Copy single native binary
     let bin_bytes = std::fs::read(binary_path)?;
     let dest_bin = bin_dir.join("ag-memory");
     write_file_atomic_secure(&dest_bin, &bin_bytes, 0o755)?;
     manifest_entries.push(("bin/ag-memory".to_string(), sha256_hex(&bin_bytes)));
     expected_set.insert("bin/ag-memory".to_string());
 
-    // 2. Render installed mcp_config.json with canonical absolute command + AG_MEMORY_DIR
     let mcp_bytes = render_installed_mcp_config(&dest_bin, &data_dir_abs)?;
     write_file_atomic_secure(&target_dir.join("mcp_config.json"), &mcp_bytes, 0o644)?;
     manifest_entries.push(("mcp_config.json".to_string(), sha256_hex(&mcp_bytes)));
     expected_set.insert("mcp_config.json".to_string());
 
-    // 3. Copy static files
     for rel in static_files {
         let src = source_dir.join(rel);
         if !src.exists() {
@@ -216,7 +299,6 @@ pub fn cmd_install_plugin(
         expected_set.insert((*rel).to_string());
     }
 
-    // 4. Trash untracked legacy files/directories in target_dir
     let trashed_legacy = trash_untracked_legacy_files(target_dir, &expected_set);
 
     manifest_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -238,7 +320,6 @@ pub fn cmd_install_plugin(
         ));
     }
 
-    // 5. Ensure synonyms.toml template exists
     let syn_path = layout.synonyms_path();
     let syn_created = if !syn_path.exists() {
         write_file_atomic_secure(
@@ -251,64 +332,12 @@ pub fn cmd_install_plugin(
         false
     };
 
-    // 6. Render sidecar.json with CRON_TZ & registered project roots
-    let mut rendered_sidecar: Option<String> = None;
-    if !no_sidecar {
-        let tmpl_path = target_dir.join("templates/sidecar.json.tmpl");
-        if tmpl_path.exists() {
-            let cfg = layout.load_config_checked().0;
-            let plugin_root_abs =
-                std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
-            let agentapi_bin = locate_agentapi_bin().ok_or_else(|| {
-                AppError::invalid(
-                    "agentapi binary not found (checked ~/.gemini/antigravity/bin/agentapi and PATH); pass --no-sidecar to skip sidecar rendering",
-                )
-            })?;
-            let agentapi_dir = agentapi_bin
-                .parent()
-                .ok_or_else(|| AppError::invalid("unable to determine agentapi parent directory"))?;
-            let trash_dir = dirs::home_dir()
-                .ok_or_else(|| AppError::invalid("unable to resolve HOME for .Trash"))?
-                .join(".Trash");
-
-            let cron_expr = match resolve_cron_tz(&cfg) {
-                Some(tz) => format!("CRON_TZ={tz} {}", cfg.gc.cron),
-                None => cfg.gc.cron.clone(),
-            };
-            let raw_tmpl = std::fs::read_to_string(&tmpl_path)?;
-            let rendered = raw_tmpl
-                .replace("{{PLUGIN_ROOT}}", &plugin_root_abs.display().to_string())
-                .replace("{{AG_MEMORY_DIR}}", &data_dir_abs.display().to_string())
-                .replace("{{GC_CRON}}", &cron_expr)
-                .replace("{{MAX_BATCHES}}", &cfg.gc.max_batches_per_run.to_string())
-                .replace("{{BATCH_LIMIT}}", &cfg.gc.batch_limit.to_string())
-                .replace("{{AGENTAPI_BIN}}", &agentapi_bin.display().to_string())
-                .replace("{{AGENTAPI_DIR}}", &agentapi_dir.display().to_string())
-                .replace("{{TRASH_DIR}}", &trash_dir.display().to_string());
-
-            if rendered.contains("{{") || rendered.contains("}}") {
-                return Err(AppError::invalid(
-                    "sidecar.json.tmpl contains unresolved {{...}} placeholders after rendering",
-                ));
-            }
-            let mut sc_val: serde_json::Value = serde_json::from_str(&rendered).map_err(|e| {
-                AppError::invalid(format!("rendered sidecar.json is not valid JSON: {e}"))
-            })?;
-            let ro_paths = collect_sidecar_ro_paths(layout, &plugin_root_abs, agentapi_dir, &cfg);
-            sc_val["sandbox"]["read_only_paths"] = serde_json::json!(ro_paths);
-
-            let sc_dir = match sidecar_dir {
-                Some(d) => d.to_path_buf(),
-                None => dirs::home_dir()
-                    .ok_or_else(|| AppError::invalid("unable to resolve HOME for sidecar dir"))?
-                    .join(".gemini/config/sidecars/ag-memory-gc"),
-            };
-            ensure_dir_secure(&sc_dir, 0o700)?;
-            let sc_file = sc_dir.join("sidecar.json");
-            write_file_atomic_secure(&sc_file, &serde_json::to_vec_pretty(&sc_val)?, 0o600)?;
-            rendered_sidecar = Some(sc_file.display().to_string());
-        }
-    }
+    let rendered_sidecar = if !no_sidecar && target_dir.join("templates/sidecar.json.tmpl").exists()
+    {
+        Some(sync_sidecar_json(layout, target_dir, sidecar_dir)?)
+    } else {
+        None
+    };
 
     Ok(serde_json::json!({
         "installed_to": target_dir.display().to_string(),

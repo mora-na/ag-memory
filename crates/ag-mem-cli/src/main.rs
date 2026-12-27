@@ -1,21 +1,21 @@
 mod admin;
 
 use ag_mem_engine::{
-    evaluate_project_readiness, gc_prune_all, manual_policy_action, op_archive, op_diagnose,
-    op_get_ro, op_inspect_filtered, op_record, op_resolve_conflict, op_tuning, resolve_target,
-    run_gc_gate_with_opts, run_tier0_sweep, search_vault, step_all_projects,
-    step_project_optimizer, RecordRequest, ResolutionFields, SearchOptions,
+    evaluate_project_readiness, gc_prune_all, op_archive, op_diagnose, op_get_ro,
+    op_inspect_filtered, op_record, op_resolve_conflict, op_restore, op_verify, resolve_target,
+    run_gc_gate_with_opts, run_tier0_sweep, search_vault, RecordRequest, ResolutionFields,
+    SearchOptions,
 };
 use ag_mem_hooks::run_hook_cli;
 use ag_mem_mcp::run_mcp_stdio;
 use ag_mem_store::{
-    ensure_data_layout, normalize_scope_branch, OpenProfile, RuntimeStore, TelemetryStore,
-    VaultStore,
+    ensure_data_layout, normalize_scope_branch, write_file_atomic_secure, OpenProfile,
+    RuntimeStore, VaultStore,
 };
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{
-    now_ts, AppError, AppResult, DataLayout, GcTriggerMode, MemoryKind, MemoryLayer, MemoryOrigin,
-    MemoryStatus, ResolutionAction, Scope, GLOBAL_PROJECT_ID, GLOBAL_SLUG,
+    now_ts, AppError, AppResult, DataLayout, GcTriggerMode, MemoryKind, MemoryOrigin, MemoryStatus,
+    ResolutionAction, Scope, GLOBAL_PROJECT_ID, GLOBAL_SLUG,
 };
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ use std::str::FromStr;
 #[command(
     name = "ag-memory",
     version,
-    about = "ag-memory v8.0.0 (Schema v8) — offline, zero-ML, 3-plane STRICT SQLite project & global memory engine with self-diagnostics and bounded auto-tuning"
+    about = "ag-memory v9.0.0 (Schema v9) — offline, zero-ML, 3-Zone Index Map SQLite project & global memory engine with lexical code anchors, quality/scope gates, and Dreaming"
 )]
 struct Cli {
     /// Override data directory (precedence: --data-dir > AG_MEMORY_DIR > $XDG_DATA_HOME/ag-memory > ~/.local/share/ag-memory)
@@ -58,7 +58,7 @@ enum SynonymsCmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Show parsed config.toml, explicit v2 sparse overrides, and optional effective merged config
+    /// Show parsed config.toml, explicit v3 sparse overrides, and optional effective merged config
     Show {
         #[arg(long)]
         effective: bool,
@@ -71,12 +71,23 @@ enum ConfigCmd {
     Path,
     /// Strictly validate config.toml syntax, version, and bounds
     Validate,
-    /// Reset config.toml to sparse default v2 template (`config_version = 2`)
+    /// Reset config.toml to sparse default v3 template (`config_version = 3`)
     Reset,
-    /// Update a dotted key in sparse v2 config.toml (automatically compacts v1 without writing defaults)
+    /// Update a dotted key in sparse v3 config.toml (automatically compacts v1/v2 without writing defaults)
     Set { key: String, value: String },
-    /// Remove a dotted override key from sparse v2 config.toml
+    /// Remove a dotted override key from sparse v3 config.toml
     Unset { key: String },
+}
+
+#[derive(Subcommand)]
+enum ProjectCmd {
+    /// Merge memories from a source project vault into a destination project vault
+    Merge { src: String, dst: String },
+    /// Move unqualified project vaults (empty/missing/container dirs) to Trash and unregister
+    PruneUnqualified {
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -85,7 +96,7 @@ enum Commands {
     Hook { mode: String },
     /// Run pure-std cancellable MCP stdio server
     Mcp,
-    /// Periodic GC gate check (coord_leases, unified readiness, drain pending_surfaced, sweep, prune, backup, optimizer, optional spawn)
+    /// Periodic GC gate check (coord_leases, 3-way Dreaming readiness, __global__ sweep, prune, backup, optional spawn)
     GcGate {
         #[arg(long, default_value = "cron")]
         trigger: String,
@@ -107,7 +118,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Show v8 recall funnel, outcome attribution, root causes, GC runs, learned vocab, and tuning diagnostics
+    /// Show v9 diagnostics (zone3_blind_edit_rate, quality_gate_rejects, cold_archived_count, unverified_ttl_count, gc_runs)
     Diagnose {
         #[arg(long)]
         workspace: Option<String>,
@@ -116,29 +127,49 @@ enum Commands {
         #[arg(long, default_value_t = 14)]
         days: i64,
     },
-    /// Inspect or control the bounded dual-lane auto-tuning optimizer
-    Optimize {
-        /// Action: status | run | approve | rollback | freeze | unfreeze | reset
-        action: String,
+    /// Initialize fresh 3-plane SQLite v9 data layout
+    Init,
+    /// Mark a directory as a qualified ag-memory project root (.ag-memory-root)
+    InitProject { dir: Option<PathBuf> },
+    /// Verify a memory's lexical code anchors or refresh unverified_ttl -> ok
+    Verify {
+        memory_id: String,
         #[arg(long)]
         workspace: Option<String>,
         #[arg(long)]
         project_id: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
+        #[arg(long, default_value = "project")]
+        scope: String,
     },
-    /// Initialize fresh 3-plane STRICT SQLite data layout
-    Init,
-    /// Verify storage integrity, FTS parity, config.toml, synonyms.toml, MANIFEST.sha256, mcp_config.json, and optional offline gitleaks audit
+    /// Restore a cold_archived memory back to active and rebuild anchors/FTS
+    Unarchive {
+        memory_id: String,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long, default_value = "project")]
+        scope: String,
+    },
+    /// Project vault governance commands (merge, prune-unqualified)
+    Project {
+        #[command(subcommand)]
+        sub: ProjectCmd,
+    },
+    /// Verify storage integrity, Schema v9, FTS parity, sidecar_sandbox, config v3, synonyms, MANIFEST, mcp_config, and optional gitleaks
     Doctor {
         #[arg(long)]
         fix: bool,
+        #[arg(long)]
+        sync_sidecar: bool,
         #[arg(long)]
         gitleaks: bool,
         #[arg(long)]
         plugin_dir: Option<PathBuf>,
         #[arg(long)]
         source_dir: Option<PathBuf>,
+        #[arg(long)]
+        sidecar_dir: Option<PathBuf>,
     },
     /// Show memory health & alias quality status
     Status {
@@ -601,82 +632,88 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 days,
             )
         }
-        Commands::Optimize {
-            action,
+        Commands::InitProject { dir } => {
+            let target = dir
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let marker = target.join(".ag-memory-root");
+            write_file_atomic_secure(&marker, b"", 0o644)?;
+            Ok(serde_json::json!({
+                "initialized_project_root": target.display().to_string(),
+                "marker": marker.display().to_string(),
+            }))
+        }
+        Commands::Verify {
+            memory_id,
             workspace,
             project_id,
-            dry_run,
+            scope,
         } => {
-            let pid = if workspace.is_some() || project_id.is_some() {
-                Some(
-                    resolve_target(
-                        layout,
-                        workspace.as_deref(),
-                        project_id.as_deref(),
-                        Scope::Project,
-                        false,
-                    )?
-                    .3,
-                )
-            } else {
-                None
-            };
-            let now = now_ts();
-            match action.as_str() {
-                "status" => op_tuning(layout, pid.as_deref()),
-                "run" => {
-                    let rt = RuntimeStore::open_rw(&layout.runtime_db())?;
-                    if let Some(ref p) = pid {
-                        let tel = TelemetryStore::open_rw(&layout.telemetry_db(), 2000)?;
-                        let loaded = layout.load_config_full();
-                        let rep = step_project_optimizer(&rt, &tel, &loaded, p, now, dry_run)?;
-                        Ok(serde_json::to_value(rep)?)
-                    } else if dry_run {
-                        let tel = TelemetryStore::open_rw(&layout.telemetry_db(), 2000)?;
-                        let loaded = layout.load_config_full();
-                        let mut reps = Vec::new();
-                        for proj in rt.list_projects()? {
-                            reps.push(step_project_optimizer(
-                                &rt,
-                                &tel,
-                                &loaded,
-                                &proj.project_id,
-                                now,
-                                true,
-                            )?);
-                        }
-                        Ok(serde_json::json!({ "dry_run": true, "reports": reps }))
-                    } else {
-                        let reps = step_all_projects(layout, &rt, now)?;
-                        Ok(serde_json::json!({ "dry_run": false, "reports": reps }))
-                    }
+            let sc = Scope::from_str(&scope).map_err(AppError::invalid)?;
+            let (_, wctx, vp, pid) = resolve_target(
+                layout,
+                workspace.as_deref(),
+                project_id.as_deref(),
+                sc,
+                false,
+            )?;
+            let root = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
+            let vault = VaultStore::open_rw(&vp)?;
+            let mem = op_verify(&vault, &pid, root, &memory_id)?;
+            Ok(serde_json::json!({
+                "action": "verified",
+                "memory_id": mem.memory.id,
+                "drift_status": mem.state.drift_status.as_str(),
+                "verified_at": mem.state.verified_at,
+            }))
+        }
+        Commands::Unarchive {
+            memory_id,
+            workspace,
+            project_id,
+            scope,
+        } => {
+            let sc = Scope::from_str(&scope).map_err(AppError::invalid)?;
+            let (_, wctx, vp, pid) = resolve_target(
+                layout,
+                workspace.as_deref(),
+                project_id.as_deref(),
+                sc,
+                false,
+            )?;
+            let root = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
+            let vault = VaultStore::open_rw(&vp)?;
+            let mem = op_restore(&vault, &pid, root, &memory_id)?;
+            Ok(serde_json::json!({
+                "action": "unarchived",
+                "memory_id": mem.memory.id,
+                "status": mem.memory.status.as_str(),
+                "drift_status": mem.state.drift_status.as_str(),
+            }))
+        }
+        Commands::Project { sub } => {
+            let cfg = layout.load_config_checked().0;
+            match sub {
+                ProjectCmd::Merge { src, dst } => admin::cmd_project_merge(layout, &src, &dst, &cfg),
+                ProjectCmd::PruneUnqualified { dry_run } => {
+                    admin::cmd_project_prune_unqualified(layout, dry_run)
                 }
-                "approve" | "rollback" | "freeze" | "unfreeze" | "reset" => {
-                    let scope_id = pid.as_deref().ok_or_else(|| {
-                        AppError::invalid(format!(
-                            "optimize {action} requires --workspace or --project-id"
-                        ))
-                    })?;
-                    let rt = RuntimeStore::open_rw(&layout.runtime_db())?;
-                    let pol = manual_policy_action(&rt, scope_id, &action, now)?;
-                    Ok(serde_json::to_value(pol)?)
-                }
-                other => Err(AppError::invalid(format!(
-                    "unknown optimize action '{other}' (expected status|run|approve|rollback|freeze|unfreeze|reset)"
-                ))),
             }
         }
         Commands::Doctor {
             fix,
+            sync_sidecar,
             gitleaks,
             plugin_dir,
             source_dir,
+            sidecar_dir,
         } => admin::cmd_doctor(
             layout,
             fix,
+            sync_sidecar,
             gitleaks,
             plugin_dir.as_deref(),
             source_dir.as_deref(),
+            sidecar_dir.as_deref(),
         ),
         Commands::Status {
             workspace,
@@ -945,7 +982,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
             let req = RecordRequest {
                 scope: sc,
                 kind: k,
-                layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: false,
                 origin: MemoryOrigin::CliHuman,
@@ -961,6 +997,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 confidence: 0.9,
                 supersedes_id: None,
                 scope_branch: Some(norm_sb),
+                ..RecordRequest::default()
             };
             Ok(serde_json::to_value(op_record(
                 &vault, &pid, root, def_branch, &req, &cfg,
@@ -1175,7 +1212,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
             let req = RecordRequest {
                 scope: sc,
                 kind: k,
-                layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: true,
                 origin: MemoryOrigin::CliHuman,
@@ -1191,6 +1227,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 confidence: 1.0,
                 supersedes_id: None,
                 scope_branch: None,
+                ..RecordRequest::default()
             };
             admin::cmd_add_pin(
                 layout,
