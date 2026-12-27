@@ -1,4 +1,5 @@
 use ag_mem_store::{OpenProfile, VaultStore};
+use ag_mem_text::{LearnedVocabSnapshot, MAX_ACTIVE_LEARNED_VOCAB};
 use ag_mem_types::{AppError, AppResult};
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -45,6 +46,8 @@ struct PoolEntry {
     vault: VaultStore,
     dev: u64,
     ino: u64,
+    data_version: i64,
+    learned_vocab: Arc<LearnedVocabSnapshot>,
     last_used: u64,
 }
 
@@ -95,7 +98,7 @@ impl VaultRoPool {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = g.entries.remove(&key) {
                 if entry.dev == dev && entry.ino == ino {
-                    Some(entry.vault)
+                    Some((entry.vault, entry.data_version, entry.learned_vocab))
                 } else {
                     drop(entry);
                     None
@@ -105,10 +108,28 @@ impl VaultRoPool {
             }
         };
 
-        let vault = match cached {
-            Some(v) => v,
+        let (vault, data_version, learned_vocab) = match cached {
+            Some((v, prev_dv, prev_vocab)) => {
+                let cur_dv = v.data_version().unwrap_or(prev_dv);
+                if cur_dv != prev_dv {
+                    let vocab = v
+                        .list_active_learned_vocab(MAX_ACTIVE_LEARNED_VOCAB)
+                        .map(|entries| Arc::new(LearnedVocabSnapshot::from_entries(&entries)))
+                        .unwrap_or(prev_vocab);
+                    (v, cur_dv, vocab)
+                } else {
+                    (v, prev_dv, prev_vocab)
+                }
+            }
             None => match VaultStore::open_with_profile_ro(path, OpenProfile::McpRo)? {
-                Some(v) => v,
+                Some(v) => {
+                    let cur_dv = v.data_version().unwrap_or(0);
+                    let vocab = v
+                        .list_active_learned_vocab(MAX_ACTIVE_LEARNED_VOCAB)
+                        .map(|entries| Arc::new(LearnedVocabSnapshot::from_entries(&entries)))
+                        .unwrap_or_else(|_| Arc::new(LearnedVocabSnapshot::default()));
+                    (v, cur_dv, vocab)
+                }
                 None => return Ok(None),
             },
         };
@@ -118,6 +139,8 @@ impl VaultRoPool {
             path: key,
             dev,
             ino,
+            data_version,
+            learned_vocab,
             vault: Some(vault),
             drop_on_return: false,
         }))
@@ -133,6 +156,8 @@ pub struct PooledVault {
     path: PathBuf,
     dev: u64,
     ino: u64,
+    data_version: i64,
+    learned_vocab: Arc<LearnedVocabSnapshot>,
     vault: Option<VaultStore>,
     drop_on_return: bool,
 }
@@ -140,6 +165,10 @@ pub struct PooledVault {
 impl PooledVault {
     pub fn mark_drop(&mut self) {
         self.drop_on_return = true;
+    }
+
+    pub fn learned_vocab(&self) -> &Arc<LearnedVocabSnapshot> {
+        &self.learned_vocab
     }
 }
 
@@ -177,6 +206,8 @@ impl Drop for PooledVault {
                 vault,
                 dev: self.dev,
                 ino: self.ino,
+                data_version: self.data_version,
+                learned_vocab: self.learned_vocab.clone(),
                 last_used: tick,
             },
         );

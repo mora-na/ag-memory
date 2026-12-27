@@ -5,10 +5,12 @@ use ag_mem_engine::{
     pick_due_project_for_gc, resolve_target, run_tier0_sweep, AliasPatch, CommitUpsertItem,
     LowRiskMerge, PreparedBatch, RecordRequest, ResolutionFields, UpdatePatch,
 };
-use ag_mem_store::{normalize_scope_branch, OpenProfile, RuntimeStore, VaultStore};
+use ag_mem_store::{
+    normalize_scope_branch, OpenProfile, RuntimeStore, TelemetryStore, VaultStore,
+};
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, FeedbackVerdict, MemoryKind, MemoryLayer, MemoryStatus,
-    ResolutionAction, Scope,
+    now_ts, AppError, AppResult, Config, FeedbackVerdict, MemoryKind, MemoryLayer, MemoryOrigin,
+    MemoryStatus, RecallOutcomeRecord, ResolutionAction, Scope,
 };
 use serde_json::{json, Value};
 use std::str::FromStr;
@@ -62,6 +64,7 @@ pub(super) fn tool_record(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
         layer,
         status,
         pinned: false, // MCP NEVER sets pinned=1!
+        origin: MemoryOrigin::McpAgent,
         title: args
             .get("title")
             .and_then(Value::as_str)
@@ -180,6 +183,26 @@ pub(super) fn tool_mutate(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             )
             .map_err(AppError::invalid)?;
             op_feedback(&vault, &pid, mid, verdict)?;
+            let outcome_type = match verdict {
+                FeedbackVerdict::Useful => "feedback_useful",
+                FeedbackVerdict::Irrelevant => "feedback_irrelevant",
+                FeedbackVerdict::Outdated => "feedback_outdated",
+            };
+            let now = now_ts();
+            let trace_id = find_last_trace_for_memory(ctx, &pid, mid, now);
+            ctx.telemetry.log_recall_outcome(&RecallOutcomeRecord {
+                ts: now,
+                trace_id,
+                project_id: pid.clone(),
+                memory_id: mid.to_string(),
+                conv_hash: String::new(),
+                outcome_type: outcome_type.to_string(),
+                root_cause: "none".to_string(),
+                latency_to_outcome_sec: 0,
+                weight: 1.0,
+                details_json: "{}".to_string(),
+                ..RecallOutcomeRecord::default()
+            });
             Ok(json!({ "action": "feedback_recorded", "memory_id": mid, "verdict": verdict }))
         }
         "resolve_conflict" => {
@@ -375,4 +398,21 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
         }
         other => Err(AppError::invalid(format!("unknown gc_ops action: {other}"))),
     }
+}
+
+fn find_last_trace_for_memory(ctx: &McpContext, project_id: &str, memory_id: &str, now: i64) -> String {
+    let Ok(Some(tel)) = TelemetryStore::open_ro(&ctx.layout.telemetry_db()) else {
+        return String::new();
+    };
+    let Ok(traces) = tel.query_recent_hook_traces(Some(project_id), now - 1800, 64) else {
+        return String::new();
+    };
+    for tr in traces {
+        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&tr.injected_ids_json) {
+            if ids.iter().any(|id| id == memory_id) {
+                return tr.trace_id;
+            }
+        }
+    }
+    String::new()
 }

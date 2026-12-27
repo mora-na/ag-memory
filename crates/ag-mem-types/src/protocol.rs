@@ -77,19 +77,23 @@ impl HookPayload {
     }
 
     pub fn workspace_list(&self) -> Vec<String> {
+        const MAX_ROOTS: usize = 6;
         let mut out = Vec::new();
+        if let Some(cwd) = &self.cwd {
+            let t = cwd.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
         if let Some(wss) = &self.workspace_paths {
-            for w in wss.iter().take(3) {
+            for w in wss {
                 let t = w.trim();
                 if !t.is_empty() && !out.iter().any(|x| x == t) {
                     out.push(t.to_string());
+                    if out.len() >= MAX_ROOTS {
+                        break;
+                    }
                 }
-            }
-        }
-        if let Some(cwd) = &self.cwd {
-            let t = cwd.trim();
-            if !t.is_empty() && !out.iter().any(|x| x == t) && out.len() < 3 {
-                out.push(t.to_string());
             }
         }
         out

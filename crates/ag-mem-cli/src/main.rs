@@ -1,19 +1,21 @@
 mod admin;
 
 use ag_mem_engine::{
-    gc_prune_all, op_archive, op_get_ro, op_inspect_filtered, op_record, op_resolve_conflict,
-    resolve_target, run_gc_gate, run_tier0_sweep, search_vault, RecordRequest, ResolutionFields,
-    SearchOptions,
+    evaluate_project_readiness, gc_prune_all, manual_policy_action, op_archive, op_diagnose,
+    op_get_ro, op_inspect_filtered, op_record, op_resolve_conflict, op_tuning, resolve_target,
+    run_gc_gate_with_opts, run_tier0_sweep, search_vault, step_all_projects,
+    step_project_optimizer, RecordRequest, ResolutionFields, SearchOptions,
 };
 use ag_mem_hooks::run_hook_cli;
 use ag_mem_mcp::run_mcp_stdio;
 use ag_mem_store::{
-    ensure_data_layout, normalize_scope_branch, OpenProfile, RuntimeStore, VaultStore,
+    ensure_data_layout, normalize_scope_branch, OpenProfile, RuntimeStore, TelemetryStore,
+    VaultStore,
 };
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{
-    now_ts, AppError, AppResult, DataLayout, MemoryKind, MemoryLayer, MemoryStatus,
-    ResolutionAction, Scope, GLOBAL_PROJECT_ID, GLOBAL_SLUG,
+    now_ts, AppError, AppResult, DataLayout, GcTriggerMode, MemoryKind, MemoryLayer, MemoryOrigin,
+    MemoryStatus, ResolutionAction, Scope, GLOBAL_PROJECT_ID, GLOBAL_SLUG,
 };
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -23,7 +25,7 @@ use std::str::FromStr;
 #[command(
     name = "ag-memory",
     version,
-    about = "ag-memory v7.0.0 (Schema v7) — offline, zero-ML, 3-plane STRICT SQLite project & global memory engine"
+    about = "ag-memory v8.0.0 (Schema v8) — offline, zero-ML, 3-plane STRICT SQLite project & global memory engine with self-diagnostics and bounded auto-tuning"
 )]
 struct Cli {
     /// Override data directory (precedence: --data-dir > AG_MEMORY_DIR > $XDG_DATA_HOME/ag-memory > ~/.local/share/ag-memory)
@@ -56,16 +58,25 @@ enum SynonymsCmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Show parsed config.toml and any fallback warnings
-    Show,
+    /// Show parsed config.toml, explicit v2 sparse overrides, and optional effective merged config
+    Show {
+        #[arg(long)]
+        effective: bool,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        project_id: Option<String>,
+    },
     /// Show resolved config.toml path
     Path,
     /// Strictly validate config.toml syntax, version, and bounds
     Validate,
-    /// Reset config.toml to default v1 template
+    /// Reset config.toml to sparse default v2 template (`config_version = 2`)
     Reset,
-    /// Update a dotted key in config.toml after validating the resulting config
+    /// Update a dotted key in sparse v2 config.toml (automatically compacts v1 without writing defaults)
     Set { key: String, value: String },
+    /// Remove a dotted override key from sparse v2 config.toml
+    Unset { key: String },
 }
 
 #[derive(Subcommand)]
@@ -74,10 +85,47 @@ enum Commands {
     Hook { mode: String },
     /// Run pure-std cancellable MCP stdio server
     Mcp,
-    /// Periodic GC gate check (coord_leases, dual-watermark, 24h prune, 72h backup, optional spawn)
+    /// Periodic GC gate check (coord_leases, unified readiness, drain pending_surfaced, sweep, prune, backup, optimizer, optional spawn)
     GcGate {
+        #[arg(long, default_value = "cron")]
+        trigger: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        project_id: Option<String>,
         #[arg(last = true)]
         spawn_cmd: Vec<String>,
+    },
+    /// Manually evaluate readiness or trigger GC for a project
+    GcNow {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show v8 recall funnel, outcome attribution, root causes, GC runs, learned vocab, and tuning diagnostics
+    Diagnose {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long, default_value_t = 14)]
+        days: i64,
+    },
+    /// Inspect or control the bounded dual-lane auto-tuning optimizer
+    Optimize {
+        /// Action: status | run | approve | rollback | freeze | unfreeze | reset
+        action: String,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Initialize fresh 3-plane STRICT SQLite data layout
     Init,
@@ -331,6 +379,8 @@ enum Commands {
     Backup {
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long)]
+        include_telemetry: bool,
     },
     /// Safely restore vaults from a backup directory (swaps existing files to Trash via move_to_trash)
     Restore {
@@ -426,9 +476,195 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 "schema_version": ag_mem_types::SCHEMA_VERSION,
             }))
         }
-        Commands::GcGate { spawn_cmd } => {
+        Commands::GcGate {
+            trigger,
+            force,
+            project_id,
+            spawn_cmd,
+        } => {
             let cfg = layout.load_config_strict()?;
-            run_gc_gate(layout, &cfg, &spawn_cmd)
+            let mode = match trigger.as_str() {
+                "manual" => GcTriggerMode::Manual,
+                "cron" => GcTriggerMode::Cron,
+                other => {
+                    return Err(AppError::invalid(format!(
+                        "invalid --trigger '{other}' (expected cron|manual)"
+                    )));
+                }
+            };
+            run_gc_gate_with_opts(layout, &cfg, &spawn_cmd, mode, force, project_id.as_deref())
+        }
+        Commands::GcNow {
+            workspace,
+            project_id,
+            force,
+            dry_run,
+        } => {
+            let cfg = layout.load_config_strict()?;
+            let target_pid = if workspace.is_some() || project_id.is_some() {
+                let (_, _, vp, pid) = resolve_target(
+                    layout,
+                    workspace.as_deref(),
+                    project_id.as_deref(),
+                    Scope::Project,
+                    false,
+                )?;
+                if dry_run {
+                    let Some(v) = VaultStore::open_ro(&vp)? else {
+                        return Ok(serde_json::json!({
+                            "dry_run": true,
+                            "project_id": pid,
+                            "ready": false,
+                            "skip_reason_code": "vault_missing",
+                        }));
+                    };
+                    let slug = RuntimeStore::open_ro(&layout.runtime_db())?
+                        .and_then(|r| r.get_project_by_id(&pid).ok().flatten())
+                        .map(|p| p.slug)
+                        .unwrap_or_default();
+                    let (rdy, _) = evaluate_project_readiness(
+                        &v,
+                        &pid,
+                        &slug,
+                        &cfg,
+                        GcTriggerMode::Manual,
+                        force,
+                        now_ts(),
+                    )?;
+                    return Ok(serde_json::json!({
+                        "dry_run": true,
+                        "readiness": rdy,
+                    }));
+                }
+                Some(pid)
+            } else {
+                if dry_run {
+                    let mut rows = Vec::new();
+                    if let Some(rt) = RuntimeStore::open_ro(&layout.runtime_db())? {
+                        for p in rt.list_projects()? {
+                            let vp = layout.vaults_dir().join(&p.vault_file);
+                            if let Some(v) = VaultStore::open_ro(&vp)? {
+                                let (rdy, _) = evaluate_project_readiness(
+                                    &v,
+                                    &p.project_id,
+                                    &p.slug,
+                                    &cfg,
+                                    GcTriggerMode::Manual,
+                                    force,
+                                    now_ts(),
+                                )?;
+                                rows.push(rdy);
+                            }
+                        }
+                    }
+                    return Ok(serde_json::json!({
+                        "dry_run": true,
+                        "projects": rows,
+                    }));
+                }
+                None
+            };
+            run_gc_gate_with_opts(
+                layout,
+                &cfg,
+                &[],
+                GcTriggerMode::Manual,
+                force,
+                target_pid.as_deref(),
+            )
+        }
+        Commands::Diagnose {
+            workspace,
+            project_id,
+            days,
+        } => {
+            let cfg = layout.load_config_checked().0;
+            let pid = if workspace.is_some() || project_id.is_some() {
+                Some(
+                    resolve_target(
+                        layout,
+                        workspace.as_deref(),
+                        project_id.as_deref(),
+                        Scope::Project,
+                        false,
+                    )?
+                    .3,
+                )
+            } else {
+                None
+            };
+            op_diagnose(
+                layout,
+                &cfg,
+                pid.as_deref(),
+                &ag_mem_store::WorkspacePolicy::Unrestricted,
+                days,
+            )
+        }
+        Commands::Optimize {
+            action,
+            workspace,
+            project_id,
+            dry_run,
+        } => {
+            let pid = if workspace.is_some() || project_id.is_some() {
+                Some(
+                    resolve_target(
+                        layout,
+                        workspace.as_deref(),
+                        project_id.as_deref(),
+                        Scope::Project,
+                        false,
+                    )?
+                    .3,
+                )
+            } else {
+                None
+            };
+            let now = now_ts();
+            match action.as_str() {
+                "status" => op_tuning(layout, pid.as_deref()),
+                "run" => {
+                    let rt = RuntimeStore::open_rw(&layout.runtime_db())?;
+                    if let Some(ref p) = pid {
+                        let tel = TelemetryStore::open_rw(&layout.telemetry_db(), 2000)?;
+                        let loaded = layout.load_config_full();
+                        let rep = step_project_optimizer(&rt, &tel, &loaded, p, now, dry_run)?;
+                        Ok(serde_json::to_value(rep)?)
+                    } else if dry_run {
+                        let tel = TelemetryStore::open_rw(&layout.telemetry_db(), 2000)?;
+                        let loaded = layout.load_config_full();
+                        let mut reps = Vec::new();
+                        for proj in rt.list_projects()? {
+                            reps.push(step_project_optimizer(
+                                &rt,
+                                &tel,
+                                &loaded,
+                                &proj.project_id,
+                                now,
+                                true,
+                            )?);
+                        }
+                        Ok(serde_json::json!({ "dry_run": true, "reports": reps }))
+                    } else {
+                        let reps = step_all_projects(layout, &rt, now)?;
+                        Ok(serde_json::json!({ "dry_run": false, "reports": reps }))
+                    }
+                }
+                "approve" | "rollback" | "freeze" | "unfreeze" | "reset" => {
+                    let scope_id = pid.as_deref().ok_or_else(|| {
+                        AppError::invalid(format!(
+                            "optimize {action} requires --workspace or --project-id"
+                        ))
+                    })?;
+                    let rt = RuntimeStore::open_rw(&layout.runtime_db())?;
+                    let pol = manual_policy_action(&rt, scope_id, &action, now)?;
+                    Ok(serde_json::to_value(pol)?)
+                }
+                other => Err(AppError::invalid(format!(
+                    "unknown optimize action '{other}' (expected status|run|approve|rollback|freeze|unfreeze|reset)"
+                ))),
+            }
         }
         Commands::Doctor {
             fix,
@@ -712,6 +948,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: false,
+                origin: MemoryOrigin::CliHuman,
                 title,
                 summary,
                 why_context: why,
@@ -871,11 +1108,20 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
         }
         Commands::Config { sub } => {
             let action = match sub {
-                ConfigCmd::Show => admin::ConfigAction::Show,
+                ConfigCmd::Show {
+                    effective,
+                    workspace,
+                    project_id,
+                } => admin::ConfigAction::Show {
+                    effective,
+                    workspace,
+                    project_id,
+                },
                 ConfigCmd::Path => admin::ConfigAction::Path,
                 ConfigCmd::Validate => admin::ConfigAction::Validate,
                 ConfigCmd::Reset => admin::ConfigAction::Reset,
                 ConfigCmd::Set { key, value } => admin::ConfigAction::Set { key, value },
+                ConfigCmd::Unset { key } => admin::ConfigAction::Unset { key },
             };
             admin::cmd_config(layout, action)
         }
@@ -932,6 +1178,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: true,
+                origin: MemoryOrigin::CliHuman,
                 title,
                 summary,
                 why_context: why,
@@ -1004,7 +1251,10 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 &ag_mem_store::WorkspacePolicy::Unrestricted,
             )
         }
-        Commands::Backup { out } => admin::cmd_backup(layout, out.as_deref()),
+        Commands::Backup {
+            out,
+            include_telemetry,
+        } => admin::cmd_backup(layout, out.as_deref(), include_telemetry),
         Commands::Restore {
             backup_dir,
             dry_run,

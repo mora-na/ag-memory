@@ -726,6 +726,20 @@ fn classify_single(
             Some("list" | "doc" | "env") => None,
             _ => Some("build"),
         },
+        "just" | "mise" | "nx" | "turbo" | "bazel" | "dotnet" | "mix" => {
+            let joined = args.join(" ").to_ascii_lowercase();
+            if matches!(sub, Some("test" | "check")) || joined.contains(" test") {
+                Some("test")
+            } else if matches!(sub, Some("lint" | "fmt" | "format" | "typecheck")) {
+                Some("lint")
+            } else if matches!(sub, Some("install" | "restore" | "deps")) {
+                Some("pkg_install")
+            } else if matches!(sub, Some("list" | "ls" | "tasks" | "query")) && !has_redir {
+                None
+            } else {
+                Some("build")
+            }
+        }
         "ruff" | "eslint" | "prettier" | "tsc" | "vue-tsc" | "shellcheck" | "shfmt" | "mypy"
         | "pyright" | "biome" => Some("lint"),
         "pip" | "pip3" | "uv" | "brew" | "poetry" => match sub {

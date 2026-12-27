@@ -1,7 +1,7 @@
 use super::{map_sqlite_err, VaultStore};
 use ag_mem_types::{
     sha256_hex, AppError, AppResult, DriftStatus, ErrorCode, MemoryFull, MemoryKind, MemoryLayer,
-    MemoryRecord, MemoryStateRecord, MemoryStatus, Scope,
+    MemoryOrigin, MemoryRecord, MemoryStateRecord, MemoryStatus, Scope,
 };
 use rusqlite::{params, OptionalExtension};
 use std::str::FromStr;
@@ -16,6 +16,7 @@ pub struct NewMemoryInput {
     pub layer: MemoryLayer,
     pub status: MemoryStatus,
     pub pinned: bool,
+    pub origin: MemoryOrigin,
     pub title: String,
     pub summary: String,
     pub why_context: String,
@@ -69,15 +70,15 @@ impl VaultStore {
             v.conn()
                 .execute(
                     "INSERT INTO memories(
-                        id, project_id, scope, scope_branch, kind, layer, status, pinned,
+                        id, project_id, scope, scope_branch, kind, layer, status, pinned, origin,
                         title, summary, why_context, body, search_aliases,
                         paths_json, symbols_json, tags_json, importance, confidence,
                         supersedes_id, content_hash, created_at, updated_at
                     ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                        ?9, ?10, ?11, ?12, ?13,
-                        ?14, ?15, ?16, ?17, ?18,
-                        ?19, ?20, ?21, ?21
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                        ?10, ?11, ?12, ?13, ?14,
+                        ?15, ?16, ?17, ?18, ?19,
+                        ?20, ?21, ?22, ?22
                     )",
                     params![
                         id,
@@ -88,6 +89,7 @@ impl VaultStore {
                         input.layer.as_str(),
                         input.status.as_str(),
                         if input.pinned { 1i64 } else { 0i64 },
+                        input.origin.as_str(),
                         input.title,
                         input.summary,
                         input.why_context,
@@ -243,7 +245,8 @@ SELECT
     m.supersedes_id, m.content_hash, m.created_at, m.updated_at,
     s.drift_status, s.drifted_since, s.verified_at, s.verified_binding,
     s.hit_count, s.surfaced_count, s.useful_count, s.dismissed_count, s.implicit_adopt_count,
-    s.last_hit_at, s.last_surfaced_at, s.last_feedback_at, s.pin_proposed_at, s.pin_proposal_reason
+    s.last_hit_at, s.last_surfaced_at, s.last_feedback_at, s.pin_proposed_at, s.pin_proposal_reason,
+    m.origin
 FROM memories m
 JOIN memory_state s ON s.memory_id = m.id
 ";
@@ -257,6 +260,7 @@ pub fn row_to_memory_full(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryFull>
     let symbols_json: String = r.get(15)?;
     let tags_json: String = r.get(16)?;
     let drift_s: String = r.get(23)?;
+    let origin_s: String = r.get(37)?;
 
     let id: String = r.get(1)?;
     let memory = MemoryRecord {
@@ -269,6 +273,7 @@ pub fn row_to_memory_full(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryFull>
         layer: MemoryLayer::from_str(&layer_s).unwrap_or(MemoryLayer::L2Semantic),
         status: MemoryStatus::from_str(&status_s).unwrap_or(MemoryStatus::Active),
         pinned: r.get::<_, i64>(8)? != 0,
+        origin: MemoryOrigin::from_str(&origin_s).unwrap_or(MemoryOrigin::McpAgent),
         title: r.get(9)?,
         summary: r.get(10)?,
         why_context: r.get(11)?,

@@ -117,11 +117,19 @@ pub fn apply_common_pragmas(
 
         let mut wal_err = None;
         for attempt in 0..25usize {
-            match conn.execute_batch(
+            let need_wal = conn
+                .query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0))
+                .map(|m| !m.eq_ignore_ascii_case("wal"))
+                .unwrap_or(true);
+            let sql = if need_wal {
                 "PRAGMA journal_mode = WAL;\n\
                  PRAGMA synchronous = NORMAL;\n\
-                 PRAGMA journal_size_limit = 8388608;",
-            ) {
+                 PRAGMA journal_size_limit = 8388608;"
+            } else {
+                "PRAGMA synchronous = NORMAL;\n\
+                 PRAGMA journal_size_limit = 8388608;"
+            };
+            match conn.execute_batch(sql) {
                 Ok(()) => {
                     wal_err = None;
                     break;
@@ -154,110 +162,6 @@ pub fn apply_common_pragmas(
     Ok(())
 }
 
-pub const VAULT_MEMORIES_TABLE_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS memories (
-    doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    id TEXT NOT NULL UNIQUE,
-    project_id TEXT NOT NULL,
-    scope TEXT NOT NULL CHECK (scope IN ('project', 'global')),
-    scope_branch TEXT NOT NULL DEFAULT '*',
-    kind TEXT NOT NULL CHECK (kind IN ('decision', 'gotcha', 'architecture', 'convention', 'runbook', 'episode')),
-    layer TEXT NOT NULL CHECK (layer IN ('L1_EPISODIC', 'L2_SEMANTIC')),
-    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'superseded', 'conflict')),
-    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
-    title TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    why_context TEXT NOT NULL DEFAULT '',
-    body TEXT NOT NULL DEFAULT '',
-    search_aliases TEXT NOT NULL DEFAULT '',
-    paths_json TEXT NOT NULL DEFAULT '[]',
-    symbols_json TEXT NOT NULL DEFAULT '[]',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    importance INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
-    confidence REAL NOT NULL DEFAULT 0.8,
-    supersedes_id TEXT REFERENCES memories(id) ON DELETE RESTRICT,
-    content_hash TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-) STRICT;
-"#;
-
-pub const VAULT_MEMORIES_INDEXES_AND_TRIGGERS_DDL: &str = r#"
-CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_active_hash
-    ON memories(project_id, scope_branch, content_hash)
-    WHERE status = 'active';
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_conflict_dedup
-    ON memories(project_id, supersedes_id, content_hash)
-    WHERE status = 'conflict' AND supersedes_id IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS idx_mem_proj_status
-    ON memories(project_id, status, pinned, updated_at DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_mem_no_self_sup_i
-BEFORE INSERT ON memories
-WHEN NEW.supersedes_id IS NOT NULL AND NEW.supersedes_id = NEW.id
-BEGIN
-    SELECT RAISE(ABORT, 'SELF_SUPERSEDE: memory cannot supersede itself');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_mem_no_self_sup_u
-BEFORE UPDATE OF supersedes_id ON memories
-WHEN NEW.supersedes_id IS NOT NULL AND NEW.supersedes_id = NEW.id
-BEGIN
-    SELECT RAISE(ABORT, 'SELF_SUPERSEDE: memory cannot supersede itself');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_msi_guard_active_i
-BEFORE INSERT ON memory_search_index
-WHEN NOT EXISTS (SELECT 1 FROM memories WHERE doc_id = NEW.doc_id AND status = 'active')
-BEGIN
-    SELECT RAISE(ABORT, 'INDEX_INTEGRITY_ERROR: non-active memory cannot be indexed');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_msi_guard_active_u
-BEFORE UPDATE ON memory_search_index
-WHEN NOT EXISTS (SELECT 1 FROM memories WHERE doc_id = NEW.doc_id AND status = 'active')
-BEGIN
-    SELECT RAISE(ABORT, 'INDEX_INTEGRITY_ERROR: non-active memory cannot be indexed');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_mem_pin_bi
-BEFORE INSERT ON memories
-WHEN NEW.pinned = 1 AND ag_pin_admin_ok() = 0
-BEGIN
-    SELECT RAISE(ABORT, 'PIN_IMMUTABLE: inserting pinned=1 requires verified human CLI');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_mem_pin_bu
-BEFORE UPDATE ON memories
-WHEN (OLD.pinned = 1 OR NEW.pinned = 1) AND ag_pin_admin_ok() = 0
-BEGIN
-    SELECT RAISE(ABORT, 'PIN_IMMUTABLE: pinned memory is immutable outside human CLI');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_mem_pin_bd
-BEFORE DELETE ON memories
-WHEN OLD.pinned = 1 AND ag_pin_admin_ok() = 0
-BEGIN
-    SELECT RAISE(ABORT, 'PIN_IMMUTABLE: cannot delete pinned memory outside human CLI');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_mem_state_ai
-AFTER INSERT ON memories
-BEGIN
-    INSERT INTO memory_state(memory_id, verified_at)
-    VALUES (NEW.id, NEW.created_at);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_mem_status_clean_idx
-AFTER UPDATE OF status ON memories
-WHEN NEW.status != 'active'
-BEGIN
-    DELETE FROM memory_search_index WHERE doc_id = OLD.doc_id;
-END;
-"#;
-
 pub const VAULT_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS vault_meta (
     key TEXT PRIMARY KEY,
@@ -274,6 +178,7 @@ CREATE TABLE IF NOT EXISTS memories (
     layer TEXT NOT NULL CHECK (layer IN ('L1_EPISODIC', 'L2_SEMANTIC')),
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'superseded', 'conflict')),
     pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    origin TEXT NOT NULL DEFAULT 'mcp_agent' CHECK (origin IN ('cli_human', 'mcp_agent', 'gc_flash', 'gc_pro', 'import')),
     title TEXT NOT NULL,
     summary TEXT NOT NULL,
     why_context TEXT NOT NULL DEFAULT '',
@@ -517,6 +422,24 @@ CREATE TABLE IF NOT EXISTS wal_idempotency (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_wal_idem_exp ON wal_idempotency(expires_at);
+
+CREATE TABLE IF NOT EXISTS vault_learned_vocab (
+    term TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('cjk_compound', 'cooccur_alias')),
+    fts_atoms_json TEXT NOT NULL DEFAULT '[]',
+    target_clauses_json TEXT NOT NULL DEFAULT '[]',
+    support_count INTEGER NOT NULL DEFAULT 1 CHECK (support_count >= 1),
+    positive_hits INTEGER NOT NULL DEFAULT 0 CHECK (positive_hits >= 0),
+    negative_hits INTEGER NOT NULL DEFAULT 0 CHECK (negative_hits >= 0),
+    precision_ema REAL NOT NULL DEFAULT 0.70 CHECK (precision_ema >= 0.0 AND precision_ema <= 1.0),
+    source TEXT NOT NULL DEFAULT 'corpus_pmi' CHECK (source IN ('corpus_pmi', 'alias_cooccur', 'rescue_click')),
+    status TEXT NOT NULL DEFAULT 'candidate' CHECK (status IN ('candidate', 'active', 'demoted')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_vault_learned_vocab_status
+    ON vault_learned_vocab(status, precision_ema DESC, support_count DESC);
 "#;
 
 pub const RUNTIME_DDL: &str = r#"
@@ -562,6 +485,9 @@ CREATE TABLE IF NOT EXISTS session_seen (
     surfaced_ids_json TEXT NOT NULL DEFAULT '[]',
     adopted_ids_json TEXT NOT NULL DEFAULT '[]',
     last_surfaced_at INTEGER NOT NULL DEFAULT 0,
+    next_surfaced_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_surfaced_seq >= 1),
+    pending_surfaced_json TEXT NOT NULL DEFAULT '[]',
+    last_recall_trace_id TEXT NOT NULL DEFAULT '',
     user_why TEXT NOT NULL DEFAULT '',
     user_why_seq INTEGER NOT NULL DEFAULT 0,
     flushed_why_seq INTEGER NOT NULL DEFAULT 0,
@@ -604,18 +530,50 @@ CREATE TABLE IF NOT EXISTS coord_leases (
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS gc_state (
-    project_id TEXT PRIMARY KEY,
+    project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
     last_gc_at INTEGER NOT NULL DEFAULT 0,
-    last_backup_at INTEGER NOT NULL DEFAULT 0,
-    last_prune_at INTEGER NOT NULL DEFAULT 0,
-    fail_count INTEGER NOT NULL DEFAULT 0,
+    last_sweep_at INTEGER NOT NULL DEFAULT 0,
+    last_sweep_outcome TEXT NOT NULL DEFAULT '',
+    fail_count INTEGER NOT NULL DEFAULT 0 CHECK (fail_count >= 0),
     next_retry_at INTEGER NOT NULL DEFAULT 0,
     last_outcome TEXT NOT NULL DEFAULT '',
-    dispatch_state TEXT NOT NULL DEFAULT 'idle' CHECK (dispatch_state IN ('idle', 'dispatched', 'timeout_reclaimed', 'spawn_failed')),
+    dispatch_state TEXT NOT NULL DEFAULT 'idle'
+        CHECK (dispatch_state IN ('idle', 'dispatched', 'timeout_reclaimed', 'spawn_failed')),
     dispatch_conv_id TEXT NOT NULL DEFAULT '',
     dispatched_at INTEGER NOT NULL DEFAULT 0,
     dispatch_pending_before INTEGER NOT NULL DEFAULT 0,
     dispatch_committed_before INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_gc_state_dispatch
+    ON gc_state(dispatch_state, dispatched_at);
+
+CREATE TABLE IF NOT EXISTS tuning_policies (
+    scope_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'observing'
+        CHECK (state IN ('observing', 'proposing', 'replaying', 'canary', 'promoted', 'rolled_back', 'frozen')),
+    active_lane TEXT NOT NULL DEFAULT 'none'
+        CHECK (active_lane IN ('none', 'recall_canary', 'gc_window')),
+    active_version INTEGER NOT NULL DEFAULT 0 CHECK (active_version >= 0),
+    active_params_json TEXT NOT NULL DEFAULT '{}',
+    candidate_version INTEGER NOT NULL DEFAULT 0 CHECK (candidate_version >= 0),
+    candidate_key TEXT NOT NULL DEFAULT '',
+    candidate_params_json TEXT NOT NULL DEFAULT '{}',
+    previous_params_json TEXT NOT NULL DEFAULT '{}',
+    locked_keys_json TEXT NOT NULL DEFAULT '[]',
+    profile_json TEXT NOT NULL DEFAULT '{}',
+    canary_traffic_pct INTEGER NOT NULL DEFAULT 20 CHECK (canary_traffic_pct BETWEEN 5 AND 50),
+    canary_started_at INTEGER NOT NULL DEFAULT 0,
+    canary_traces INTEGER NOT NULL DEFAULT 0 CHECK (canary_traces >= 0),
+    control_traces INTEGER NOT NULL DEFAULT 0 CHECK (control_traces >= 0),
+    baseline_objective REAL NOT NULL DEFAULT 0.0,
+    candidate_objective REAL NOT NULL DEFAULT 0.0,
+    cooldown_until INTEGER NOT NULL DEFAULT 0,
+    rollback_count INTEGER NOT NULL DEFAULT 0 CHECK (rollback_count >= 0),
+    consecutive_rollbacks INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_rollbacks >= 0),
+    last_proposal_reason TEXT NOT NULL DEFAULT '',
+    last_transition_reason TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL
 ) STRICT;
 "#;
@@ -643,6 +601,99 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_comp ON events(component, ts DESC);
+
+CREATE TABLE IF NOT EXISTS recall_traces (
+    trace_id TEXT PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('hook_pre_invocation', 'mcp_search')),
+    project_id TEXT NOT NULL DEFAULT '',
+    slug TEXT NOT NULL DEFAULT '',
+    conv_hash TEXT NOT NULL DEFAULT '',
+    turn_num INTEGER NOT NULL DEFAULT 0,
+    turns_since_last_inject INTEGER NOT NULL DEFAULT -1,
+    topic_jaccard_vs_prev REAL NOT NULL DEFAULT 0.0 CHECK (topic_jaccard_vs_prev >= 0.0 AND topic_jaccard_vs_prev <= 1.0),
+    query_hash TEXT NOT NULL DEFAULT '',
+    query_len_chars INTEGER NOT NULL DEFAULT 0 CHECK (query_len_chars >= 0),
+    cjk_ratio REAL NOT NULL DEFAULT 0.0 CHECK (cjk_ratio >= 0.0 AND cjk_ratio <= 1.0),
+    slot_count INTEGER NOT NULL DEFAULT 0 CHECK (slot_count >= 0),
+    domain_weight_total REAL NOT NULL DEFAULT 0.0 CHECK (domain_weight_total >= 0.0),
+    unmatched_bigram_ratio REAL NOT NULL DEFAULT 0.0 CHECK (unmatched_bigram_ratio >= 0.0 AND unmatched_bigram_ratio <= 1.0),
+    path_hint_count INTEGER NOT NULL DEFAULT 0 CHECK (path_hint_count >= 0),
+    candidate_count INTEGER NOT NULL DEFAULT 0 CHECK (candidate_count >= 0),
+    injected_count INTEGER NOT NULL DEFAULT 0 CHECK (injected_count >= 0),
+    staging_injected_count INTEGER NOT NULL DEFAULT 0 CHECK (staging_injected_count >= 0),
+    top_score REAL NOT NULL DEFAULT 0.0,
+    top_cov REAL NOT NULL DEFAULT 0.0,
+    top_dom_w REAL NOT NULL DEFAULT 0.0,
+    gate_outcome TEXT NOT NULL
+        CHECK (gate_outcome IN (
+            'recalled', 'no_match', 'skipped_cooldown', 'skipped_same_topic',
+            'skipped_max_injections', 'skipped_empty_tokens', 'mcp_hits', 'mcp_empty'
+        )),
+    latency_ms REAL NOT NULL DEFAULT 0.0 CHECK (latency_ms >= 0.0),
+    policy_version INTEGER NOT NULL DEFAULT 0,
+    arm TEXT NOT NULL DEFAULT 'control' CHECK (arm IN ('control', 'canary')),
+    injected_ids_json TEXT NOT NULL DEFAULT '[]',
+    pre_gate_top_json TEXT NOT NULL DEFAULT '[]'
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_rtraces_proj_ts ON recall_traces(project_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_rtraces_conv_ts ON recall_traces(conv_hash, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_rtraces_ts ON recall_traces(ts DESC);
+
+CREATE TABLE IF NOT EXISTS recall_outcomes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    trace_id TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
+    memory_id TEXT NOT NULL,
+    conv_hash TEXT NOT NULL DEFAULT '',
+    outcome_type TEXT NOT NULL
+        CHECK (outcome_type IN (
+            'mcp_get_click', 'implicit_adopt', 'feedback_useful',
+            'feedback_irrelevant', 'feedback_outdated', 'rescue_search'
+        )),
+    root_cause TEXT NOT NULL DEFAULT 'none'
+        CHECK (root_cause IN ('none', 'gate_filtered', 'lexical_or_vocab_gap', 'corpus_missing_or_stale')),
+    latency_to_outcome_sec INTEGER NOT NULL DEFAULT 0 CHECK (latency_to_outcome_sec >= 0),
+    weight REAL NOT NULL DEFAULT 1.0,
+    details_json TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_routcomes_proj_ts ON recall_outcomes(project_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_routcomes_trace ON recall_outcomes(trace_id);
+CREATE INDEX IF NOT EXISTS idx_routcomes_mem_ts ON recall_outcomes(memory_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_routcomes_ts ON recall_outcomes(ts DESC);
+
+CREATE TABLE IF NOT EXISTS gc_runs (
+    run_id TEXT PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    trigger_mode TEXT NOT NULL CHECK (trigger_mode IN ('cron', 'manual')),
+    decision TEXT NOT NULL
+        CHECK (decision IN (
+            'dispatched', 'idle', 'quiescent_deferred', 'backoff_deferred',
+            'already_dispatched', 'busy_lease_held', 'spawn_failed', 'work_due_no_spawn'
+        )),
+    skip_reason_code TEXT NOT NULL DEFAULT '',
+    due_project_id TEXT NOT NULL DEFAULT '',
+    due_slug TEXT NOT NULL DEFAULT '',
+    pending_before INTEGER NOT NULL DEFAULT 0 CHECK (pending_before >= 0),
+    signal_score REAL NOT NULL DEFAULT 0.0 CHECK (signal_score >= 0.0),
+    completed_sessions INTEGER NOT NULL DEFAULT 0 CHECK (completed_sessions >= 0),
+    settled_dispatches INTEGER NOT NULL DEFAULT 0 CHECK (settled_dispatches >= 0),
+    swept_projects INTEGER NOT NULL DEFAULT 0 CHECK (swept_projects >= 0),
+    did_prune INTEGER NOT NULL DEFAULT 0 CHECK (did_prune IN (0, 1)),
+    did_backup INTEGER NOT NULL DEFAULT 0 CHECK (did_backup IN (0, 1)),
+    did_optimize INTEGER NOT NULL DEFAULT 0 CHECK (did_optimize IN (0, 1)),
+    spawned INTEGER NOT NULL DEFAULT 0 CHECK (spawned IN (0, 1)),
+    conversation_id TEXT NOT NULL DEFAULT '',
+    duration_ms REAL NOT NULL DEFAULT 0.0 CHECK (duration_ms >= 0.0),
+    readiness_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT NOT NULL DEFAULT ''
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_gc_runs_ts ON gc_runs(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_gc_runs_proj_ts ON gc_runs(due_project_id, ts DESC);
 "#;
 
 enum SchemaCheck {
@@ -777,23 +828,49 @@ pub fn init_runtime_schema(conn: &Connection) -> AppResult<()> {
 }
 
 pub fn init_telemetry_schema(conn: &Connection) -> AppResult<()> {
+    match check_schema_version_once(conn, "telemetry_meta")? {
+        SchemaCheck::Match => return Ok(()),
+        SchemaCheck::Incompatible(v) => {
+            return Err(AppError::coded(
+                ErrorCode::SchemaMismatch,
+                format!(
+                    "incompatible schema version {v} in telemetry_meta (expected {SCHEMA_VERSION}); run `ag-memory install` or `ag-memory doctor --fix` to migrate"
+                ),
+            ));
+        }
+        SchemaCheck::Uninitialized => {}
+    }
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| map_sqlite_err("init_telemetry_begin", e))?;
     let res = (|| -> AppResult<()> {
+        match check_schema_version_once(conn, "telemetry_meta")? {
+            SchemaCheck::Match => return Ok(()),
+            SchemaCheck::Incompatible(v) => {
+                return Err(AppError::coded(
+                    ErrorCode::SchemaMismatch,
+                    format!(
+                        "incompatible schema version {v} in telemetry_meta (expected {SCHEMA_VERSION})"
+                    ),
+                ));
+            }
+            SchemaCheck::Uninitialized => {}
+        }
         conn.execute_batch(TELEMETRY_DDL)
             .map_err(|e| map_sqlite_err("init_telemetry_ddl", e))?;
         conn.execute(
             "INSERT INTO telemetry_meta(key, value) VALUES ('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+             ON CONFLICT(key) DO NOTHING",
             [SCHEMA_VERSION.to_string()],
         )
         .map_err(|e| map_sqlite_err("init_telemetry_ver", e))?;
         Ok(())
     })();
     match res {
-        Ok(()) => conn
-            .execute_batch("COMMIT;")
-            .map_err(|e| map_sqlite_err("init_telemetry_commit", e)),
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| map_sqlite_err("init_telemetry_commit", e))?;
+            verify_schema_version(conn, "telemetry_meta")
+        }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK;");
             Err(e)
@@ -864,10 +941,9 @@ fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
     found
 }
 
-/// Idempotent SQLite migration for a Vault DB from Schema v6 -> v7.
-/// Rejects schema_version < 6 with `SCHEMA_MISMATCH`.
-/// Bumps `schema_version = 7` and reindexes active memories to refresh purified `idx_core` + tokenizer signatures.
-pub fn migrate_vault_v6_to_v7(path: &Path) -> AppResult<bool> {
+/// Idempotent SQLite migration for a Vault DB from Schema v7 -> v8.
+/// Adds `memories.origin` and `vault_learned_vocab` STRICT table with ZERO FTS rebuild.
+pub fn migrate_vault_v7_to_v8(path: &Path) -> AppResult<bool> {
     if !path.exists() {
         return Ok(false);
     }
@@ -880,12 +956,12 @@ pub fn migrate_vault_v6_to_v7(path: &Path) -> AppResult<bool> {
 
     match check_schema_version_once(&conn, "vault_meta")? {
         SchemaCheck::Match => return Ok(false),
-        SchemaCheck::Incompatible(6) => {}
+        SchemaCheck::Incompatible(7) => {}
         SchemaCheck::Incompatible(other) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
                 format!(
-                    "cannot migrate vault {} from unsupported schema version {other} (expected 6)",
+                    "cannot migrate vault {} from unsupported schema version {other} (expected 7)",
                     path.display()
                 ),
             ));
@@ -899,6 +975,33 @@ pub fn migrate_vault_v6_to_v7(path: &Path) -> AppResult<bool> {
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| map_sqlite_err("mig_vault_begin", e))?;
     let res = (|| -> AppResult<()> {
+        if !has_column(&conn, "memories", "origin") {
+            conn.execute_batch(
+                "ALTER TABLE memories ADD COLUMN origin TEXT NOT NULL DEFAULT 'mcp_agent'
+                 CHECK (origin IN ('cli_human', 'mcp_agent', 'gc_flash', 'gc_pro', 'import'));",
+            )
+            .map_err(|e| map_sqlite_err("mig_vault_origin_col", e))?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vault_learned_vocab (
+                term TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK (kind IN ('cjk_compound', 'cooccur_alias')),
+                fts_atoms_json TEXT NOT NULL DEFAULT '[]',
+                target_clauses_json TEXT NOT NULL DEFAULT '[]',
+                support_count INTEGER NOT NULL DEFAULT 1 CHECK (support_count >= 1),
+                positive_hits INTEGER NOT NULL DEFAULT 0 CHECK (positive_hits >= 0),
+                negative_hits INTEGER NOT NULL DEFAULT 0 CHECK (negative_hits >= 0),
+                precision_ema REAL NOT NULL DEFAULT 0.70 CHECK (precision_ema >= 0.0 AND precision_ema <= 1.0),
+                source TEXT NOT NULL DEFAULT 'corpus_pmi' CHECK (source IN ('corpus_pmi', 'alias_cooccur', 'rescue_click')),
+                status TEXT NOT NULL DEFAULT 'candidate' CHECK (status IN ('candidate', 'active', 'demoted')),
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            ) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_vault_learned_vocab_status
+                ON vault_learned_vocab(status, precision_ema DESC, support_count DESC);",
+        )
+        .map_err(|e| map_sqlite_err("mig_vault_vocab_ddl", e))?;
+
         let fk_violations: i64 = conn
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check;", [], |r| {
                 r.get(0)
@@ -907,7 +1010,7 @@ pub fn migrate_vault_v6_to_v7(path: &Path) -> AppResult<bool> {
         if fk_violations > 0 {
             return Err(AppError::coded(
                 ErrorCode::IndexIntegrityError,
-                format!("v6->v7 vault migration found {fk_violations} foreign key violation(s)"),
+                format!("v7->v8 vault migration found {fk_violations} foreign key violation(s)"),
             ));
         }
         conn.execute(
@@ -928,32 +1031,17 @@ pub fn migrate_vault_v6_to_v7(path: &Path) -> AppResult<bool> {
             return Err(e);
         }
     }
-    drop(conn);
-
-    // Refresh search/dedup indexes with purified `idx_core` and updated tokenizer
-    let v = crate::vault::VaultStore::open_rw(path)?;
-    v.reindex_all()?;
-    let parity = v.check_fts_parity()?;
-    if !parity.fts_parity_ok {
-        return Err(AppError::coded(
-            ErrorCode::IndexIntegrityError,
-            format!(
-                "v6->v7 reindex left FTS parity mismatch on {} (active={}, msi={}, fts={})",
-                path.display(),
-                parity.active_count,
-                parity.msi_count,
-                parity.fts_docsize_count
-            ),
-        ));
-    }
     enforce_file_mode_0600(path);
     Ok(true)
 }
 
-/// Idempotent SQLite migration for `runtime.db` from Schema v6 -> v7.
-/// Adds async GC FSM columns to `gc_state`, adds `pins_checked` and `has_file_edits` to `session_seen`,
-/// repairs stale `isolation_state = 'unknown'` root rows, and bumps `schema_version = 7`.
-pub fn migrate_runtime_v6_to_v7(path: &Path) -> AppResult<bool> {
+/// Idempotent SQLite migration for `runtime.db` from Schema v7 -> v8.
+/// - Adds `next_surfaced_seq`, `pending_surfaced_json`, `last_recall_trace_id` to `session_seen`.
+/// - Moves `__global_gate__`, `__pending_cmd_expire__`, and `maint_notice:*` into `runtime_meta`.
+/// - Rebuilds `gc_state` with `FOREIGN KEY (project_id) REFERENCES projects(project_id) ON DELETE CASCADE`,
+///   absorbing `sweep:<pid>` into `(last_sweep_at, last_sweep_outcome)` and dropping pseudo-keys/orphans.
+/// - Creates `tuning_policies` STRICT table.
+pub fn migrate_runtime_v7_to_v8(path: &Path) -> AppResult<bool> {
     if !path.exists() {
         return Ok(false);
     }
@@ -965,11 +1053,13 @@ pub fn migrate_runtime_v6_to_v7(path: &Path) -> AppResult<bool> {
 
     match check_schema_version_once(&conn, "runtime_meta")? {
         SchemaCheck::Match => return Ok(false),
-        SchemaCheck::Incompatible(6) => {}
+        SchemaCheck::Incompatible(7) => {}
         SchemaCheck::Incompatible(other) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
-                format!("cannot migrate runtime.db from unsupported schema version {other} (expected 6)"),
+                format!(
+                    "cannot migrate runtime.db from unsupported schema version {other} (expected 7)"
+                ),
             ));
         }
         SchemaCheck::Uninitialized => {
@@ -981,52 +1071,161 @@ pub fn migrate_runtime_v6_to_v7(path: &Path) -> AppResult<bool> {
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| map_sqlite_err("mig_rt_begin", e))?;
     let res = (|| -> AppResult<()> {
-        if !has_column(&conn, "session_seen", "pins_checked") {
-            conn.execute_batch(
-                "ALTER TABLE session_seen ADD COLUMN pins_checked INTEGER NOT NULL DEFAULT 0 CHECK (pins_checked IN (0, 1));",
-            )
-            .map_err(|e| map_sqlite_err("mig_rt_pins_checked", e))?;
-        }
-        if !has_column(&conn, "session_seen", "has_file_edits") {
-            conn.execute_batch(
-                "ALTER TABLE session_seen ADD COLUMN has_file_edits INTEGER NOT NULL DEFAULT 0 CHECK (has_file_edits IN (0, 1));",
-            )
-            .map_err(|e| map_sqlite_err("mig_rt_has_file_edits", e))?;
-        }
-        conn.execute_batch(
-            "UPDATE session_seen
-             SET isolation_state = 'root'
-             WHERE is_isolated_gate = 0 AND last_search_inv >= 0 AND isolation_state != 'root';",
-        )
-        .map_err(|e| map_sqlite_err("mig_rt_fix_iso", e))?;
-
         for (col, ddl) in [
             (
-                "dispatch_state",
-                "ALTER TABLE gc_state ADD COLUMN dispatch_state TEXT NOT NULL DEFAULT 'idle' CHECK (dispatch_state IN ('idle', 'dispatched', 'timeout_reclaimed', 'spawn_failed'));",
+                "next_surfaced_seq",
+                "ALTER TABLE session_seen ADD COLUMN next_surfaced_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_surfaced_seq >= 1);",
             ),
             (
-                "dispatch_conv_id",
-                "ALTER TABLE gc_state ADD COLUMN dispatch_conv_id TEXT NOT NULL DEFAULT '';",
+                "pending_surfaced_json",
+                "ALTER TABLE session_seen ADD COLUMN pending_surfaced_json TEXT NOT NULL DEFAULT '[]';",
             ),
             (
-                "dispatched_at",
-                "ALTER TABLE gc_state ADD COLUMN dispatched_at INTEGER NOT NULL DEFAULT 0;",
-            ),
-            (
-                "dispatch_pending_before",
-                "ALTER TABLE gc_state ADD COLUMN dispatch_pending_before INTEGER NOT NULL DEFAULT 0;",
-            ),
-            (
-                "dispatch_committed_before",
-                "ALTER TABLE gc_state ADD COLUMN dispatch_committed_before INTEGER NOT NULL DEFAULT 0;",
+                "last_recall_trace_id",
+                "ALTER TABLE session_seen ADD COLUMN last_recall_trace_id TEXT NOT NULL DEFAULT '';",
             ),
         ] {
-            if !has_column(&conn, "gc_state", col) {
+            if !has_column(&conn, "session_seen", col) {
                 conn.execute_batch(ddl)
-                    .map_err(|e| map_sqlite_err("mig_rt_gc_col", e))?;
+                    .map_err(|e| map_sqlite_err("mig_rt_ss_col", e))?;
             }
         }
+
+        // Move 3 global/notice pseudo-keys from legacy gc_state -> runtime_meta
+        let upsert_meta = |k: &str, v: &str| -> AppResult<()> {
+            conn.execute(
+                "INSERT INTO runtime_meta(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![k, v],
+            )
+            .map_err(|e| map_sqlite_err("mig_rt_meta_upsert", e))?;
+            Ok(())
+        };
+
+        let gc_is_v7 = has_column(&conn, "gc_state", "last_backup_at");
+        if gc_is_v7 {
+            let legacy_rows: Vec<(String, i64, i64, String, i64)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT project_id, last_backup_at, last_prune_at, last_outcome, updated_at
+                         FROM gc_state
+                         WHERE project_id IN ('__global_gate__', '__pending_cmd_expire__')
+                            OR project_id LIKE 'maint_notice:%'",
+                    )
+                    .map_err(|e| map_sqlite_err("mig_rt_pseudo_prep", e))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })
+                    .map_err(|e| map_sqlite_err("mig_rt_pseudo_q", e))?;
+                rows.flatten().collect()
+            };
+
+            for (pid, last_backup, last_prune, last_outcome, updated_at) in legacy_rows {
+                if pid == "__global_gate__" {
+                    upsert_meta("gc_gate.last_backup_at", &last_backup.to_string())?;
+                    upsert_meta("gc_gate.last_prune_at", &last_prune.to_string())?;
+                    upsert_meta("gc_gate.last_run_at", &updated_at.to_string())?;
+                    upsert_meta("gc_gate.last_outcome", &last_outcome)?;
+                } else if pid == "__pending_cmd_expire__" {
+                    upsert_meta("maintenance.last_pending_cmd_expire_at", &updated_at.to_string())?;
+                } else if let Some(target) = pid.strip_prefix("maint_notice:") {
+                    upsert_meta(&format!("notice.last_emitted_at:{target}"), &updated_at.to_string())?;
+                }
+            }
+
+            // Rebuild gc_state with real FOREIGN KEY to projects, joining sweep:<pid> and dropping orphans/pseudo-keys
+            conn.execute_batch(
+                "CREATE TABLE gc_state_v8 (
+                    project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
+                    last_gc_at INTEGER NOT NULL DEFAULT 0,
+                    last_sweep_at INTEGER NOT NULL DEFAULT 0,
+                    last_sweep_outcome TEXT NOT NULL DEFAULT '',
+                    fail_count INTEGER NOT NULL DEFAULT 0 CHECK (fail_count >= 0),
+                    next_retry_at INTEGER NOT NULL DEFAULT 0,
+                    last_outcome TEXT NOT NULL DEFAULT '',
+                    dispatch_state TEXT NOT NULL DEFAULT 'idle'
+                        CHECK (dispatch_state IN ('idle', 'dispatched', 'timeout_reclaimed', 'spawn_failed')),
+                    dispatch_conv_id TEXT NOT NULL DEFAULT '',
+                    dispatched_at INTEGER NOT NULL DEFAULT 0,
+                    dispatch_pending_before INTEGER NOT NULL DEFAULT 0,
+                    dispatch_committed_before INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                ) STRICT;
+
+                INSERT INTO gc_state_v8(
+                    project_id, last_gc_at, last_sweep_at, last_sweep_outcome,
+                    fail_count, next_retry_at, last_outcome,
+                    dispatch_state, dispatch_conv_id, dispatched_at,
+                    dispatch_pending_before, dispatch_committed_before, updated_at
+                )
+                SELECT
+                    p.project_id,
+                    COALESCE(g.last_gc_at, 0),
+                    COALESCE(sw.updated_at, 0),
+                    COALESCE(sw.last_outcome, ''),
+                    MAX(0, COALESCE(g.fail_count, 0)),
+                    COALESCE(g.next_retry_at, 0),
+                    COALESCE(g.last_outcome, ''),
+                    CASE
+                        WHEN g.dispatch_state IN ('idle', 'dispatched', 'timeout_reclaimed', 'spawn_failed')
+                        THEN g.dispatch_state ELSE 'idle'
+                    END,
+                    COALESCE(g.dispatch_conv_id, ''),
+                    COALESCE(g.dispatched_at, 0),
+                    COALESCE(g.dispatch_pending_before, 0),
+                    COALESCE(g.dispatch_committed_before, 0),
+                    MAX(COALESCE(g.updated_at, 0), COALESCE(sw.updated_at, 0))
+                FROM projects p
+                LEFT JOIN gc_state g ON g.project_id = p.project_id
+                LEFT JOIN gc_state sw ON sw.project_id = 'sweep:' || p.project_id
+                WHERE g.project_id IS NOT NULL OR sw.project_id IS NOT NULL;
+
+                DROP TABLE gc_state;
+                ALTER TABLE gc_state_v8 RENAME TO gc_state;",
+            )
+            .map_err(|e| map_sqlite_err("mig_rt_gc_state_v8", e))?;
+        }
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_gc_state_dispatch
+                ON gc_state(dispatch_state, dispatched_at);
+
+            CREATE TABLE IF NOT EXISTS tuning_policies (
+                scope_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT 'observing'
+                    CHECK (state IN ('observing', 'proposing', 'replaying', 'canary', 'promoted', 'rolled_back', 'frozen')),
+                active_lane TEXT NOT NULL DEFAULT 'none'
+                    CHECK (active_lane IN ('none', 'recall_canary', 'gc_window')),
+                active_version INTEGER NOT NULL DEFAULT 0 CHECK (active_version >= 0),
+                active_params_json TEXT NOT NULL DEFAULT '{}',
+                candidate_version INTEGER NOT NULL DEFAULT 0 CHECK (candidate_version >= 0),
+                candidate_key TEXT NOT NULL DEFAULT '',
+                candidate_params_json TEXT NOT NULL DEFAULT '{}',
+                previous_params_json TEXT NOT NULL DEFAULT '{}',
+                locked_keys_json TEXT NOT NULL DEFAULT '[]',
+                profile_json TEXT NOT NULL DEFAULT '{}',
+                canary_traffic_pct INTEGER NOT NULL DEFAULT 20 CHECK (canary_traffic_pct BETWEEN 5 AND 50),
+                canary_started_at INTEGER NOT NULL DEFAULT 0,
+                canary_traces INTEGER NOT NULL DEFAULT 0 CHECK (canary_traces >= 0),
+                control_traces INTEGER NOT NULL DEFAULT 0 CHECK (control_traces >= 0),
+                baseline_objective REAL NOT NULL DEFAULT 0.0,
+                candidate_objective REAL NOT NULL DEFAULT 0.0,
+                cooldown_until INTEGER NOT NULL DEFAULT 0,
+                rollback_count INTEGER NOT NULL DEFAULT 0 CHECK (rollback_count >= 0),
+                consecutive_rollbacks INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_rollbacks >= 0),
+                last_proposal_reason TEXT NOT NULL DEFAULT '',
+                last_transition_reason TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            ) STRICT;",
+        )
+        .map_err(|e| map_sqlite_err("mig_rt_gc_rebuild", e))?;
 
         let fk_violations: i64 = conn
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check;", [], |r| {
@@ -1036,7 +1235,7 @@ pub fn migrate_runtime_v6_to_v7(path: &Path) -> AppResult<bool> {
         if fk_violations > 0 {
             return Err(AppError::coded(
                 ErrorCode::IndexIntegrityError,
-                format!("v6->v7 runtime migration left {fk_violations} foreign key violation(s)"),
+                format!("v7->v8 runtime migration left {fk_violations} foreign key violation(s)"),
             ));
         }
 
@@ -1062,7 +1261,7 @@ pub fn migrate_runtime_v6_to_v7(path: &Path) -> AppResult<bool> {
     Ok(true)
 }
 
-pub fn migrate_telemetry_v6_to_v7(path: &Path) -> AppResult<bool> {
+pub fn migrate_telemetry_v7_to_v8(path: &Path) -> AppResult<bool> {
     if !path.exists() {
         return Ok(false);
     }
@@ -1073,18 +1272,36 @@ pub fn migrate_telemetry_v6_to_v7(path: &Path) -> AppResult<bool> {
     apply_common_pragmas(&conn, 2000, -1000, false)?;
     match check_schema_version_once(&conn, "telemetry_meta")? {
         SchemaCheck::Match => return Ok(false),
-        SchemaCheck::Incompatible(6) => {
-            conn.execute(
-                "INSERT INTO telemetry_meta(key, value) VALUES ('schema_version', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [SCHEMA_VERSION.to_string()],
-            )
-            .map_err(|e| map_sqlite_err("mig_tel_ver", e))?;
+        SchemaCheck::Incompatible(7) => {
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| map_sqlite_err("mig_tel_begin", e))?;
+            let res = (|| -> AppResult<()> {
+                conn.execute_batch(TELEMETRY_DDL)
+                    .map_err(|e| map_sqlite_err("mig_tel_ddl", e))?;
+                conn.execute(
+                    "INSERT INTO telemetry_meta(key, value) VALUES ('schema_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [SCHEMA_VERSION.to_string()],
+                )
+                .map_err(|e| map_sqlite_err("mig_tel_ver", e))?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| map_sqlite_err("mig_tel_commit", e))?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
         }
         SchemaCheck::Incompatible(other) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
-                format!("cannot migrate telemetry.db from unsupported schema version {other} (expected 6)"),
+                format!(
+                    "cannot migrate telemetry.db from unsupported schema version {other} (expected 7)"
+                ),
             ));
         }
         SchemaCheck::Uninitialized => {
@@ -1095,18 +1312,18 @@ pub fn migrate_telemetry_v6_to_v7(path: &Path) -> AppResult<bool> {
     Ok(true)
 }
 
-/// Idempotently migrate all databases in `layout` from Schema v6 -> v7.
-pub fn migrate_all_v6_to_v7(layout: &DataLayout) -> AppResult<Vec<String>> {
+/// Idempotently migrate all databases in `layout` from Schema v7 -> v8.
+pub fn migrate_all_v7_to_v8(layout: &DataLayout) -> AppResult<Vec<String>> {
     ensure_dir_secure(&layout.root, 0o700)?;
     ensure_dir_secure(&layout.vaults_dir(), 0o700)?;
     let mut migrated = Vec::new();
-    if migrate_runtime_v6_to_v7(&layout.runtime_db())? {
+    if migrate_runtime_v7_to_v8(&layout.runtime_db())? {
         migrated.push("runtime.db".to_string());
     }
-    if migrate_vault_v6_to_v7(&layout.global_vault_db())? {
+    if migrate_vault_v7_to_v8(&layout.global_vault_db())? {
         migrated.push("vaults/__global__.db".to_string());
     }
-    if migrate_telemetry_v6_to_v7(&layout.telemetry_db())? {
+    if migrate_telemetry_v7_to_v8(&layout.telemetry_db())? {
         migrated.push("telemetry.db".to_string());
     }
     if let Ok(rd) = std::fs::read_dir(layout.vaults_dir()) {
@@ -1116,7 +1333,7 @@ pub fn migrate_all_v6_to_v7(layout: &DataLayout) -> AppResult<Vec<String>> {
             if name.ends_with(".db")
                 && name != "__global__.db"
                 && p.is_file()
-                && migrate_vault_v6_to_v7(&p)?
+                && migrate_vault_v7_to_v8(&p)?
             {
                 migrated.push(format!("vaults/{name}"));
             }

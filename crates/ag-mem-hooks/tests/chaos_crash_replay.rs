@@ -9,7 +9,7 @@ use ag_mem_hooks::transcript::scan_transcript_incremental;
 use ag_mem_store::{ensure_data_layout, resolve_workspace, RuntimeStore, VaultStore};
 use ag_mem_types::{
     conv_hash, now_ts, Config, DataLayout, HookPayload, HookToolCall, MemoryKind, MemoryLayer,
-    MemoryStatus, Scope,
+    MemoryOrigin, MemoryStatus, Scope,
 };
 use std::io::Write;
 
@@ -238,6 +238,7 @@ fn chaos_3_implicit_adopt_crash_replay_and_independent_last_surfaced_window() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+            origin: MemoryOrigin::CliHuman,
             title: "Main entrypoint must validate config".to_string(),
             summary: "Check config before starting server".to_string(),
             why_context: "Startup guard".to_string(),
@@ -370,6 +371,7 @@ fn chaos_4_multi_turn_empty_tokens_preserves_last_topic_tokens() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+            origin: MemoryOrigin::CliHuman,
             title: "SQLite WAL deadlock fix".to_string(),
             summary: "Always use BEGIN IMMEDIATE".to_string(),
             why_context: "Lock fix".to_string(),
@@ -668,6 +670,7 @@ fn session_start_is_pure_ro_with_global_pins_and_user_markdown_notices() {
                 layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: true,
+                origin: MemoryOrigin::CliHuman,
                 title: "Never use rm directly; always use safe-trash".to_string(),
                 summary: "Global safety redline".to_string(),
                 why_context: "Data protection".to_string(),
@@ -697,6 +700,7 @@ fn session_start_is_pure_ro_with_global_pins_and_user_markdown_notices() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+            origin: MemoryOrigin::CliHuman,
             title: "Track main.rs drift".to_string(),
             summary: "File bound memory".to_string(),
             why_context: "Verify SessionStart is pure RO".to_string(),
@@ -893,6 +897,7 @@ fn chaos_6_pre_invocation_monotonic_turn_ignores_inv_zero_reset() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+            origin: MemoryOrigin::CliHuman,
             title: "SQLite WAL busy timeout rule".to_string(),
             summary: "Set busy_timeout to avoid lock errors".to_string(),
             why_context: "Hook concurrency".to_string(),
@@ -1129,6 +1134,7 @@ fn v7_ac3_ac4_ac5_ac6_ac7_contracts() {
                 layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: true,
+                origin: MemoryOrigin::CliHuman,
                 title: "Global safety rule".to_string(),
                 summary: "Use safe-trash only".to_string(),
                 why_context: String::new(),

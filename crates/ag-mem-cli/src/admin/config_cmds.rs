@@ -1,15 +1,25 @@
-use ag_mem_engine::resolve_target;
-use ag_mem_store::{ensure_dir_secure, write_file_atomic_secure};
+use ag_mem_engine::{effective_config_summary, resolve_target};
+use ag_mem_store::{ensure_dir_secure, write_file_atomic_secure, RuntimeStore};
 use ag_mem_text::{expand_concepts_by_slot, tokenize_query_ranked, SynonymsStore};
-use ag_mem_types::{AppError, AppResult, Config, DataLayout, Scope, GLOBAL_SLUG};
+use ag_mem_types::{AppError, AppResult, Config, DataLayout, Scope, CONFIG_VERSION, GLOBAL_SLUG};
 
 #[derive(Debug, Clone)]
 pub enum ConfigAction {
-    Show,
+    Show {
+        effective: bool,
+        workspace: Option<String>,
+        project_id: Option<String>,
+    },
     Path,
     Validate,
     Reset,
-    Set { key: String, value: String },
+    Set {
+        key: String,
+        value: String,
+    },
+    Unset {
+        key: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -56,19 +66,59 @@ pub fn cmd_config(layout: &DataLayout, action: ConfigAction) -> AppResult<serde_
             "config_path": layout.config_path().display().to_string(),
             "exists": layout.config_path().exists(),
         })),
-        ConfigAction::Show => {
-            let (cfg, issue) = layout.load_config_checked();
-            Ok(serde_json::json!({
+        ConfigAction::Show {
+            effective,
+            workspace,
+            project_id,
+        } => {
+            let loaded = layout.load_config_full();
+            let mut out = serde_json::json!({
                 "path": layout.config_path().display().to_string(),
-                "warning": issue,
-                "config": cfg,
-            }))
+                "config_version": loaded.config_version,
+                "explicit_keys": loaded.explicit_keys,
+                "warning": loaded.issue,
+                "config": loaded.config,
+            });
+            if effective {
+                let pid = if workspace.is_some() || project_id.is_some() {
+                    Some(
+                        resolve_target(
+                            layout,
+                            workspace.as_deref(),
+                            project_id.as_deref(),
+                            Scope::Project,
+                            false,
+                        )?
+                        .3,
+                    )
+                } else {
+                    None
+                };
+                let policy = if let Some(ref p) = pid {
+                    RuntimeStore::open_ro(&layout.runtime_db())
+                        .ok()
+                        .flatten()
+                        .and_then(|rt| rt.get_tuning_policy(p).ok().flatten())
+                } else {
+                    None
+                };
+                let (eff_cfg, sources) = effective_config_summary(&loaded, policy.as_ref());
+                out["effective_config"] = serde_json::to_value(eff_cfg)?;
+                out["key_sources"] = serde_json::to_value(sources)?;
+                out["project_id"] = serde_json::json!(pid);
+                out["policy_state"] = serde_json::json!(policy.map(|p| p.state));
+            }
+            Ok(out)
         }
         ConfigAction::Validate => {
-            let cfg = layout.load_config_strict()?;
+            let loaded = layout.load_config_full();
+            if let Some(issue) = loaded.issue {
+                return Err(AppError::invalid(issue));
+            }
             Ok(serde_json::json!({
                 "valid": true,
-                "config_version": cfg.config_version,
+                "config_version": loaded.config_version,
+                "explicit_keys": loaded.explicit_keys,
                 "path": layout.config_path().display().to_string(),
             }))
         }
@@ -78,18 +128,26 @@ pub fn cmd_config(layout: &DataLayout, action: ConfigAction) -> AppResult<serde_
             write_file_atomic_secure(&layout.config_path(), content.as_bytes(), 0o600)?;
             Ok(serde_json::json!({
                 "reset": true,
+                "config_version": CONFIG_VERSION,
                 "path": layout.config_path().display().to_string(),
             }))
         }
         ConfigAction::Set { key, value } => {
             let base_raw = if layout.config_path().exists() {
-                std::fs::read_to_string(layout.config_path())?
+                let raw = std::fs::read_to_string(layout.config_path())?;
+                // Automatically compact legacy v1 configs to sparse v2 on write without materializing defaults
+                let (compact, _) = DataLayout::compact_v1_to_v2_toml(&raw)?;
+                compact
             } else {
                 DataLayout::render_default_config_toml()
             };
             let mut tbl: toml::Table = toml::from_str(&base_raw).map_err(|e| {
                 AppError::invalid(format!("existing config.toml is invalid TOML: {e}"))
             })?;
+            tbl.insert(
+                "config_version".to_string(),
+                toml::Value::Integer(i64::from(CONFIG_VERSION)),
+            );
             let parts: Vec<&str> = key.split('.').filter(|s| !s.is_empty()).collect();
             if parts.is_empty() {
                 return Err(AppError::invalid("config key must not be empty"));
@@ -121,8 +179,57 @@ pub fn cmd_config(layout: &DataLayout, action: ConfigAction) -> AppResult<serde_
             write_file_atomic_secure(&layout.config_path(), serialized.as_bytes(), 0o600)?;
             Ok(serde_json::json!({
                 "updated": true,
+                "config_version": CONFIG_VERSION,
                 "key": key,
                 "value": value,
+                "path": layout.config_path().display().to_string(),
+            }))
+        }
+        ConfigAction::Unset { key } => {
+            if !layout.config_path().exists() {
+                return Ok(serde_json::json!({
+                    "removed": false,
+                    "key": key,
+                    "path": layout.config_path().display().to_string(),
+                }));
+            }
+            let raw = std::fs::read_to_string(layout.config_path())?;
+            let (compact, _) = DataLayout::compact_v1_to_v2_toml(&raw)?;
+            let mut tbl: toml::Table = toml::from_str(&compact).map_err(|e| {
+                AppError::invalid(format!("existing config.toml is invalid TOML: {e}"))
+            })?;
+            let parts: Vec<&str> = key.split('.').filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() {
+                return Err(AppError::invalid("config key must not be empty"));
+            }
+            fn remove_path(tbl: &mut toml::Table, parts: &[&str]) -> bool {
+                if parts.len() == 1 {
+                    return tbl.remove(parts[0]).is_some();
+                }
+                let mut hit = false;
+                let mut drop_empty = false;
+                if let Some(toml::Value::Table(sub)) = tbl.get_mut(parts[0]) {
+                    hit = remove_path(sub, &parts[1..]);
+                    drop_empty = sub.is_empty();
+                }
+                if drop_empty {
+                    tbl.remove(parts[0]);
+                }
+                hit
+            }
+            let removed = remove_path(&mut tbl, &parts);
+            tbl.insert(
+                "config_version".to_string(),
+                toml::Value::Integer(i64::from(CONFIG_VERSION)),
+            );
+            let serialized = toml::to_string_pretty(&tbl)
+                .map_err(|e| AppError::invalid(format!("TOML serialize failed: {e}")))?;
+            ensure_dir_secure(&layout.root, 0o700)?;
+            write_file_atomic_secure(&layout.config_path(), serialized.as_bytes(), 0o600)?;
+            Ok(serde_json::json!({
+                "removed": removed,
+                "config_version": CONFIG_VERSION,
+                "key": key,
                 "path": layout.config_path().display().to_string(),
             }))
         }

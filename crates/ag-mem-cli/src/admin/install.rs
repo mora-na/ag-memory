@@ -1,10 +1,10 @@
 use super::verify_manifest;
 use ag_mem_store::{
-    create_backup_v2, ensure_data_layout, ensure_dir_secure, migrate_all_v6_to_v7, move_to_trash,
+    ensure_data_layout, ensure_dir_secure, migrate_with_pre_backup_v7_to_v8, move_to_trash,
     write_file_atomic_secure, OpenProfile, RuntimeStore,
 };
 use ag_mem_text::SynonymsStore;
-use ag_mem_types::{now_ts, sha256_hex, AppError, AppResult, Config, DataLayout, ErrorCode};
+use ag_mem_types::{sha256_hex, AppError, AppResult, Config, DataLayout, ErrorCode};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -110,6 +110,16 @@ fn collect_sidecar_ro_paths(
                 }
             }
         }
+        // Include linked worktrees and secondary checkouts registered in `project_roots`
+        if let Ok(mut stmt) = rt.conn().prepare("SELECT root_path FROM project_roots") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for rp in rows.flatten() {
+                    if Path::new(&rp).exists() {
+                        ro.insert(rp);
+                    }
+                }
+            }
+        }
     }
     for extra in &cfg.gc.sidecar_read_only_paths {
         let t = extra.trim();
@@ -120,27 +130,13 @@ fn collect_sidecar_ro_paths(
     ro.into_iter().collect()
 }
 
-fn db_needs_v7_migration(db_path: &Path, meta_table: &str) -> bool {
-    if !db_path.exists() {
-        return false;
-    }
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
-        return false;
-    };
-    let sql = format!("SELECT value FROM {meta_table} WHERE key = 'schema_version'");
-    match conn.query_row(&sql, [], |r| r.get::<_, String>(0)) {
-        Ok(v) => v.parse::<u32>().ok().is_some_and(|n| n < ag_mem_types::SCHEMA_VERSION),
-        Err(_) => false,
-    }
-}
-
 /// Sync native single binary + plugin assets to `target_dir`:
-/// - Auto-backs up via canonical online SQLite Backup v2 to `backups/pre-v7-<ts>/` & migrates Schema v6 -> v7.
+/// - Auto-backs up via canonical online SQLite Backup v2 (incl. `telemetry.db`) to `backups/pre-v8-<ts>/`,
+///   migrates Schema v7 -> v8, and compacts `config.toml` v1 -> sparse v2.
 /// - Renders installed `mcp_config.json` with canonical absolute `command` + `env.AG_MEMORY_DIR`.
 /// - Trashes untracked legacy files via `move_to_trash`.
 /// - Writes & bidirectionally verifies `MANIFEST.sha256`.
-/// - Renders `sidecar.json` with `CRON_TZ=<tz> <cron>` and registered project `read_only_paths`.
+/// - Renders `sidecar.json` with `CRON_TZ=<tz> <cron>` and registered `project_roots` `read_only_paths`.
 pub fn cmd_install_plugin(
     layout: &DataLayout,
     source_dir: &Path,
@@ -153,38 +149,25 @@ pub fn cmd_install_plugin(
     let bin_dir = target_dir.join("bin");
     ensure_dir_secure(&bin_dir, 0o755)?;
 
-    let mut pre_v7_backup: Option<String> = None;
-    let mut needs_mig = db_needs_v7_migration(&layout.runtime_db(), "runtime_meta")
-        || db_needs_v7_migration(&layout.global_vault_db(), "vault_meta")
-        || db_needs_v7_migration(&layout.telemetry_db(), "telemetry_meta");
-    if !needs_mig {
-        if let Ok(rd) = std::fs::read_dir(layout.vaults_dir()) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("db")
-                    && db_needs_v7_migration(&p, "vault_meta")
-                {
-                    needs_mig = true;
-                    break;
-                }
-            }
-        }
-    }
-    if needs_mig {
-        let bdir = layout.backups_dir().join(format!("pre-v7-{}", now_ts()));
-        let rep = create_backup_v2(layout, &bdir)?;
-        pre_v7_backup = Some(rep.backup_dir);
-    }
-
-    let migrated_files = if layout.runtime_db().exists() || layout.global_vault_db().exists() {
-        migrate_all_v6_to_v7(layout)?
+    let mig_report = if layout.runtime_db().exists()
+        || layout.global_vault_db().exists()
+        || layout.config_path().exists()
+    {
+        migrate_with_pre_backup_v7_to_v8(layout)?
     } else {
-        Vec::new()
+        ag_mem_store::MigrationV8Report {
+            backup_dir: None,
+            migrated_dbs: Vec::new(),
+            config_compacted: false,
+            config_pruned_defaults: Vec::new(),
+        }
     };
     let migration_info = serde_json::json!({
-        "migrated": !migrated_files.is_empty(),
-        "files": migrated_files,
-        "pre_v7_backup": pre_v7_backup,
+        "migrated": !mig_report.migrated_dbs.is_empty() || mig_report.config_compacted,
+        "files": mig_report.migrated_dbs,
+        "pre_v8_backup": mig_report.backup_dir,
+        "config_compacted": mig_report.config_compacted,
+        "config_pruned_defaults_count": mig_report.config_pruned_defaults.len(),
     });
     ensure_data_layout(layout)?;
     let data_dir_abs =

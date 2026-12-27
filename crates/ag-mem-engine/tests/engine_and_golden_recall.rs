@@ -6,8 +6,8 @@ use ag_mem_engine::{
 use ag_mem_store::{ensure_data_layout, HumanPinGuard, RuntimeStore, VaultStore};
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{
-    now_ts, Config, DataLayout, DriftStatus, ErrorCode, MemoryKind, MemoryLayer, MemoryStatus,
-    ResolutionAction, Scope, GLOBAL_PROJECT_ID,
+    now_ts, Config, DataLayout, DriftStatus, ErrorCode, MemoryKind, MemoryLayer, MemoryOrigin,
+    MemoryStatus, ResolutionAction, Scope, GLOBAL_PROJECT_ID,
 };
 use std::time::Instant;
 
@@ -284,6 +284,7 @@ fn golden_60_query_bilingual_recall_benchmark_at_least_92_percent() {
                 layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: false,
+origin: MemoryOrigin::McpAgent,
                 title: doc.title.to_string(),
                 summary: doc.summary.to_string(),
                 why_context: "Golden benchmark".to_string(),
@@ -425,6 +426,7 @@ fn write_time_near_dedup_guards_and_speed() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Use JDK 17 for Spring Boot 3 service".to_string(),
             summary: "Switch JAVA_HOME via use_jdk 17 before Maven build".to_string(),
             why_context: "CI baseline".to_string(),
@@ -453,6 +455,7 @@ fn write_time_near_dedup_guards_and_speed() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Use JDK 21 for Spring Boot 3 service".to_string(),
             summary: "Switch JAVA_HOME via use_jdk 21 before Maven build".to_string(),
             why_context: "Virtual threads".to_string(),
@@ -486,6 +489,7 @@ fn write_time_near_dedup_guards_and_speed() {
                 layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: true,
+origin: MemoryOrigin::CliHuman,
                 title: "Never push directly to main branch".to_string(),
                 summary: "All commits must go through PR review".to_string(),
                 why_context: "Safety".to_string(),
@@ -514,6 +518,7 @@ fn write_time_near_dedup_guards_and_speed() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Never push directly to main branch".to_string(),
             summary: "All commits go through pull request review".to_string(),
             why_context: "Extra note".to_string(),
@@ -548,6 +553,7 @@ fn write_time_near_dedup_guards_and_speed() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Use JDK 17 for Spring Boot 3 service".to_string(),
             summary: "Always switch JAVA_HOME via use_jdk 17 before running Maven build"
                 .to_string(),
@@ -581,6 +587,7 @@ fn write_time_near_dedup_guards_and_speed() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Unique cache invalidation bug".to_string(),
             summary: "Flush L1 cache on config reload".to_string(),
             why_context: "Bugfix".to_string(),
@@ -639,6 +646,7 @@ fn fair_global_scoring_drift_sweep_and_gc_lease_lifecycle() {
         layer: MemoryLayer::L2Semantic,
         status: MemoryStatus::Active,
         pinned: false,
+origin: MemoryOrigin::McpAgent,
         title: "JWT clock skew tolerance".to_string(),
         summary: "Allow 60s leeway in verify_jwt".to_string(),
         why_context: "Clock drift".to_string(),
@@ -858,6 +866,7 @@ fn dedup_symbol_guard_rich_body_guard_secret_block_and_conflict_dedup() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Production token note".to_string(),
             summary: "Use token ghp_1234567890abcdefghijklmnopqrstuvwxyz1234".to_string(),
             why_context: "Test".to_string(),
@@ -888,6 +897,7 @@ fn dedup_symbol_guard_rich_body_guard_secret_block_and_conflict_dedup() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Ensure atomic commit in vault writer".to_string(),
             summary: "Wrap SQLite write statements in BEGIN IMMEDIATE".to_string(),
             why_context: "Concurrency".to_string(),
@@ -916,6 +926,7 @@ fn dedup_symbol_guard_rich_body_guard_secret_block_and_conflict_dedup() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Ensure atomic commit in vault writer".to_string(),
             summary: "Wrap SQLite write statements in BEGIN IMMEDIATE".to_string(),
             why_context: "Concurrency".to_string(),
@@ -952,6 +963,7 @@ fn dedup_symbol_guard_rich_body_guard_secret_block_and_conflict_dedup() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Database performance tuning checklist".to_string(),
             summary: "Operational checklist for storage layer tuning".to_string(),
             why_context: "Runbook".to_string(),
@@ -979,6 +991,7 @@ fn dedup_symbol_guard_rich_body_guard_secret_block_and_conflict_dedup() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Database performance tuning checklist".to_string(),
             summary: "Operational checklist for storage layer tuning".to_string(),
             why_context: "Runbook".to_string(),
@@ -1008,6 +1021,7 @@ fn dedup_symbol_guard_rich_body_guard_secret_block_and_conflict_dedup() {
         layer: MemoryLayer::L2Semantic,
         status: MemoryStatus::Conflict,
         pinned: false,
+origin: MemoryOrigin::McpAgent,
         title: "Contradicting rule".to_string(),
         summary: "Proposes changing pool config".to_string(),
         why_context: "GC".to_string(),
@@ -1152,17 +1166,21 @@ fn regression_gc_commit_atomicity_gc_gate_reclaim_and_browse_path_boundary() {
             rusqlite::params![now_ts() - 10, &lid],
         )
         .unwrap();
-    let mut gst = rt.get_gc_state("__global_gate__").unwrap();
-    gst.last_prune_at = now_ts();
-    gst.last_backup_at = now_ts();
-    rt.save_gc_state(&gst).unwrap();
+    rt.set_meta_i64("gc_gate.last_prune_at", now_ts()).unwrap();
+    rt.set_meta_i64("gc_gate.last_backup_at", now_ts()).unwrap();
 
     let gate_out = ag_mem_engine::run_gc_gate(&layout, &cfg, &[]).unwrap();
+    // v8 shared partitioner accurately classifies a single recent hot event without turn_stop
+    // as `quiescent_deferred` (preventing split-brain NO_WORK dispatch) while STILL reclaiming the expired lease!
     assert_eq!(
-        gate_out["status"], "work_due",
-        "gc-gate must reclaim expired leases even outside 24h prune window: {gate_out}"
+        gate_out["status"], "quiescent_deferred",
+        "gc-gate must avoid dispatching hot sessions: {gate_out}"
     );
-    assert_eq!(gate_out["due_project_id"], ctx.project_id);
+    let reclaimed_state: String = vault
+        .conn()
+        .query_row("SELECT status FROM gc_leases WHERE lease_id = ?1", [&lid], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reclaimed_state, "expired", "gc-gate must reclaim expired leases outside 24h prune window");
 
     // 4. browse_vault_without_query path boundary: `src/app` must NOT match `src/app_v2/mod.rs`!
     op_record(
@@ -1176,6 +1194,7 @@ fn regression_gc_commit_atomicity_gc_gate_reclaim_and_browse_path_boundary() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "App v2 path boundary memory".to_string(),
             summary: "Bound to src/app_v2/mod.rs".to_string(),
             why_context: "Boundary check".to_string(),
@@ -1248,6 +1267,7 @@ fn recall_1500_docs_typo_and_slot_no_double_count() {
                 layer: MemoryLayer::L1Episodic,
                 status: MemoryStatus::Active,
                 pinned: false,
+origin: MemoryOrigin::McpAgent,
                 title,
                 summary: format!("Counter sample {} {} {}", 4000 + i, 5000 + i, 6000 + i),
                 why_context: String::new(),
@@ -1278,6 +1298,7 @@ fn recall_1500_docs_typo_and_slot_no_double_count() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Zzzzztypography 连接池 deadlocks".to_string(),
             summary: "Fix zzzzztypography pool exhaustion and 死锁".to_string(),
             why_context: "Scale test".to_string(),
@@ -1392,6 +1413,7 @@ fn branch_normalization_and_dedup_isolation() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "HikariCP pool size tuning".to_string(),
             summary: "Set maximumPoolSize to 16 for payments service".to_string(),
             why_context: "Baseline".to_string(),
@@ -1441,6 +1463,7 @@ fn branch_normalization_and_dedup_isolation() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "HikariCP pool size tuning".to_string(),
             summary: "Experimental maximumPoolSize 16 tweak on feature branch".to_string(),
             why_context: "Experiment".to_string(),
@@ -1488,6 +1511,7 @@ fn polysemy_negative_suite_and_gc_fair_conv_batch() {
                 layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: false,
+origin: MemoryOrigin::McpAgent,
                 title: title.to_string(),
                 summary: format!("Engineering note for {title}"),
                 why_context: String::new(),
@@ -1607,6 +1631,7 @@ fn v7_ac12_ac21_ownership_supersedes_conflict_and_pinned_loop() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Archived,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Bad status".to_string(),
             summary: "Should fail".to_string(),
             why_context: String::new(),
@@ -1636,6 +1661,7 @@ fn v7_ac12_ac21_ownership_supersedes_conflict_and_pinned_loop() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Conflict,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Orphan conflict".to_string(),
             summary: "Missing supersedes_id".to_string(),
             why_context: String::new(),
@@ -1665,6 +1691,7 @@ fn v7_ac12_ac21_ownership_supersedes_conflict_and_pinned_loop() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Original decision".to_string(),
             summary: "Original summary".to_string(),
             why_context: "Initial why".to_string(),
@@ -1706,6 +1733,7 @@ fn v7_ac12_ac21_ownership_supersedes_conflict_and_pinned_loop() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Original decision".to_string(),
             summary: "Original summary".to_string(),
             why_context: "Replaced".to_string(),
@@ -1741,6 +1769,7 @@ fn v7_ac12_ac21_ownership_supersedes_conflict_and_pinned_loop() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Second decision".to_string(),
             summary: "Distinct summary".to_string(),
             why_context: String::new(),
@@ -1793,6 +1822,7 @@ fn v7_ac12_ac21_ownership_supersedes_conflict_and_pinned_loop() {
                 layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: true,
+origin: MemoryOrigin::CliHuman,
                 title: "Pinned feat rule".to_string(),
                 summary: "Rule summary on feature branch".to_string(),
                 why_context: "Policy".to_string(),
@@ -1822,6 +1852,7 @@ fn v7_ac12_ac21_ownership_supersedes_conflict_and_pinned_loop() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Conflict,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Updated feat rule".to_string(),
             summary: "New rule summary".to_string(),
             why_context: "Conflict".to_string(),
@@ -1922,6 +1953,7 @@ fn v7_ac17_ac19_ac20_prefix_filter_zero_fn_and_drift_unreadable_root() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Use Vue 2 reactivity helper for nested objects".to_string(),
             summary: "Call Vue.set for new dynamic properties".to_string(),
             why_context: "Legacy reactivity".to_string(),
@@ -1949,6 +1981,7 @@ fn v7_ac17_ac19_ac20_prefix_filter_zero_fn_and_drift_unreadable_root() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Use Vue 3 reactivity helper for nested objects".to_string(),
             summary: "Proxy tracks new dynamic properties automatically".to_string(),
             why_context: "Vue 3 proxy".to_string(),
@@ -1978,6 +2011,7 @@ fn v7_ac17_ac19_ac20_prefix_filter_zero_fn_and_drift_unreadable_root() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Use Vue 2 reactivity helper for nested objects".to_string(),
             summary: "Always call Vue.set when adding new dynamic properties".to_string(),
             why_context: "Avoid silent UI staleness".to_string(),
@@ -2023,6 +2057,7 @@ fn v7_ac17_ac19_ac20_prefix_filter_zero_fn_and_drift_unreadable_root() {
                 layer: MemoryLayer::L2Semantic,
                 status: MemoryStatus::Active,
                 pinned: false,
+origin: MemoryOrigin::McpAgent,
                 title,
                 summary: format!("summary for {t} topic {}", i % 10),
                 why_context: String::new(),
@@ -2133,6 +2168,7 @@ fn v7_ac17_ac19_ac20_prefix_filter_zero_fn_and_drift_unreadable_root() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "Alpha symbol rule".to_string(),
             summary: "Uses alpha_sym".to_string(),
             why_context: String::new(),
@@ -2186,6 +2222,7 @@ fn v7_ac17_ac19_ac20_prefix_filter_zero_fn_and_drift_unreadable_root() {
         layer: MemoryLayer::L2Semantic,
         status: MemoryStatus::Active,
         pinned: false,
+origin: MemoryOrigin::McpAgent,
         title: "Old target path memory".to_string(),
         summary: "Located in src/legacy/core.rs".to_string(),
         why_context: String::new(),
@@ -2211,6 +2248,7 @@ fn v7_ac17_ac19_ac20_prefix_filter_zero_fn_and_drift_unreadable_root() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: format!("Newer unrelated {i}"),
             summary: "Other path".to_string(),
             why_context: String::new(),
@@ -2310,7 +2348,7 @@ fn v7_ac1_to_ac4_async_gc_fsm_unreadable_root_sweep_and_default_layer() {
     // 2. Immediate second gc-gate call MUST NOT re-dispatch while in flight
     let r2 = run_gc_gate(&layout, &cfg, &spawn_args).unwrap();
     assert_eq!(r2["spawned"], false);
-    assert_eq!(r2["status"], "idle");
+    assert_eq!(r2["status"], "already_dispatched");
 
     // 3. Simulate timeout with zero progress -> timeout_reclaimed + fail_count=1 + backoff
     let mut aged = rt.get_gc_state(&ctx.project_id).unwrap();
@@ -2350,6 +2388,13 @@ fn v7_ac1_to_ac4_async_gc_fsm_unreadable_root_sweep_and_default_layer() {
 
     // 6. Unreadable root in tier0_sweep STILL runs Stage 1 mark_gc_complete & resets FSM to idle
     let unreg_pid = "p_unreadable_test";
+    rt.conn()
+        .execute(
+            "INSERT INTO projects(project_id, slug, root_path, vault_file, created_at)
+             VALUES (?1, 'unreg', '/nonexistent/unreadable/ag-mem-root-xyz', ?2, ?3)",
+            rusqlite::params![unreg_pid, ctx.vault_file, now_ts()],
+        )
+        .unwrap();
     let mut st_unreg = rt.get_gc_state(unreg_pid).unwrap();
     st_unreg.dispatch_state = "dispatched".to_string();
     st_unreg.fail_count = 2;
@@ -2507,6 +2552,7 @@ fn v7_ac6_ac21_pure_stopword_empty_envelope_autoprune_and_quiescence() {
             layer: MemoryLayer::L2Semantic,
             status: MemoryStatus::Active,
             pinned: false,
+origin: MemoryOrigin::McpAgent,
             title: "SQLite lock handling".to_string(),
             summary: "Always configure busy_timeout".to_string(),
             why_context: "Avoid SQLITE_BUSY".to_string(),

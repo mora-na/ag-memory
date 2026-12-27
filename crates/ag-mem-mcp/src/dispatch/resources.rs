@@ -65,7 +65,7 @@ fn handle_resource_read_inner(
                         }))
                     }
                     "status" => {
-                        let (cfg, _) = ctx.layout.load_config_checked();
+                        let cfg = ctx.config_store.load();
                         let st = op_inspect_filtered(
                             &ctx.layout,
                             &cfg,
@@ -83,6 +83,29 @@ fn handle_resource_read_inner(
                             Some(cancel),
                         )?;
                         let text = serde_json::to_string_pretty(&st)?;
+                        Ok(json!({
+                            "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+                        }))
+                    }
+                    "diagnose" => {
+                        let cfg = ctx.config_store.load();
+                        let diag = op_inspect_filtered(
+                            &ctx.layout,
+                            &cfg,
+                            "diagnose",
+                            None,
+                            Some(GLOBAL_PROJECT_ID),
+                            Some(Scope::Global),
+                            &ctx.policy,
+                            Some(&ctx.synonyms),
+                            false,
+                            14,
+                            None,
+                            None,
+                            50,
+                            Some(cancel),
+                        )?;
+                        let text = serde_json::to_string_pretty(&diag)?;
                         Ok(json!({
                             "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
                         }))
@@ -133,7 +156,7 @@ fn handle_resource_read_inner(
                     }))
                 }
                 "status" => {
-                    let (cfg, _) = ctx.layout.load_config_checked();
+                    let cfg = ctx.config_store.load();
                     let st = op_inspect_filtered(
                         &ctx.layout,
                         &cfg,
@@ -151,6 +174,29 @@ fn handle_resource_read_inner(
                         Some(cancel),
                     )?;
                     let text = serde_json::to_string_pretty(&st)?;
+                    Ok(json!({
+                        "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+                    }))
+                }
+                "diagnose" => {
+                    let cfg = ctx.config_store.load();
+                    let diag = op_inspect_filtered(
+                        &ctx.layout,
+                        &cfg,
+                        "diagnose",
+                        None,
+                        Some(pid),
+                        None,
+                        &ctx.policy,
+                        Some(&ctx.synonyms),
+                        false,
+                        14,
+                        None,
+                        None,
+                        50,
+                        Some(cancel),
+                    )?;
+                    let text = serde_json::to_string_pretty(&diag)?;
                     Ok(json!({
                         "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
                     }))

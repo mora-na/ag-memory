@@ -3,8 +3,8 @@ use ag_mem_store::{
     normalize_scope_branch, write_file_atomic_secure, HumanPinGuard, RuntimeStore, VaultStore,
 };
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, DataLayout, ErrorCode, MemoryFull, MemoryStatus, Scope,
-    GLOBAL_PROJECT_ID, SCHEMA_VERSION,
+    now_ts, AppError, AppResult, Config, DataLayout, ErrorCode, MemoryFull, MemoryOrigin,
+    MemoryStatus, Scope, GLOBAL_PROJECT_ID, SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -179,6 +179,7 @@ pub fn cmd_import(
             layer: m.memory.layer,
             status: m.memory.status,
             pinned: restore_pinned && m.memory.pinned,
+            origin: MemoryOrigin::Import,
             title: m.memory.title,
             summary: m.memory.summary,
             why_context: m.memory.why_context,

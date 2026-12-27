@@ -423,26 +423,34 @@ pub fn run_tier0_sweep(
 
     if mark_gc_complete {
         if let Some(rt) = runtime {
-            let mut st = rt.get_gc_state(project_id)?;
-            st.last_gc_at = now;
-            st.fail_count = 0;
-            st.next_retry_at = 0;
-            st.dispatch_state = "idle".to_string();
-            st.dispatch_conv_id.clear();
-            st.dispatched_at = 0;
-            st.dispatch_pending_before = 0;
-            st.dispatch_committed_before = 0;
-            st.last_outcome = if report.timed_out {
-                "partial_timeout".to_string()
-            } else if report.skipped_unreadable_root {
-                "ok_skipped_fs".to_string()
-            } else {
-                "ok".to_string()
-            };
-            st.updated_at = now;
-            rt.save_gc_state(&st)?;
+            // FK guard: skip gc_state writes for `__global__` or unregistered projects
+            if project_id != ag_mem_types::GLOBAL_PROJECT_ID
+                && rt.get_project_by_id(project_id)?.is_some()
+            {
+                let mut st = rt.get_gc_state(project_id)?;
+                st.last_gc_at = now;
+                st.fail_count = 0;
+                st.next_retry_at = 0;
+                st.dispatch_state = "idle".to_string();
+                st.dispatch_conv_id.clear();
+                st.dispatched_at = 0;
+                st.dispatch_pending_before = 0;
+                st.dispatch_committed_before = 0;
+                st.last_outcome = if report.timed_out {
+                    "partial_timeout".to_string()
+                } else if report.skipped_unreadable_root {
+                    "ok_skipped_fs".to_string()
+                } else {
+                    "ok".to_string()
+                };
+                st.updated_at = now;
+                rt.save_gc_state(&st)?;
+            }
         }
     }
+
+    // Refresh Zero-Reindex learned vocab from active L2 metadata (best-effort)
+    let _ = crate::vocab_learner::refresh_learned_vocab(vault, project_id);
 
     Ok(report)
 }

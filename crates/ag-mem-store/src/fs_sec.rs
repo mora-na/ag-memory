@@ -20,7 +20,10 @@ pub fn ensure_dir_secure(path: &Path, mode: u32) -> AppResult<()> {
                 format!("expected directory but found file: {}", path.display()),
             ));
         }
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        let mode_bits = mode & 0o777;
+        if (meta.permissions().mode() & 0o777) != mode_bits {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode_bits))?;
+        }
         return Ok(());
     }
     fs::create_dir_all(path)?;
@@ -135,7 +138,10 @@ pub fn enforce_file_mode_0600(path: &Path) {
             PathBuf::from(s)
         };
         if let Ok(meta) = fs::symlink_metadata(&candidate) {
-            if !meta.file_type().is_symlink() && meta.is_file() {
+            if !meta.file_type().is_symlink()
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o777) != 0o600
+            {
                 let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600));
             }
         }

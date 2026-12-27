@@ -1,10 +1,10 @@
 use super::verify_manifest;
 use ag_mem_store::{
-    assert_not_symlink, ensure_data_layout, map_sqlite_err, migrate_all_v6_to_v7, OpenProfile,
-    RuntimeStore, VaultStore,
+    assert_not_symlink, ensure_data_layout, map_sqlite_err, migrate_with_pre_backup_v7_to_v8,
+    OpenProfile, RuntimeStore, VaultStore,
 };
 use ag_mem_text::SynonymsStore;
-use ag_mem_types::{now_ts, AppResult, DataLayout, MemoryStatus, SCHEMA_VERSION};
+use ag_mem_types::{now_ts, AppResult, DataLayout, MemoryStatus, CONFIG_VERSION, SCHEMA_VERSION};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::time::Duration;
@@ -133,13 +133,13 @@ fn check_orphan_plugin_data(layout: &DataLayout) -> Option<String> {
         return None;
     }
     Some(format!(
-        "orphan split-brain directory detected at {} (active root is {}); back up/merge and remove with safe-trash",
+        "orphan split-brain directory detected at {} (active root is {}); back up/merge and move it to Trash",
         orphan.display(),
         layout.root.display()
     ))
 }
 
-/// Verify `ag-memory` installation, Schema v7 integrity, FTS parity, `wal_episodes` consistency,
+/// Verify `ag-memory` installation, Schema v8 integrity, FTS parity, `wal_episodes` consistency,
 /// `config.toml`, `synonyms.toml`, bidirectional `MANIFEST.sha256`, semantic `mcp_config.json`,
 /// orphan `plugin_data` warning (ignoring empty host dirs), and optional offline `gitleaks` audit.
 pub fn cmd_doctor(
@@ -154,9 +154,19 @@ pub fn cmd_doctor(
 
     if fix {
         ensure_data_layout(layout)?;
-        if let Ok(mig) = migrate_all_v6_to_v7(layout) {
-            if !mig.is_empty() {
-                fixed_actions.push(format!("migrated v6 -> v7: {}", mig.join(", ")));
+        if let Ok(mig) = migrate_with_pre_backup_v7_to_v8(layout) {
+            if !mig.migrated_dbs.is_empty() {
+                fixed_actions.push(format!(
+                    "migrated v7 -> v8: {} (backup: {})",
+                    mig.migrated_dbs.join(", "),
+                    mig.backup_dir.as_deref().unwrap_or("none")
+                ));
+            }
+            if mig.config_compacted {
+                fixed_actions.push(format!(
+                    "compacted config.toml v1 -> v2 (pruned {} default keys)",
+                    mig.config_pruned_defaults.len()
+                ));
             }
         }
         for (name, p) in [
@@ -173,9 +183,9 @@ pub fn cmd_doctor(
     let mut checks: Vec<serde_json::Value> = Vec::new();
     let mut ok_all = true;
 
-    // 1. config.toml
-    let (_, cfg_issue) = layout.load_config_checked();
-    let cfg_ok = cfg_issue.is_none();
+    // 1. config.toml (Config v2 sparse check)
+    let loaded_cfg = layout.load_config_full();
+    let cfg_ok = loaded_cfg.issue.is_none();
     if !cfg_ok {
         ok_all = false;
     }
@@ -184,7 +194,15 @@ pub fn cmd_doctor(
         "ok": cfg_ok,
         "path": layout.config_path().display().to_string(),
         "exists": layout.config_path().exists(),
-        "error": cfg_issue,
+        "config_version": loaded_cfg.config_version,
+        "expected_config_version": CONFIG_VERSION,
+        "explicit_keys_count": loaded_cfg.explicit_keys.len(),
+        "legacy_v1_warning": if loaded_cfg.config_version < CONFIG_VERSION {
+            Some("config.toml is v1; run `ag-memory doctor --fix` or `ag-memory install` to compact to sparse v2")
+        } else {
+            None
+        },
+        "error": loaded_cfg.issue,
     }));
 
     // 2. synonyms.toml
@@ -204,7 +222,7 @@ pub fn cmd_doctor(
         "error": syn_err,
     }));
 
-    // 3. Storage planes (Schema v7 + FTS parity)
+    // 3. Storage planes (Schema v8 + FTS parity)
     let mut rt_ver: Option<String> = None;
     let rt_ok = if layout.runtime_db().exists() {
         RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
@@ -279,14 +297,60 @@ pub fn cmd_doctor(
         "orphan_plugin_data_warning": check_orphan_plugin_data(layout),
     }));
 
-    // 4. Project vaults
+    // 4. Project vaults + v8 health invariants (gc_state FK orphans, pending_surfaced backlog, learned_vocab, sidecar ro_paths)
     let mut vault_checks = Vec::new();
+    let mut gc_state_orphans = 0i64;
+    let mut pending_surfaced_backlog = 0usize;
+    let mut uncovered_roots: Vec<String> = Vec::new();
     if let Ok(Some(rt)) =
         RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
     {
+        gc_state_orphans = rt
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM gc_state g
+                 WHERE NOT EXISTS (SELECT 1 FROM projects p WHERE p.project_id = g.project_id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        pending_surfaced_backlog = rt.count_pending_surfaced_total().unwrap_or(0);
+
+        if let Some(home) = dirs::home_dir() {
+            let sc_file = home.join(".gemini/config/sidecars/ag-memory-gc/sidecar.json");
+            if let Ok(raw) = std::fs::read_to_string(&sc_file) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let ro_paths: Vec<String> = val
+                        .pointer("/sandbox/read_only_paths")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Ok(mut stmt) = rt.conn().prepare("SELECT root_path FROM project_roots") {
+                        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                            for rp in rows.flatten() {
+                                if !Path::new(&rp).exists() {
+                                    continue;
+                                }
+                                let covered = ro_paths.iter().any(|base| {
+                                    ag_mem_types::path_matches_prefix(&rp, base)
+                                });
+                                if !covered {
+                                    uncovered_roots.push(rp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for p in rt.list_projects()? {
             let vp = layout.vaults_dir().join(&p.vault_file);
-            let (mut vok, mut parity_ok, sver, mut ep_drift_cnt, mut pend_mismatch) =
+            let (mut vok, mut parity_ok, sver, mut ep_drift_cnt, mut pend_mismatch, vocab_cnt) =
                 if vp.exists() {
                     if fix && ensure_incremental_auto_vacuum(&vp).unwrap_or(false) {
                         fixed_actions.push(format!("{}: auto_vacuum=INCREMENTAL", p.vault_file));
@@ -306,11 +370,19 @@ pub fn cmd_doctor(
                                 .pending_wal_stats(&p.project_id)
                                 .map(|(c, _)| c)
                                 .unwrap_or(p.pending_wal_count);
-                            (i_ok, p_ok, sv, ep_d, actual_pend != p.pending_wal_count)
+                            let vc: i64 = v
+                                .conn()
+                                .query_row(
+                                    "SELECT COUNT(*) FROM vault_learned_vocab WHERE status = 'active'",
+                                    [],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0);
+                            (i_ok, p_ok, sv, ep_d, actual_pend != p.pending_wal_count, vc)
                         })
-                        .unwrap_or((false, false, None, 0, false))
+                        .unwrap_or((false, false, None, 0, false, 0))
                 } else {
-                    (true, true, Some(expected_ver.clone()), 0, false)
+                    (true, true, Some(expected_ver.clone()), 0, false, 0)
                 };
             if fix && vp.exists() && vok && (!parity_ok || ep_drift_cnt > 0 || pend_mismatch) {
                 if let Ok(pv_rw) = VaultStore::open_with_profile_rw(&vp, OpenProfile::AdminRw) {
@@ -364,13 +436,24 @@ pub fn cmd_doctor(
                 "fts_parity_ok": parity_ok,
                 "wal_episode_drift_count": ep_drift_cnt,
                 "pending_wal_count_mismatch": pend_mismatch,
+                "active_learned_vocab_count": vocab_cnt,
             }));
         }
+    }
+    if gc_state_orphans > 0 {
+        ok_all = false;
     }
     checks.push(serde_json::json!({
         "check": "project_vaults",
         "ok": vault_checks.iter().all(|v| v["ok"].as_bool().unwrap_or(false)),
         "vaults": vault_checks,
+    }));
+    checks.push(serde_json::json!({
+        "check": "v8_runtime_health",
+        "ok": gc_state_orphans == 0,
+        "gc_state_orphan_count": gc_state_orphans,
+        "pending_surfaced_backlog": pending_surfaced_backlog,
+        "sidecar_uncovered_project_roots": uncovered_roots,
     }));
 
     // 5. Bidirectional MANIFEST.sha256 + semantic mcp_config.json check

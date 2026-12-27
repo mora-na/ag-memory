@@ -10,12 +10,13 @@ use ag_mem_text::{
     build_dedup_sig_blob, clip_utf8_safe, decode_dedup_sig_blob, scrub_text, tokenize_query,
 };
 use ag_mem_types::{
-    now_ts, path_matches_prefix, AppError, AppResult, Config, DataLayout, ErrorCode, MemoryKind,
-    MemoryLayer, MemoryStatus, ProjectRecord, Scope, WalEventRecord,
+    now_ts, path_matches_prefix, AppError, AppResult, Config, DataLayout, ErrorCode, GcRunRecord,
+    GcTriggerMode, MemoryKind, MemoryLayer, MemoryOrigin, MemoryStatus, ProjectRecord, Scope,
+    WalEventRecord,
 };
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -445,8 +446,297 @@ fn collect_maintenance_tasks(
     tasks
 }
 
+/// Shared deterministic partition of pending WAL events into 3 disjoint classes.
+/// Called verbatim by BOTH `gc-gate` readiness evaluation and `gc_prepare_batch`,
+/// permanently eliminating split-brain `NO_WORK` dispatches.
+#[derive(Debug, Clone, Default)]
+pub struct PartitionedWal {
+    pub trivial_noise: Vec<(String, Vec<WalEventRecord>)>,
+    pub hot_in_flight: Vec<(String, Vec<WalEventRecord>)>,
+    pub eligible: Vec<(i64, String, Vec<WalEventRecord>)>,
+}
+
+pub fn partition_pending_wal_sessions(
+    raw_events: Vec<WalEventRecord>,
+    cfg: &Config,
+    now: i64,
+    force_hot: bool,
+) -> PartitionedWal {
+    let mut groups: BTreeMap<String, Vec<WalEventRecord>> = BTreeMap::new();
+    for ev in raw_events {
+        groups
+            .entry(ev.conversation_id.clone())
+            .or_default()
+            .push(ev);
+    }
+
+    let age_cut = now - cfg.gc.watermark_age_hours.max(1) * 3600;
+    let quiesce_cut = now - cfg.gc.quiescence_sec.max(0);
+    let mut out = PartitionedWal::default();
+    let mut non_noise_pending = 0usize;
+
+    for (cid, evs) in groups {
+        if is_trivial_file_edit_only_noise(&evs, now) {
+            out.trivial_noise.push((cid, evs));
+            continue;
+        }
+        non_noise_pending += evs.len();
+        let min_ts = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
+        let max_ts = evs.iter().map(|e| e.created_at).max().unwrap_or(0);
+        let has_stop = evs.iter().any(|e| e.event_type == "turn_stop");
+        let is_hot = !force_hot
+            && cfg.gc.quiescence_sec > 0
+            && !has_stop
+            && max_ts > quiesce_cut
+            && min_ts > age_cut;
+        if is_hot {
+            out.hot_in_flight.push((cid, evs));
+        } else {
+            out.eligible.push((min_ts, cid, evs));
+        }
+    }
+
+    out.eligible.sort_by_key(|(min_ts, _, _)| *min_ts);
+    // Preserve existing overflow release when hot backlog reaches 2x watermark_count
+    if out.eligible.is_empty()
+        && !out.hot_in_flight.is_empty()
+        && (force_hot || non_noise_pending >= cfg.gc.watermark_count.saturating_mul(2))
+    {
+        let drained = std::mem::take(&mut out.hot_in_flight);
+        for (cid, evs) in drained {
+            let min_ts = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
+            out.eligible.push((min_ts, cid, evs));
+        }
+        out.eligible.sort_by_key(|(min_ts, _, _)| *min_ts);
+    }
+    out
+}
+
+/// Signal weight for a single WAL event type (`file_edit` capped per-file-per-session to 3.0).
+fn compute_session_signal_score(evs: &[WalEventRecord]) -> (f64, bool, i64) {
+    let mut score = 0.0f64;
+    let mut has_stop = false;
+    let mut has_meaningful = false;
+    let mut max_ts = 0i64;
+    let mut file_edit_pts: HashMap<String, f64> = HashMap::new();
+
+    for ev in evs {
+        max_ts = max_ts.max(ev.created_at);
+        match ev.event_type.as_str() {
+            "plan_why" => {
+                score += 6.0;
+                has_meaningful = true;
+            }
+            "cmd_fix" => {
+                score += 5.0;
+                has_meaningful = true;
+            }
+            "turn_stop" => {
+                score += 4.0;
+                has_stop = true;
+            }
+            "cmd_fail" => {
+                score += 3.0;
+                has_meaningful = true;
+            }
+            "user_why" => {
+                score += 3.0;
+                has_meaningful = true;
+            }
+            "file_edit" => {
+                let paths = if ev.target_paths.is_empty() {
+                    vec!["(unknown)".to_string()]
+                } else {
+                    ev.target_paths.clone()
+                };
+                for p in paths {
+                    let cur = file_edit_pts.entry(p).or_insert(0.0);
+                    if *cur < 3.0 {
+                        *cur += 1.0;
+                        score += 1.0;
+                    }
+                }
+            }
+            _ => {
+                score += 1.0;
+            }
+        }
+    }
+    (score, has_stop && has_meaningful, max_ts)
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ProjectReadiness {
+    pub project_id: String,
+    pub slug: String,
+    pub pending_total: usize,
+    pub trivial_noise_count: usize,
+    pub hot_in_flight_sessions: usize,
+    pub eligible_sessions: usize,
+    pub eligible_wal_count: usize,
+    pub signal_score: f64,
+    pub completed_sessions: i64,
+    pub oldest_eligible_ts: i64,
+    pub oldest_completed_age_sec: i64,
+    pub is_due: bool,
+    pub reason: String,
+}
+
+fn load_pending_wal_events(
+    vault: &VaultStore,
+    project_id: &str,
+    limit: i64,
+) -> AppResult<Vec<WalEventRecord>> {
+    let mut stmt = vault
+        .conn()
+        .prepare(
+            "SELECT id, project_id, conversation_id, scope_branch, event_type, tool_name,
+                    target_paths_json, payload_json, processed_state, lease_id, created_at
+             FROM wal_events
+             WHERE project_id = ?1 AND processed_state = 'pending'
+             ORDER BY created_at ASC, id ASC
+             LIMIT ?2",
+        )
+        .map_err(|e| map_sqlite_err("prep_batch_sel", e))?;
+    let rows = stmt
+        .query_map(params![project_id, limit], |r| {
+            let pj: String = r.get(6)?;
+            Ok(WalEventRecord {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                conversation_id: r.get(2)?,
+                scope_branch: r.get(3)?,
+                event_type: r.get(4)?,
+                tool_name: r.get(5)?,
+                target_paths: serde_json::from_str(&pj).unwrap_or_default(),
+                payload_json: r.get(7)?,
+                processed_state: r.get(8)?,
+                lease_id: r.get(9)?,
+                created_at: r.get(10)?,
+            })
+        })
+        .map_err(|e| map_sqlite_err("prep_batch_rows", e))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| map_sqlite_err("prep_batch_row", e))?);
+    }
+    Ok(out)
+}
+
+/// Evaluate project GC readiness using the exact same `partition_pending_wal_sessions`
+/// kernel as `gc_prepare_batch`. Computes `signal_score` & `completed_sessions` on `eligible` ONLY.
+pub fn evaluate_project_readiness(
+    vault: &VaultStore,
+    project_id: &str,
+    slug: &str,
+    cfg: &Config,
+    trigger_mode: GcTriggerMode,
+    force_hot: bool,
+    now: i64,
+) -> AppResult<(ProjectReadiness, PartitionedWal)> {
+    let raw = load_pending_wal_events(vault, project_id, 1000)?;
+    let pending_total = raw.len();
+    let part = partition_pending_wal_sessions(raw, cfg, now, force_hot);
+    let trivial_noise_count: usize = part.trivial_noise.iter().map(|(_, e)| e.len()).sum();
+    let eligible_wal_count: usize = part.eligible.iter().map(|(_, _, e)| e.len()).sum();
+    let mut signal_score = 0.0f64;
+    let mut completed_sessions = 0i64;
+    let mut oldest_eligible_ts = 0i64;
+    let mut oldest_completed_ts = 0i64;
+
+    for (min_ts, _, evs) in &part.eligible {
+        if oldest_eligible_ts == 0 || *min_ts < oldest_eligible_ts {
+            oldest_eligible_ts = *min_ts;
+        }
+        let (sc, is_completed, sess_max_ts) = compute_session_signal_score(evs);
+        signal_score += sc;
+        if is_completed {
+            completed_sessions += 1;
+            if oldest_completed_ts == 0 || sess_max_ts < oldest_completed_ts {
+                oldest_completed_ts = sess_max_ts;
+            }
+        }
+    }
+    let oldest_completed_age_sec = if oldest_completed_ts > 0 {
+        (now - oldest_completed_ts).max(0)
+    } else {
+        0
+    };
+    let age_cut = now - cfg.gc.watermark_age_hours.max(1) * 3600;
+
+    let (is_due, reason) = if part.eligible.is_empty() {
+        if !part.hot_in_flight.is_empty() {
+            (false, "quiescent_deferred".to_string())
+        } else if trivial_noise_count > 0 {
+            (false, "trivial_noise_only".to_string())
+        } else {
+            (false, "no_pending_wal".to_string())
+        }
+    } else if trigger_mode == GcTriggerMode::Manual {
+        (true, "manual_trigger".to_string())
+    } else if signal_score >= cfg.gc.watermark_signal_score {
+        (true, "signal_watermark".to_string())
+    } else if completed_sessions >= 1
+        && oldest_completed_age_sec >= cfg.gc.completed_session_age_sec
+    {
+        (true, "completed_session_age".to_string())
+    } else if eligible_wal_count >= cfg.gc.watermark_count {
+        (true, "count_watermark".to_string())
+    } else if oldest_eligible_ts > 0 && oldest_eligible_ts <= age_cut {
+        (true, "age_watermark".to_string())
+    } else {
+        (false, "below_watermark".to_string())
+    };
+
+    let readiness = ProjectReadiness {
+        project_id: project_id.to_string(),
+        slug: slug.to_string(),
+        pending_total,
+        trivial_noise_count,
+        hot_in_flight_sessions: part.hot_in_flight.len(),
+        eligible_sessions: part.eligible.len(),
+        eligible_wal_count,
+        signal_score: (signal_score * 100.0).round() / 100.0,
+        completed_sessions,
+        oldest_eligible_ts,
+        oldest_completed_age_sec,
+        is_due,
+        reason,
+    };
+    Ok((readiness, part))
+}
+
+fn prune_noise_sessions_in_tx(
+    v: &VaultStore,
+    project_id: &str,
+    noise: &[(String, Vec<WalEventRecord>)],
+    now: i64,
+) -> AppResult<usize> {
+    let mut pruned_count = 0usize;
+    if noise.is_empty() {
+        return Ok(0);
+    }
+    let mut upd = v
+        .conn()
+        .prepare("UPDATE wal_events SET processed_state = 'pruned', lease_id = NULL WHERE id = ?1")
+        .map_err(|e| map_sqlite_err("prep_prune_prep", e))?;
+    for (cid, evs) in noise {
+        for ev in evs {
+            upd.execute([ev.id])
+                .map_err(|e| map_sqlite_err("prep_prune_exec", e))?;
+        }
+        pruned_count += evs.len();
+        let br = evs
+            .last()
+            .map(|e| e.scope_branch.clone())
+            .unwrap_or_else(|| "*".to_string());
+        let _ = v.recompute_wal_episode_in_tx(project_id, cid, &br, false, false, now);
+    }
+    Ok(pruned_count)
+}
+
 /// Claim 1-3 complete conversations into a 2-tier `envelope_version = 2` distillation batch
-/// with quiescence guard, `file_edit_only` 3-way routing, and zero-escalation maintenance tasks.
+/// with shared `partition_pending_wal_sessions`, `file_edit_only` 3-way routing, and maintenance tasks.
 pub fn gc_prepare_batch(
     vault: &VaultStore,
     project_id: &str,
@@ -466,124 +756,28 @@ pub fn gc_prepare_batch(
     let expires_at = now + cfg.gc.lease_ttl_sec.max(60);
     let pid = std::process::id() as i64;
     let start_us = proc_start_us(std::process::id() as i32).unwrap_or(0);
-    let age_cut = now - cfg.gc.watermark_age_hours.max(1) * 3600;
-    let quiesce_cut = now - cfg.gc.quiescence_sec.max(0);
 
     let (leased_events, auto_pruned) = vault.with_write_tx("gc_prepare_batch", |v| {
         let fetch_cap = (raw_cap * 4).clamp(raw_cap, 1000) as i64;
-        let mut stmt = v
-            .conn()
-            .prepare(
-                "SELECT id, project_id, conversation_id, scope_branch, event_type, tool_name,
-                        target_paths_json, payload_json, processed_state, lease_id, created_at
-                 FROM wal_events
-                 WHERE project_id = ?1 AND processed_state = 'pending'
-                 ORDER BY created_at ASC, id ASC
-                 LIMIT ?2",
-            )
-            .map_err(|e| map_sqlite_err("prep_batch_sel", e))?;
-        let rows = stmt
-            .query_map(params![project_id, fetch_cap], |r| {
-                let pj: String = r.get(6)?;
-                Ok(WalEventRecord {
-                    id: r.get(0)?,
-                    project_id: r.get(1)?,
-                    conversation_id: r.get(2)?,
-                    scope_branch: r.get(3)?,
-                    event_type: r.get(4)?,
-                    tool_name: r.get(5)?,
-                    target_paths: serde_json::from_str(&pj).unwrap_or_default(),
-                    payload_json: r.get(7)?,
-                    processed_state: r.get(8)?,
-                    lease_id: r.get(9)?,
-                    created_at: r.get(10)?,
-                })
-            })
-            .map_err(|e| map_sqlite_err("prep_batch_rows", e))?;
-
-        let mut raw_events: Vec<WalEventRecord> = Vec::new();
-        for row in rows {
-            raw_events.push(row.map_err(|e| map_sqlite_err("prep_batch_row", e))?);
-        }
+        let raw_events = load_pending_wal_events(v, project_id, fetch_cap)?;
         if raw_events.is_empty() {
             return Ok((Vec::new(), 0usize));
         }
 
-        let mut groups: BTreeMap<String, Vec<WalEventRecord>> = BTreeMap::new();
-        for ev in raw_events {
-            groups
-                .entry(ev.conversation_id.clone())
-                .or_default()
-                .push(ev);
-        }
-
-        // Rule 1: silently auto-prune trivial aged file_edit_only noise conversations
-        let mut pruned_count = 0usize;
-        let mut remaining_groups: Vec<(i64, i64, bool, String, Vec<WalEventRecord>)> = Vec::new();
-        for (cid, evs) in groups {
-            if is_trivial_file_edit_only_noise(&evs, now) {
-                let mut upd = v
-                    .conn()
-                    .prepare(
-                        "UPDATE wal_events SET processed_state = 'pruned', lease_id = NULL WHERE id = ?1",
-                    )
-                    .map_err(|e| map_sqlite_err("prep_prune_prep", e))?;
-                for ev in &evs {
-                    upd.execute([ev.id])
-                        .map_err(|e| map_sqlite_err("prep_prune_exec", e))?;
-                }
-                pruned_count += evs.len();
-                let br = evs
-                    .last()
-                    .map(|e| e.scope_branch.clone())
-                    .unwrap_or_else(|| "*".to_string());
-                let _ = v.recompute_wal_episode_in_tx(project_id, &cid, &br, false, false, now);
-                continue;
-            }
-            let min_ts = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
-            let max_ts = evs.iter().map(|e| e.created_at).max().unwrap_or(0);
-            let has_stop = evs.iter().any(|e| e.event_type == "turn_stop");
-            remaining_groups.push((min_ts, max_ts, has_stop, cid, evs));
-        }
-
-        if remaining_groups.is_empty() {
-            return Ok((Vec::new(), pruned_count));
-        }
-
-        // Sort oldest conversation first; apply quiescence guard for active in-flight sessions
-        remaining_groups.sort_by_key(|(min_ts, _, _, _, _)| *min_ts);
-        let total_pending: usize = remaining_groups.iter().map(|g| g.4.len()).sum();
-        let force_hot_session = total_pending >= cfg.gc.watermark_count.saturating_mul(2);
-
-        let mut eligible: Vec<(i64, Vec<WalEventRecord>)> = Vec::new();
-        let mut skipped_hot: Vec<(i64, Vec<WalEventRecord>)> = Vec::new();
-        for (min_ts, max_ts, has_stop, _cid, evs) in remaining_groups {
-            let is_hot = cfg.gc.quiescence_sec > 0
-                && !has_stop
-                && max_ts > quiesce_cut
-                && min_ts > age_cut;
-            if is_hot {
-                skipped_hot.push((min_ts, evs));
-            } else {
-                eligible.push((min_ts, evs));
-            }
-        }
-        if eligible.is_empty() && force_hot_session {
-            eligible = skipped_hot;
-        }
-        if eligible.is_empty() {
+        let part = partition_pending_wal_sessions(raw_events, cfg, now, false);
+        let pruned_count = prune_noise_sessions_in_tx(v, project_id, &part.trivial_noise, now)?;
+        if part.eligible.is_empty() {
             return Ok((Vec::new(), pruned_count));
         }
 
         let mut selected: Vec<WalEventRecord> = Vec::new();
         let mut session_count = 0usize;
-        for (idx, (_, mut conv_evs)) in eligible.into_iter().enumerate() {
+        for (idx, (_, _, mut conv_evs)) in part.eligible.into_iter().enumerate() {
             if session_count >= 3 {
                 break;
             }
             if selected.is_empty() && idx == 0 {
                 if conv_evs.len() > raw_cap {
-                    // Split extreme sessions cleanly at the last `turn_stop` within raw_cap
                     let split_at = conv_evs[..raw_cap]
                         .iter()
                         .rposition(|e| e.event_type == "turn_stop")
@@ -963,6 +1157,7 @@ pub fn gc_commit_batch(
                 layer: eff_layer,
                 status: item.status,
                 pinned: false,
+                origin: MemoryOrigin::GcFlash,
                 title: item.title.clone(),
                 summary: item.summary.clone(),
                 why_context: eff_why,
@@ -1239,6 +1434,8 @@ pub fn gc_prune_all(
     let mut reclaimed_leases = 0usize;
 
     let rt = RuntimeStore::open_rw(&layout.runtime_db())?;
+    // Drain all pending `surfaced_count` entries BEFORE pruning old `session_seen` rows!
+    let _ = flush_all_pending_surfaced(layout, &rt, cfg, now);
     let expired_cmds = rt.expire_stale_pending_cmds_all(1800, 7200, now)?;
     let pruned_roots = rt.prune_dead_project_roots(7 * 86_400, now)?;
     let (pruned_sessions, pruned_cmds) =
@@ -1292,11 +1489,8 @@ pub fn gc_prune_all(
     }
 
     let pruned_telemetry = if layout.telemetry_db().exists() {
-        TelemetryStore::open_rw(&layout.telemetry_db(), cfg.telemetry.busy_timeout_ms)?.prune(
-            cfg.retention.telemetry_days,
-            cfg.retention.telemetry_max_rows,
-            now,
-        )?
+        TelemetryStore::open_rw(&layout.telemetry_db(), cfg.telemetry.busy_timeout_ms)?
+            .prune_v8(&cfg.retention, now)?
     } else {
         0
     };
@@ -1536,25 +1730,124 @@ fn settle_dispatched_projects(layout: &DataLayout, rt: &RuntimeStore, cfg: &Conf
     settled
 }
 
-/// Periodic `gc-gate` execution using an explicit asynchronous Dispatch FSM
-/// (`idle -> dispatched -> idle | timeout_reclaimed | spawn_failed`),
-/// short critical-section `coord_lease("gc_gate", 60s)`, bounded `stdout + stderr` capture,
-/// full spawn telemetry, and unified online Backup v2.
+/// Crash-ordered drain of ALL `session_seen.pending_surfaced_json` queues into their target Vaults.
+pub fn flush_all_pending_surfaced(
+    layout: &DataLayout,
+    rt: &RuntimeStore,
+    cfg: &Config,
+    now: i64,
+) -> AppResult<usize> {
+    let sessions = rt.list_sessions_with_pending_surfaced(500)?;
+    if sessions.is_empty() {
+        return Ok(0);
+    }
+    let idem_ttl = cfg
+        .retention
+        .wal_idempotency_days
+        .max(cfg.retention.session_seen_days + 1)
+        * 86_400;
+    let projects: HashMap<String, String> = rt
+        .list_projects()?
+        .into_iter()
+        .map(|p| (p.project_id, p.vault_file))
+        .collect();
+    let mut flushed_total = 0usize;
+
+    for (chash, items) in sessions {
+        let mut by_pid: HashMap<String, Vec<ag_mem_types::PendingSurfacedItem>> = HashMap::new();
+        for it in items {
+            by_pid.entry(it.project_id.clone()).or_default().push(it);
+        }
+        let mut acked_seqs = Vec::new();
+        for (pid, batch) in by_pid {
+            let vp = if pid == ag_mem_types::GLOBAL_PROJECT_ID {
+                layout.global_vault_db()
+            } else if let Some(vf) = projects.get(&pid) {
+                layout.vaults_dir().join(vf)
+            } else {
+                // Unknown project: ack to prevent permanent queue stuckness
+                acked_seqs.extend(batch.into_iter().map(|i| i.seq));
+                continue;
+            };
+            if !vp.exists() {
+                acked_seqs.extend(batch.into_iter().map(|i| i.seq));
+                continue;
+            }
+            if let Ok(v) = VaultStore::open_rw(&vp) {
+                if let Ok(done) = v.flush_surfaced_idempotent(&chash, &batch, idem_ttl, now) {
+                    flushed_total += done.len();
+                    acked_seqs.extend(done);
+                }
+            }
+        }
+        if !acked_seqs.is_empty() {
+            let _ = rt.ack_pending_surfaced_seqs(&chash, &acked_seqs, now);
+        }
+    }
+    Ok(flushed_total)
+}
+
+/// Public default `run_gc_gate` wrapper (`GcTriggerMode::Cron`).
 pub fn run_gc_gate(
     layout: &DataLayout,
     cfg: &Config,
     spawn_cmd: &[String],
 ) -> AppResult<serde_json::Value> {
+    run_gc_gate_with_opts(layout, cfg, spawn_cmd, GcTriggerMode::Cron, false, None)
+}
+
+/// Unified v8 `gc-gate` execution:
+/// - RAII `CoordLeaseGuard("gc_gate", 60s)` (zero leaked leases on error/panic).
+/// - Shared `evaluate_project_readiness` / `partition_pending_wal_sessions` (zero `NO_WORK` split-brain).
+/// - `runtime_meta` global keys + `gc_state.(last_sweep_at, last_sweep_outcome)` FK-clean schema.
+/// - Drains `pending_surfaced_json` + steps bounded `optimizer`.
+/// - Logs 100% of outcomes to `telemetry.db:gc_runs` and emits a 1-line JSON summary to `stderr`.
+pub fn run_gc_gate_with_opts(
+    layout: &DataLayout,
+    cfg: &Config,
+    spawn_cmd: &[String],
+    trigger_mode: GcTriggerMode,
+    force_hot: bool,
+    target_project_id: Option<&str>,
+) -> AppResult<serde_json::Value> {
+    let t0 = Instant::now();
     let now = now_ts();
+    let run_id = format!("G-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let rt = RuntimeStore::open_rw(&layout.runtime_db())?;
-    let lease_ttl = cfg.gc.spawn_timeout_sec.max(60) + 30;
-    if !rt.try_acquire_coord_lease("gc_gate", lease_ttl, now)? {
-        return Ok(serde_json::json!({ "status": "busy_lease_held" }));
-    }
+
+    let Some(_lease_guard) = rt.try_acquire_coord_lease_guard("gc_gate", 60, now)? else {
+        let rec = GcRunRecord {
+            run_id: run_id.clone(),
+            ts: now,
+            trigger_mode: trigger_mode.as_str().to_string(),
+            decision: "busy_lease_held".to_string(),
+            skip_reason_code: "coord_lease_busy".to_string(),
+            duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            ..GcRunRecord::default()
+        };
+        TelemetryStore::log_gc_run_best_effort(&layout.telemetry_db(), &cfg.telemetry, &rec);
+        eprintln!(
+            "{}",
+            serde_json::json!({"gc_gate": "busy_lease_held", "run_id": run_id, "trigger": trigger_mode.as_str()})
+        );
+        return Ok(serde_json::json!({ "status": "busy_lease_held", "run_id": run_id }));
+    };
 
     let policy = WorkspacePolicy::from_env();
+    let mut rec = GcRunRecord {
+        run_id: run_id.clone(),
+        ts: now,
+        trigger_mode: trigger_mode.as_str().to_string(),
+        decision: "idle".to_string(),
+        readiness_json: "[]".to_string(),
+        ..GcRunRecord::default()
+    };
+
     let outcome = (|| -> AppResult<serde_json::Value> {
-        let mut global_st = rt.get_gc_state("__global_gate__")?;
+        let _ = flush_all_pending_surfaced(layout, &rt, cfg, now);
+
+        let mut last_prune_at = rt.get_meta_i64("gc_gate.last_prune_at")?;
+        let mut last_backup_at = rt.get_meta_i64("gc_gate.last_backup_at")?;
         let mut did_prune = false;
         let mut did_backup = false;
         let mut backup_failed = false;
@@ -1562,9 +1855,10 @@ pub fn run_gc_gate(
         let mut evicted_backups = 0usize;
         let mut swept_projects = 0usize;
 
-        if now - global_st.last_prune_at >= 86_400 {
+        if now - last_prune_at >= 86_400 {
             let _ = gc_prune_all(layout, cfg, None, &policy)?;
-            global_st.last_prune_at = now;
+            last_prune_at = now;
+            rt.set_meta_i64("gc_gate.last_prune_at", last_prune_at)?;
             did_prune = true;
         } else {
             for p in rt.list_projects()? {
@@ -1582,15 +1876,13 @@ pub fn run_gc_gate(
             }
         }
 
-        // Settle any previously dispatched async GC runs before checking due projects
         let settled_dispatches = settle_dispatched_projects(layout, &rt, cfg, now);
 
         let bg_interval = cfg.drift.bg_sweep_interval_sec.max(60);
         let sweep_deadline_ms = cfg.drift.gc_sweep_deadline_sec.max(1) * 1000;
         for p in rt.list_projects()? {
-            let key = format!("sweep:{}", p.project_id);
-            let st = rt.get_gc_state(&key)?;
-            if st.updated_at == 0 || (now - st.updated_at) >= bg_interval {
+            let mut st = rt.get_gc_state(&p.project_id)?;
+            if st.last_sweep_at == 0 || (now - st.last_sweep_at) >= bg_interval {
                 let vp = layout.vaults_dir().join(&p.vault_file);
                 let mut sweep_outcome = "ok".to_string();
                 if vp.exists() {
@@ -1610,19 +1902,31 @@ pub fn run_gc_gate(
                                 sweep_outcome = "partial_timeout".to_string();
                             } else if rep.skipped_unreadable_root {
                                 sweep_outcome = "skipped_unreadable_root".to_string();
+                                TelemetryStore::log_best_effort(
+                                    &layout.telemetry_db(),
+                                    "gc_gate",
+                                    "sweep",
+                                    "warn",
+                                    &p.project_id,
+                                    &p.slug,
+                                    "",
+                                    0.0,
+                                    "skipped_unreadable_root",
+                                    "project root unreadable in sidecar sandbox; run `ag-memory doctor --fix`",
+                                    &serde_json::json!({ "root_path": p.root_path }),
+                                );
                             }
                         }
                     }
                 }
-                let mut nst = st;
-                nst.updated_at = now;
-                nst.last_outcome = sweep_outcome;
-                let _ = rt.save_gc_state(&nst);
+                st.last_sweep_at = now;
+                st.last_sweep_outcome = sweep_outcome;
+                st.updated_at = now;
+                let _ = rt.save_gc_state(&st);
             }
         }
 
-        // 72h unified online Backup v2 (evict_old_backups strictly touches `auto-*` dirs only)
-        if now - global_st.last_backup_at >= cfg.gc.backup_interval_hours.max(1) * 3600 {
+        if now - last_backup_at >= cfg.gc.backup_interval_hours.max(1) * 3600 {
             let evict_rep = evict_old_backups(
                 &layout.backups_dir(),
                 cfg.gc.backup_retain_count,
@@ -1653,7 +1957,8 @@ pub fn run_gc_gate(
                 let bdir = layout.backups_dir().join(format!("auto-{now}"));
                 match create_backup_v2(layout, &bdir) {
                     Ok(_) => {
-                        global_st.last_backup_at = now;
+                        last_backup_at = now;
+                        rt.set_meta_i64("gc_gate.last_backup_at", last_backup_at)?;
                         did_backup = true;
                     }
                     Err(err) => {
@@ -1676,27 +1981,116 @@ pub fn run_gc_gate(
             }
         }
 
-        let due_proj = pick_due_project_for_gc(layout, cfg, now, true, &policy)?;
-        let due_project_id = due_proj.as_ref().map(|p| p.project_id.clone());
+        // Step bounded self-regressive optimizer (pure deterministic Rust, zero LLM)
+        let mut did_optimize = false;
+        if cfg.optimizer.enabled && cfg.optimizer.mode != "off" {
+            if let Ok(reps) = crate::optimizer::step_all_projects(layout, &rt, now) {
+                did_optimize = reps.iter().any(|r| r.next_state != "observing" && r.next_state != "off");
+            }
+        }
 
+        // Shared readiness evaluation across eligible projects (with Tier-0 noise auto-pruning!)
+        let mut readiness_list: Vec<ProjectReadiness> = Vec::new();
+        let mut due_candidates: Vec<(i64, i64, f64, ProjectRecord, ProjectReadiness)> = Vec::new();
+        let mut any_quiescent = false;
+        let mut any_backoff = false;
+        let mut any_dispatched = false;
+        let mut any_noise_pruned = false;
+
+        for p in rt.list_projects()? {
+            if !policy.allows_path(&p.root_path) {
+                continue;
+            }
+            if let Some(tpid) = target_project_id {
+                if p.project_id != tpid {
+                    continue;
+                }
+            }
+            if p.pending_wal_count <= 0 && !force_hot {
+                continue;
+            }
+            let vp = layout.vaults_dir().join(&p.vault_file);
+            let Ok(pv) = VaultStore::open_rw(&vp) else {
+                continue;
+            };
+            let (readiness, part) = evaluate_project_readiness(
+                &pv,
+                &p.project_id,
+                &p.slug,
+                cfg,
+                trigger_mode,
+                force_hot,
+                now,
+            )?;
+
+            if !part.trivial_noise.is_empty() {
+                if let Ok(n) = pv.with_write_tx("gc_gate_prune_noise", |v| {
+                    prune_noise_sessions_in_tx(v, &p.project_id, &part.trivial_noise, now)
+                }) {
+                    if n > 0 {
+                        any_noise_pruned = true;
+                        if let Ok((pend, old)) = pv.pending_wal_stats(&p.project_id) {
+                            let _ = rt.update_project_pending_stats(&p.project_id, pend, old, now);
+                        }
+                    }
+                }
+            }
+
+            let pst = rt.get_gc_state(&p.project_id)?;
+            if pst.dispatch_state == "dispatched" {
+                any_dispatched = true;
+                readiness_list.push(readiness);
+                continue;
+            }
+            if pst.next_retry_at > now && trigger_mode == GcTriggerMode::Cron {
+                any_backoff = true;
+                readiness_list.push(readiness);
+                continue;
+            }
+            if readiness.reason == "quiescent_deferred" {
+                any_quiescent = true;
+            }
+            if readiness.is_due {
+                due_candidates.push((
+                    readiness.oldest_eligible_ts,
+                    pst.last_gc_at,
+                    -readiness.signal_score,
+                    p,
+                    readiness.clone(),
+                ));
+            }
+            readiness_list.push(readiness);
+        }
+
+        due_candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        });
+
+        let selected = due_candidates.into_iter().next();
         let mut spawned = false;
         let mut conversation_id = String::new();
-        let mut status = if due_project_id.is_some() {
-            "work_due"
-        } else {
-            "idle"
-        }
-        .to_string();
+        let decision: &str;
+        let mut skip_reason_code = String::new();
+        let mut due_project_id: Option<String> = None;
+        let mut due_slug = String::new();
+        let mut pending_before = 0i64;
+        let mut signal_score = 0.0f64;
+        let mut completed_sessions = 0i64;
+        let mut err_msg = String::new();
 
-        if let Some(ref dp) = due_proj {
+        if let Some((_, _, _, dp, rdy)) = selected {
+            due_project_id = Some(dp.project_id.clone());
+            due_slug = dp.slug.clone();
+            pending_before = rdy.pending_total as i64;
+            signal_score = rdy.signal_score;
+            completed_sessions = rdy.completed_sessions;
             let mut pst = rt.get_gc_state(&dp.project_id)?;
-            // Re-check in-flight guard atomically under coord_lease
-            if pst.dispatch_state == "dispatched" {
-                status = "already_dispatched".to_string();
-            } else if let Some((prog, raw_args)) = spawn_cmd.split_first() {
-                let pending_before = dp.pending_wal_count;
+
+            if let Some((prog, raw_args)) = spawn_cmd.split_first() {
                 let spawn_start = now_ts();
-                let committed_before = count_committed_leases_since(layout, dp, spawn_start);
+                let committed_before = count_committed_leases_since(layout, &dp, spawn_start);
                 let args: Vec<String> = raw_args
                     .iter()
                     .map(|a| a.replace("{DUE_PROJECT_ID}", &dp.project_id))
@@ -1714,7 +2108,7 @@ pub fn run_gc_gate(
                     pst.dispatch_committed_before = committed_before;
                     pst.last_outcome = "dispatched".to_string();
                     spawned = true;
-                    status = "dispatched".to_string();
+                    decision = "dispatched";
                 } else {
                     pst.dispatch_state = "spawn_failed".to_string();
                     pst.fail_count += 1;
@@ -1723,7 +2117,8 @@ pub fn run_gc_gate(
                     let mins = cfg.gc.backoff_minutes.get(idx).copied().unwrap_or(60);
                     pst.next_retry_at = now_ts() + mins * 60;
                     pst.last_outcome = "spawn_failed".to_string();
-                    status = "spawn_failed".to_string();
+                    decision = "spawn_failed";
+                    err_msg = out.stderr_tail.clone();
                 }
                 let _ = rt.save_gc_state(&pst);
 
@@ -1741,32 +2136,95 @@ pub fn run_gc_gate(
                     &serde_json::json!({
                         "conversation_id": conversation_id,
                         "pending_before": pending_before,
-                        "committed_before": committed_before,
+                        "signal_score": signal_score,
+                        "completed_sessions": completed_sessions,
+                        "trigger_mode": trigger_mode.as_str(),
                         "stderr_tail": out.stderr_tail,
                     }),
                 );
+            } else {
+                decision = "work_due_no_spawn";
+                skip_reason_code = "no_spawn_cmd".to_string();
             }
+        } else if any_dispatched {
+            decision = "already_dispatched";
+            skip_reason_code = "dispatch_in_flight".to_string();
+        } else if any_backoff {
+            decision = "backoff_deferred";
+            skip_reason_code = "retry_backoff_active".to_string();
+        } else if any_quiescent {
+            decision = "quiescent_deferred";
+            skip_reason_code = "hot_sessions_only".to_string();
+        } else {
+            decision = "idle";
+            skip_reason_code = if any_noise_pruned {
+                "trivial_noise_pruned".to_string()
+            } else if readiness_list.is_empty() {
+                "no_pending_wal".to_string()
+            } else {
+                "below_watermark".to_string()
+            };
         }
 
-        global_st.updated_at = now_ts();
-        global_st.last_outcome = status.clone();
-        rt.save_gc_state(&global_st)?;
+        rt.set_meta_i64("gc_gate.last_run_at", now_ts())?;
+        rt.set_meta("gc_gate.last_outcome", decision)?;
+
+        rec.decision = decision.to_string();
+        rec.skip_reason_code = skip_reason_code.clone();
+        rec.due_project_id = due_project_id.clone().unwrap_or_default();
+        rec.due_slug = due_slug;
+        rec.pending_before = pending_before;
+        rec.signal_score = signal_score;
+        rec.completed_sessions = completed_sessions;
+        rec.settled_dispatches = settled_dispatches as i64;
+        rec.swept_projects = swept_projects as i64;
+        rec.did_prune = did_prune;
+        rec.did_backup = did_backup;
+        rec.did_optimize = did_optimize;
+        rec.spawned = spawned;
+        rec.conversation_id = conversation_id.clone();
+        rec.readiness_json = serde_json::to_string(&readiness_list).unwrap_or_else(|_| "[]".to_string());
+        rec.error = err_msg;
 
         Ok(serde_json::json!({
-            "status": status,
+            "run_id": run_id,
+            "trigger_mode": trigger_mode.as_str(),
+            "status": decision,
+            "skip_reason_code": skip_reason_code,
             "due_project_id": due_project_id,
             "conversation_id": conversation_id,
+            "signal_score": signal_score,
+            "completed_sessions": completed_sessions,
             "settled_dispatches": settled_dispatches,
             "did_prune": did_prune,
             "did_backup": did_backup,
+            "did_optimize": did_optimize,
             "backup_failed": backup_failed,
             "backup_skipped_hard_cap": backup_skipped_hard_cap,
             "evicted_backups": evicted_backups,
             "swept_projects": swept_projects,
             "spawned": spawned,
+            "readiness": readiness_list,
         }))
     })();
 
-    let _ = rt.release_coord_lease("gc_gate");
+    rec.duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if let Err(ref e) = outcome {
+        rec.error = e.to_string();
+    }
+    TelemetryStore::log_gc_run_best_effort(&layout.telemetry_db(), &cfg.telemetry, &rec);
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "gc_gate": rec.decision,
+            "reason": rec.skip_reason_code,
+            "run_id": rec.run_id,
+            "trigger": rec.trigger_mode,
+            "due_project_id": rec.due_project_id,
+            "signal_score": rec.signal_score,
+            "spawned": rec.spawned,
+            "ms": (rec.duration_ms * 100.0).round() / 100.0,
+        })
+    );
     outcome
 }

@@ -1,17 +1,21 @@
 use ag_mem_store::{
-    assert_not_symlink, create_backup_v2, ensure_dir_secure, move_to_trash, OpenProfile,
+    assert_not_symlink, create_backup_v2_with_opts, ensure_dir_secure, move_to_trash, OpenProfile,
     RuntimeStore, VaultStore,
 };
 use ag_mem_types::{now_ts, AppError, AppResult, DataLayout, ErrorCode};
 use std::path::{Path, PathBuf};
 
 /// Create a structured Backup v2 directory using the canonical online SQLite Backup v2 engine.
-pub fn cmd_backup(layout: &DataLayout, out_dir: Option<&Path>) -> AppResult<serde_json::Value> {
+pub fn cmd_backup(
+    layout: &DataLayout,
+    out_dir: Option<&Path>,
+    include_telemetry: bool,
+) -> AppResult<serde_json::Value> {
     let now = now_ts();
     let target = out_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| layout.backups_dir().join(format!("manual-{now}")));
-    let report = create_backup_v2(layout, &target)?;
+    let report = create_backup_v2_with_opts(layout, &target, include_telemetry)?;
     Ok(serde_json::to_value(report)?)
 }
 

@@ -396,6 +396,7 @@ pub fn op_record(
             layer: req.layer,
             status: req.status,
             pinned: req.pinned,
+            origin: req.origin,
             title: ag_mem_text::clip_utf8_safe(title, 140),
             summary: ag_mem_text::clip_utf8_safe(summary, 360),
             why_context: ag_mem_text::clip_utf8_safe(req.why_context.trim(), 1200),

@@ -14,7 +14,9 @@ pub use target::{
 pub use update::{op_archive, op_feedback, op_propose_pin, op_update};
 pub use write::{op_record, seed_aliases_if_sparse};
 
-use ag_mem_types::{AppError, ErrorCode, MemoryKind, MemoryLayer, MemoryStatus, Scope};
+use ag_mem_types::{
+    AppError, ErrorCode, MemoryKind, MemoryLayer, MemoryOrigin, MemoryStatus, Scope,
+};
 use rusqlite::InterruptHandle;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +92,7 @@ pub struct RecordRequest {
     pub layer: MemoryLayer,
     pub status: MemoryStatus,
     pub pinned: bool,
+    pub origin: MemoryOrigin,
     pub title: String,
     pub summary: String,
     pub why_context: String,

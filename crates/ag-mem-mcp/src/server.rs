@@ -1,6 +1,7 @@
 use crate::dispatch::{
-    dispatch_tool, handle_resource_read, is_write_tool, resource_definitions, tool_definitions,
-    write_scope_key, CancelToken, McpContext, SERVER_INSTRUCTIONS, SUPPORTED_PROTOCOLS,
+    dispatch_tool_with_meta, handle_resource_read, is_write_tool, resource_definitions,
+    tool_definitions, write_scope_key, CancelToken, McpContext, SERVER_INSTRUCTIONS,
+    SUPPORTED_PROTOCOLS,
 };
 use crate::framing::{write_frame, FrameDecoder, FrameMode};
 use ag_mem_store::WorkspacePolicy;
@@ -597,8 +598,6 @@ fn handle_incoming_frame(
 
 fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) -> Option<Value> {
     let t0 = Instant::now();
-    let (cfg, _) = state.ctx.layout.load_config_checked();
-    let _ = cfg;
     match item.method.as_str() {
         "tools/call" => {
             let tool_name = item
@@ -622,26 +621,34 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                 .as_ref()
                 .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
 
-            let res = dispatch_tool(&state.ctx, tool_name, &args, &item.cancel);
+            let res = dispatch_tool_with_meta(&state.ctx, tool_name, &args, &item.cancel);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let pid = args.get("project_id").and_then(Value::as_str).unwrap_or("");
+            let arg_pid = args.get("project_id").and_then(Value::as_str).unwrap_or("");
 
             match res {
-                Ok(val) => {
+                Ok(dr) => {
+                    let pid = if !dr.meta.project_id.is_empty() {
+                        dr.meta.project_id.as_str()
+                    } else {
+                        arg_pid
+                    };
                     state.ctx.telemetry.log(
                         "mcp",
                         tool_name,
                         "info",
                         pid,
-                        "",
+                        &dr.meta.slug,
                         "",
                         elapsed_ms,
-                        "ok",
+                        &dr.meta.outcome,
                         "",
-                        &json!({}),
+                        &json!({
+                            "hit_count": dr.meta.hit_count,
+                            "trace_id": dr.meta.trace_id,
+                        }),
                     );
-                    let text =
-                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    let text = serde_json::to_string_pretty(&dr.payload)
+                        .unwrap_or_else(|_| "{}".to_string());
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": item.req_id,
@@ -656,7 +663,7 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                         "mcp",
                         tool_name,
                         "warn",
-                        pid,
+                        arg_pid,
                         "",
                         "",
                         elapsed_ms,
@@ -671,7 +678,7 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                         "mcp",
                         tool_name,
                         "warn",
-                        pid,
+                        arg_pid,
                         "",
                         "",
                         elapsed_ms,
@@ -694,13 +701,55 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
         }
         "resources/read" => {
             let uri = item.params.get("uri").and_then(Value::as_str).unwrap_or("");
-            match handle_resource_read(&state.ctx, uri, &item.cancel) {
-                Ok(val) => Some(json!({ "jsonrpc": "2.0", "id": item.req_id, "result": val })),
+            let res = handle_resource_read(&state.ctx, uri, &item.cancel);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match res {
+                Ok(val) => {
+                    state.ctx.telemetry.log(
+                        "mcp",
+                        "resources/read",
+                        "info",
+                        "",
+                        "",
+                        "",
+                        elapsed_ms,
+                        "ok",
+                        "",
+                        &json!({ "uri": uri }),
+                    );
+                    Some(json!({ "jsonrpc": "2.0", "id": item.req_id, "result": val }))
+                }
                 Err(err) if err.code() == ErrorCode::Cancelled => None,
                 Err(err) if err.code() == ErrorCode::ConflictNotFound => {
+                    state.ctx.telemetry.log(
+                        "mcp",
+                        "resources/read",
+                        "warn",
+                        "",
+                        "",
+                        "",
+                        elapsed_ms,
+                        err.code().as_str(),
+                        &err.to_string(),
+                        &json!({ "uri": uri }),
+                    );
                     Some(jsonrpc_error(item.req_id.clone(), -32002, &err.to_string()))
                 }
-                Err(err) => Some(jsonrpc_error(item.req_id.clone(), -32602, &err.to_string())),
+                Err(err) => {
+                    state.ctx.telemetry.log(
+                        "mcp",
+                        "resources/read",
+                        "warn",
+                        "",
+                        "",
+                        "",
+                        elapsed_ms,
+                        err.code().as_str(),
+                        &err.to_string(),
+                        &json!({ "uri": uri }),
+                    );
+                    Some(jsonrpc_error(item.req_id.clone(), -32602, &err.to_string()))
+                }
             }
         }
         other => Some(jsonrpc_error(

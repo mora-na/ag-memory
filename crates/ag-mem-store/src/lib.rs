@@ -1,4 +1,5 @@
 pub mod backup_v2;
+pub mod config_store;
 pub mod fs_sec;
 pub mod git_ctx;
 pub mod pin_guard;
@@ -8,7 +9,11 @@ pub mod schema;
 pub mod telemetry;
 pub mod vault;
 
-pub use backup_v2::{create_backup_v2, BackupV2Report};
+pub use backup_v2::{
+    create_backup_v2, create_backup_v2_with_opts, migrate_with_pre_backup_v7_to_v8, BackupV2Report,
+    MigrationV8Report,
+};
+pub use config_store::ConfigStore;
 pub use fs_sec::{
     assert_not_symlink, ensure_dir_secure, evict_old_backups, move_to_trash, open_file_nofollow,
     write_file_atomic_secure, BackupEvictionReport,
@@ -27,8 +32,8 @@ pub use proc_info::{
 };
 pub use runtime::{CoordLeaseGuard, GcStateRecord, RuntimeStore};
 pub use schema::{
-    migrate_all_v6_to_v7, migrate_runtime_v6_to_v7, migrate_telemetry_v6_to_v7,
-    migrate_vault_v6_to_v7, OpenProfile,
+    migrate_all_v7_to_v8, migrate_runtime_v7_to_v8, migrate_telemetry_v7_to_v8,
+    migrate_vault_v7_to_v8, OpenProfile,
 };
 pub use telemetry::{TelemetryStore, TelemetryWriter};
 pub use vault::{

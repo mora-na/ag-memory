@@ -113,6 +113,7 @@ pub fn op_resolve_conflict(
                         layer: res.layer.unwrap_or(target.memory.layer),
                         status: MemoryStatus::Active,
                         pinned: keep_pin && target.memory.pinned,
+                        origin: target.memory.origin,
                         title: res.title.clone().unwrap_or(target.memory.title.clone()),
                         summary: res.summary.clone().unwrap_or(target.memory.summary.clone()),
                         why_context: res
@@ -271,6 +272,7 @@ pub fn op_resolve_conflict(
                     layer: res.layer.unwrap_or(cf.memory.layer),
                     status: MemoryStatus::Active,
                     pinned: eff_pin,
+                    origin: cf.memory.origin,
                     title: res.title.unwrap_or(cf.memory.title.clone()),
                     summary: res.summary.unwrap_or(cf.memory.summary.clone()),
                     why_context: res.why_context.unwrap_or(cf.memory.why_context.clone()),

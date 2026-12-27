@@ -13,6 +13,7 @@ libc.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 ag-mem-store = { path = "../ag-mem-store", features = ["test-utils"] }

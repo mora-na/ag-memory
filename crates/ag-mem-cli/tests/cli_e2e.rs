@@ -973,7 +973,7 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
         .collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "ag-memory_store");
-    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "7.0.0");
+    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "8.0.0");
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
 
     // Backup v2 -> Record -> Atomic staging restore -> verify reverted

@@ -12,18 +12,77 @@ pub use resources::handle_resource_read;
 pub use schema::{resource_definitions, tool_definitions, SERVER_INSTRUCTIONS, SUPPORTED_PROTOCOLS};
 
 use ag_mem_engine::resolve_target;
-use ag_mem_store::{RuntimeStore, TelemetryWriter, VaultStore, WorkspacePolicy};
+use ag_mem_store::{ConfigStore, RuntimeStore, TelemetryWriter, VaultStore, WorkspacePolicy};
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{AppError, AppResult, DataLayout, ErrorCode, Scope};
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const RECENT_SEARCH_TTL_SEC: i64 = 120;
+const RECENT_SEARCH_CAP: usize = 32;
+
+#[derive(Debug, Clone, Default)]
+pub struct DispatchTelemetryMeta {
+    pub project_id: String,
+    pub slug: String,
+    pub hit_count: usize,
+    pub trace_id: Option<String>,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DispatchResult {
+    pub payload: Value,
+    pub meta: DispatchTelemetryMeta,
+}
+
+/// Bounded 120s TTL ring caching recent MCP `search` hit IDs per `project_id`
+/// for Two-Tier `rescue_search` causal attribution without requiring `conversation_id`.
+type RecentSearchMap = HashMap<String, VecDeque<(i64, Vec<String>)>>;
+
+#[derive(Clone, Default)]
+pub struct RecentMcpSearchCache {
+    inner: Arc<Mutex<RecentSearchMap>>,
+}
+
+impl RecentMcpSearchCache {
+    pub fn record(&self, project_id: &str, ts: i64, ids: Vec<String>) {
+        if project_id.is_empty() || ids.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = g.entry(project_id.to_string()).or_default();
+        while ring.front().is_some_and(|(t, _)| ts - *t > RECENT_SEARCH_TTL_SEC) {
+            ring.pop_front();
+        }
+        if ring.len() >= RECENT_SEARCH_CAP {
+            ring.pop_front();
+        }
+        ring.push_back((ts, ids));
+    }
+
+    pub fn contains_recent(&self, project_id: &str, memory_id: &str, now: i64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ring) = g.get_mut(project_id) else {
+            return false;
+        };
+        while ring.front().is_some_and(|(t, _)| now - *t > RECENT_SEARCH_TTL_SEC) {
+            ring.pop_front();
+        }
+        ring.iter().any(|(_, ids)| ids.iter().any(|id| id == memory_id))
+    }
+}
 
 pub struct McpContext {
     pub layout: DataLayout,
+    pub config_store: ConfigStore,
     pub synonyms: SynonymsStore,
     pub policy: WorkspacePolicy,
     pub ro_pool: VaultRoPool,
     pub hit_buffer: HitBuffer,
+    pub recent_searches: RecentMcpSearchCache,
     pub scope_locks: ScopeLockTable,
     pub telemetry: TelemetryWriter,
 }
@@ -37,14 +96,17 @@ impl McpContext {
         let synonyms = SynonymsStore::new(layout.synonyms_path());
         let scope_locks = ScopeLockTable::new();
         let hit_buffer = HitBuffer::new(scope_locks.clone());
-        let (cfg, _) = layout.load_config_checked();
+        let config_store = ConfigStore::new(layout.clone());
+        let cfg = config_store.load();
         let telemetry = TelemetryWriter::new(layout.telemetry_db(), &cfg.telemetry, &cfg.retention);
         Self {
             layout,
+            config_store,
             synonyms,
             policy,
             ro_pool: VaultRoPool::new(),
             hit_buffer,
+            recent_searches: RecentMcpSearchCache::default(),
             scope_locks,
             telemetry,
         }
@@ -161,6 +223,15 @@ pub fn dispatch_tool(
     args: &Value,
     cancel: &CancelToken,
 ) -> AppResult<Value> {
+    dispatch_tool_with_meta(ctx, tool_name, args, cancel).map(|r| r.payload)
+}
+
+pub fn dispatch_tool_with_meta(
+    ctx: &McpContext,
+    tool_name: &str,
+    args: &Value,
+    cancel: &CancelToken,
+) -> AppResult<DispatchResult> {
     if cancel.is_cancelled() {
         return Err(AppError::coded(ErrorCode::Cancelled, "request cancelled"));
     }
@@ -171,14 +242,24 @@ pub fn dispatch_tool(
         }
     }
 
+    let mut meta = DispatchTelemetryMeta {
+        project_id: args
+            .get("project_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        outcome: "ok".to_string(),
+        ..DispatchTelemetryMeta::default()
+    };
+
     let res = match tool_name {
         "search" => {
-            let (cfg, _) = ctx.layout.load_config_checked();
-            tools_read::tool_search(ctx, args, &cfg, cancel)
+            let cfg = ctx.config_store.load();
+            tools_read::tool_search(ctx, args, &cfg, cancel, &mut meta)
         }
-        "get" => tools_read::tool_get(ctx, args, cancel),
+        "get" => tools_read::tool_get(ctx, args, cancel, &mut meta),
         "inspect" => {
-            let (cfg, _) = ctx.layout.load_config_checked();
+            let cfg = ctx.config_store.load();
             tools_read::tool_inspect(ctx, args, &cfg, cancel)
         }
         "record" => {
@@ -201,6 +282,6 @@ pub fn dispatch_tool(
             obj.entry("trust".to_string())
                 .or_insert_with(|| json!("data-only"));
         }
-        val
+        DispatchResult { payload: val, meta }
     })
 }

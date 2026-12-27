@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-pub const CONFIG_VERSION: u32 = 1;
-pub const SCHEMA_VERSION: u32 = 7;
+pub const CONFIG_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 8;
 pub const GLOBAL_PROJECT_ID: &str = "__global__";
 pub const GLOBAL_SLUG: &str = "__global__";
+
+const FLOAT_EPS: f64 = 1e-9;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,6 +21,7 @@ pub struct Config {
     pub retention: RetentionConfig,
     pub security: SecurityConfig,
     pub telemetry: TelemetryConfig,
+    pub optimizer: OptimizerConfig,
 }
 
 impl Default for Config {
@@ -30,6 +35,29 @@ impl Default for Config {
             retention: RetentionConfig::default(),
             security: SecurityConfig::default(),
             telemetry: TelemetryConfig::default(),
+            optimizer: OptimizerConfig::default(),
+        }
+    }
+}
+
+/// Result of loading `config.toml` with sparse-override lock tracking and dual-version read support.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub config_version: u32,
+    pub explicit_keys: BTreeSet<String>,
+    pub content_hash: String,
+    pub issue: Option<String>,
+}
+
+impl Default for LoadedConfig {
+    fn default() -> Self {
+        Self {
+            config: Config::default(),
+            config_version: CONFIG_VERSION,
+            explicit_keys: BTreeSet::new(),
+            content_hash: String::new(),
+            issue: None,
         }
     }
 }
@@ -37,10 +65,24 @@ impl Default for Config {
 impl Config {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
-        if self.config_version != CONFIG_VERSION {
+        if self.config_version != CONFIG_VERSION && self.config_version != 1 {
             errs.push(format!(
-                "config_version must be {CONFIG_VERSION}, got {}",
+                "config_version must be {CONFIG_VERSION} (or legacy 1), got {}",
                 self.config_version
+            ));
+        }
+        if !self.gc.watermark_signal_score.is_finite()
+            || !(2.0..=200.0).contains(&self.gc.watermark_signal_score)
+        {
+            errs.push(format!(
+                "gc.watermark_signal_score must be finite in 2.0..=200.0, got {}",
+                self.gc.watermark_signal_score
+            ));
+        }
+        if !(0..=7200).contains(&self.gc.completed_session_age_sec) {
+            errs.push(format!(
+                "gc.completed_session_age_sec must be in 0..=7200, got {}",
+                self.gc.completed_session_age_sec
             ));
         }
         if self.gc.cron.trim().is_empty() {
@@ -255,6 +297,68 @@ impl Config {
         {
             errs.push("retention.* limits must all be >= 1".to_string());
         }
+        if self.retention.wal_idempotency_days < self.retention.session_seen_days {
+            errs.push(format!(
+                "retention.wal_idempotency_days ({}) must be >= retention.session_seen_days ({})",
+                self.retention.wal_idempotency_days, self.retention.session_seen_days
+            ));
+        }
+        if self.retention.recall_traces_days < 7 {
+            errs.push(format!(
+                "retention.recall_traces_days must be >= 7, got {}",
+                self.retention.recall_traces_days
+            ));
+        }
+        if self.retention.recall_traces_max_rows < 1000 {
+            errs.push(format!(
+                "retention.recall_traces_max_rows must be >= 1000, got {}",
+                self.retention.recall_traces_max_rows
+            ));
+        }
+        if self.retention.gc_runs_days < 7 {
+            errs.push(format!(
+                "retention.gc_runs_days must be >= 7, got {}",
+                self.retention.gc_runs_days
+            ));
+        }
+        if !(matches!(self.optimizer.mode.as_str(), "auto" | "shadow_only" | "off")) {
+            errs.push(format!(
+                "optimizer.mode must be 'auto' | 'shadow_only' | 'off', got '{}'",
+                self.optimizer.mode
+            ));
+        }
+        if !(20..=1000).contains(&self.optimizer.min_traces_for_proposal) {
+            errs.push(format!(
+                "optimizer.min_traces_for_proposal must be in 20..=1000, got {}",
+                self.optimizer.min_traces_for_proposal
+            ));
+        }
+        if !(15..=500).contains(&self.optimizer.min_canary_traces) {
+            errs.push(format!(
+                "optimizer.min_canary_traces must be in 15..=500, got {}",
+                self.optimizer.min_canary_traces
+            ));
+        }
+        if !(5..=50).contains(&self.optimizer.canary_traffic_pct) {
+            errs.push(format!(
+                "optimizer.canary_traffic_pct must be in 5..=50, got {}",
+                self.optimizer.canary_traffic_pct
+            ));
+        }
+        if !self.optimizer.min_replay_lift.is_finite()
+            || !(0.01..=0.20).contains(&self.optimizer.min_replay_lift)
+        {
+            errs.push(format!(
+                "optimizer.min_replay_lift must be finite in 0.01..=0.20, got {}",
+                self.optimizer.min_replay_lift
+            ));
+        }
+        if !(1..=168).contains(&self.optimizer.cooldown_hours) {
+            errs.push(format!(
+                "optimizer.cooldown_hours must be in 1..=168, got {}",
+                self.optimizer.cooldown_hours
+            ));
+        }
         if !(10..=500).contains(&self.telemetry.busy_timeout_ms) {
             errs.push(format!(
                 "telemetry.busy_timeout_ms must be in 10..=500, got {}",
@@ -280,6 +384,8 @@ pub struct GcConfig {
     pub sidecar_read_only_paths: Vec<String>,
     pub watermark_count: usize,
     pub watermark_age_hours: i64,
+    pub watermark_signal_score: f64,
+    pub completed_session_age_sec: i64,
     pub max_batches_per_run: usize,
     pub batch_limit: usize,
     pub lease_ttl_sec: i64,
@@ -302,6 +408,8 @@ impl Default for GcConfig {
             sidecar_read_only_paths: Vec::new(),
             watermark_count: 25,
             watermark_age_hours: 6,
+            watermark_signal_score: 12.0,
+            completed_session_age_sec: 300,
             max_batches_per_run: 4,
             batch_limit: 200,
             lease_ttl_sec: 600,
@@ -413,6 +521,9 @@ pub struct RetentionConfig {
     pub session_seen_days: i64,
     pub telemetry_days: i64,
     pub telemetry_max_rows: i64,
+    pub recall_traces_days: i64,
+    pub recall_traces_max_rows: i64,
+    pub gc_runs_days: i64,
 }
 
 impl Default for RetentionConfig {
@@ -424,6 +535,35 @@ impl Default for RetentionConfig {
             session_seen_days: 7,
             telemetry_days: 90,
             telemetry_max_rows: 200_000,
+            recall_traces_days: 30,
+            recall_traces_max_rows: 50_000,
+            gc_runs_days: 90,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OptimizerConfig {
+    pub enabled: bool,
+    pub mode: String,
+    pub min_traces_for_proposal: usize,
+    pub min_canary_traces: usize,
+    pub canary_traffic_pct: u8,
+    pub min_replay_lift: f64,
+    pub cooldown_hours: i64,
+}
+
+impl Default for OptimizerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: "auto".to_string(),
+            min_traces_for_proposal: 40,
+            min_canary_traces: 30,
+            canary_traffic_pct: 20,
+            min_replay_lift: 0.03,
+            cooldown_hours: 24,
         }
     }
 }
@@ -540,36 +680,32 @@ impl DataLayout {
         self.root.join("synonyms.toml")
     }
 
-    pub fn load_config_checked(&self) -> (Config, Option<String>) {
+    pub fn load_config_full(&self) -> LoadedConfig {
         let path = self.config_path();
         if !path.exists() {
-            return (Config::default(), None);
+            return LoadedConfig::default();
         }
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) => {
-                return (
-                    Config::default(),
-                    Some(format!("failed to read {}: {e}", path.display())),
-                );
+                return LoadedConfig {
+                    issue: Some(format!("failed to read {}: {e}", path.display())),
+                    ..LoadedConfig::default()
+                };
             }
         };
-        let cfg = match toml::from_str::<Config>(&raw) {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    Config::default(),
-                    Some(format!("invalid config.toml syntax: {e}")),
-                );
-            }
-        };
-        if let Err(errs) = cfg.validate() {
-            return (
-                Config::default(),
-                Some(format!("invalid config.toml values: {}", errs.join("; "))),
-            );
+        match parse_config_with_meta(&raw) {
+            Ok(loaded) => loaded,
+            Err(msg) => LoadedConfig {
+                issue: Some(msg),
+                ..LoadedConfig::default()
+            },
         }
-        (cfg, None)
+    }
+
+    pub fn load_config_checked(&self) -> (Config, Option<String>) {
+        let loaded = self.load_config_full();
+        (loaded.config, loaded.issue)
     }
 
     pub fn load_config_strict(&self) -> crate::AppResult<Config> {
@@ -583,19 +719,10 @@ impl DataLayout {
                 format!("failed to read {}: {e}", path.display()),
             )
         })?;
-        let cfg = toml::from_str::<Config>(&raw).map_err(|e| {
-            crate::AppError::coded(
-                crate::ErrorCode::InvalidArgument,
-                format!("invalid config.toml syntax: {e}"),
-            )
+        let loaded = parse_config_with_meta(&raw).map_err(|msg| {
+            crate::AppError::coded(crate::ErrorCode::InvalidArgument, msg)
         })?;
-        if let Err(errs) = cfg.validate() {
-            return Err(crate::AppError::coded(
-                crate::ErrorCode::InvalidArgument,
-                format!("invalid config.toml values: {}", errs.join("; ")),
-            ));
-        }
-        Ok(cfg)
+        Ok(loaded.config)
     }
 
     pub fn load_config(&self) -> Config {
@@ -603,10 +730,253 @@ impl DataLayout {
     }
 
     pub fn render_default_config_toml() -> String {
-        toml::to_string_pretty(&Config::default()).unwrap_or_else(|_| {
-            format!("config_version = {CONFIG_VERSION}\n")
-        })
+        format!("config_version = {CONFIG_VERSION}\n")
     }
+
+    /// Compact a v1 (or bloated v2) `config.toml` into minimal sparse v2, keeping only
+    /// non-default keys from v1 (using float epsilon `1e-9`) and all explicit keys from v2.
+    pub fn compact_v1_to_v2_toml(raw: &str) -> crate::AppResult<(String, Vec<String>)> {
+        let loaded = parse_config_with_meta(raw)
+            .map_err(|e| crate::AppError::coded(crate::ErrorCode::InvalidArgument, e))?;
+        let tbl: toml::Table = toml::from_str(raw).map_err(|e| {
+            crate::AppError::coded(
+                crate::ErrorCode::InvalidArgument,
+                format!("invalid config.toml syntax: {e}"),
+            )
+        })?;
+        let mut all_leaves = BTreeMap::new();
+        collect_toml_leaves(&tbl, "", &mut all_leaves);
+        all_leaves.remove("config_version");
+
+        let mut out_tbl = toml::Table::new();
+        out_tbl.insert(
+            "config_version".to_string(),
+            toml::Value::Integer(CONFIG_VERSION as i64),
+        );
+        let mut pruned = Vec::new();
+        for (k, v) in all_leaves {
+            if loaded.explicit_keys.contains(&k) {
+                insert_toml_dotted(&mut out_tbl, &k, v);
+            } else {
+                pruned.push(k);
+            }
+        }
+        let serialized = toml::to_string_pretty(&out_tbl).map_err(|e| {
+            crate::AppError::coded(
+                crate::ErrorCode::InvalidArgument,
+                format!("TOML serialize failed: {e}"),
+            )
+        })?;
+        Ok((serialized, pruned))
+    }
+}
+
+fn sha256_str(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn collect_toml_leaves(tbl: &toml::Table, prefix: &str, out: &mut BTreeMap<String, toml::Value>) {
+    for (k, v) in tbl {
+        let full = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        if let toml::Value::Table(sub) = v {
+            collect_toml_leaves(sub, &full, out);
+        } else {
+            out.insert(full, v.clone());
+        }
+    }
+}
+
+fn insert_toml_dotted(tbl: &mut toml::Table, dotted: &str, val: toml::Value) {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    let mut cur = tbl;
+    for seg in &parts[..parts.len() - 1] {
+        let entry = cur
+            .entry((*seg).to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(sub) = entry.as_table_mut() {
+            cur = sub;
+        } else {
+            return;
+        }
+    }
+    cur.insert(parts[parts.len() - 1].to_string(), val);
+}
+
+fn toml_values_equal_eps(a: &toml::Value, b: &toml::Value) -> bool {
+    match (a, b) {
+        (toml::Value::Float(x), toml::Value::Float(y)) => (x - y).abs() <= FLOAT_EPS,
+        (toml::Value::Integer(x), toml::Value::Float(y)) => (*x as f64 - y).abs() <= FLOAT_EPS,
+        (toml::Value::Float(x), toml::Value::Integer(y)) => (x - *y as f64).abs() <= FLOAT_EPS,
+        (toml::Value::Array(xa), toml::Value::Array(yb)) => {
+            xa.len() == yb.len()
+                && xa
+                    .iter()
+                    .zip(yb.iter())
+                    .all(|(p, q)| toml_values_equal_eps(p, q))
+        }
+        _ => a == b,
+    }
+}
+
+fn parse_config_with_meta(raw: &str) -> Result<LoadedConfig, String> {
+    let tbl: toml::Table =
+        toml::from_str(raw).map_err(|e| format!("invalid config.toml syntax: {e}"))?;
+    let version = tbl
+        .get("config_version")
+        .and_then(|v| v.as_integer())
+        .map(|i| i as u32)
+        .unwrap_or(CONFIG_VERSION);
+
+    let cfg: Config =
+        toml::from_str(raw).map_err(|e| format!("invalid config.toml syntax: {e}"))?;
+    if let Err(errs) = cfg.validate() {
+        return Err(format!("invalid config.toml values: {}", errs.join("; ")));
+    }
+
+    let mut leaves = BTreeMap::new();
+    collect_toml_leaves(&tbl, "", &mut leaves);
+    leaves.remove("config_version");
+
+    let mut explicit_keys = BTreeSet::new();
+    let issue = if version == 1 {
+        let def_v1 = Config {
+            config_version: 1,
+            ..Config::default()
+        };
+        let def_tbl = toml::Value::try_from(&def_v1)
+            .ok()
+            .and_then(|v| v.as_table().cloned())
+            .unwrap_or_default();
+        let mut def_leaves = BTreeMap::new();
+        collect_toml_leaves(&def_tbl, "", &mut def_leaves);
+        def_leaves.remove("config_version");
+
+        for (k, v) in &leaves {
+            let is_default = def_leaves
+                .get(k)
+                .is_some_and(|dv| toml_values_equal_eps(v, dv));
+            if !is_default {
+                explicit_keys.insert(k.clone());
+            }
+        }
+        Some("config_v1_upgrade_recommended".to_string())
+    } else {
+        for k in leaves.keys() {
+            explicit_keys.insert(k.clone());
+        }
+        None
+    };
+
+    Ok(LoadedConfig {
+        config: cfg,
+        config_version: version,
+        explicit_keys,
+        content_hash: sha256_str(raw),
+        issue,
+    })
+}
+
+/// Apply 4-layer precedence: Hard Redlines > `user_locked` (`config.toml`) > `policy_overlay` (`tuning_policies`) > defaults.
+/// Returns merged `Config` and per-tunable-key provenance map (`default | policy | user_locked`).
+pub fn merge_effective_config(
+    loaded: &LoadedConfig,
+    policy_overlay: &serde_json::Value,
+) -> (Config, BTreeMap<String, String>) {
+    let mut cfg = loaded.config.clone();
+    let mut sources = BTreeMap::new();
+
+    macro_rules! apply_f64 {
+        ($key:expr, $field:expr, $min:expr, $max:expr) => {
+            if loaded.explicit_keys.contains($key) {
+                sources.insert($key.to_string(), "user_locked".to_string());
+            } else if let Some(v) = policy_overlay.get($key).and_then(|x| x.as_f64()) {
+                if v.is_finite() {
+                    $field = v.clamp($min, $max);
+                    sources.insert($key.to_string(), "policy".to_string());
+                } else {
+                    sources.insert($key.to_string(), "default".to_string());
+                }
+            } else {
+                sources.insert($key.to_string(), "default".to_string());
+            }
+        };
+    }
+
+    macro_rules! apply_i64 {
+        ($key:expr, $field:expr, $min:expr, $max:expr) => {
+            if loaded.explicit_keys.contains($key) {
+                sources.insert($key.to_string(), "user_locked".to_string());
+            } else if let Some(v) = policy_overlay.get($key).and_then(|x| x.as_i64()) {
+                $field = v.clamp($min, $max);
+                sources.insert($key.to_string(), "policy".to_string());
+            } else {
+                sources.insert($key.to_string(), "default".to_string());
+            }
+        };
+    }
+
+    macro_rules! apply_usize {
+        ($key:expr, $field:expr, $min:expr, $max:expr) => {
+            if loaded.explicit_keys.contains($key) {
+                sources.insert($key.to_string(), "user_locked".to_string());
+            } else if let Some(v) = policy_overlay.get($key).and_then(|x| x.as_u64()) {
+                $field = (v as usize).clamp($min, $max);
+                sources.insert($key.to_string(), "policy".to_string());
+            } else {
+                sources.insert($key.to_string(), "default".to_string());
+            }
+        };
+    }
+
+    apply_f64!("recall.min_score", cfg.recall.min_score, 0.32, 0.58);
+    apply_f64!("recall.min_cov_star", cfg.recall.min_cov_star, 0.20, 0.48);
+    apply_f64!(
+        "recall.min_domain_weight",
+        cfg.recall.min_domain_weight,
+        0.60,
+        1.20
+    );
+    apply_usize!("recall.max_cards", cfg.recall.max_cards, 2, 5);
+    apply_i64!(
+        "recall.multi_turn_cooldown_turns",
+        cfg.recall.multi_turn_cooldown_turns,
+        1,
+        4
+    );
+    apply_f64!(
+        "recall.multi_turn_jaccard_max",
+        cfg.recall.multi_turn_jaccard_max,
+        0.15,
+        0.40
+    );
+    apply_i64!(
+        "recall.dampen_min_surfaced",
+        cfg.recall.dampen_min_surfaced,
+        8,
+        30
+    );
+    apply_f64!(
+        "gc.watermark_signal_score",
+        cfg.gc.watermark_signal_score,
+        6.0,
+        30.0
+    );
+    apply_i64!(
+        "gc.completed_session_age_sec",
+        cfg.gc.completed_session_age_sec,
+        60,
+        3600
+    );
+
+    // Layer 1 hard redlines always win
+    cfg.security.pinned_immutable = true;
+    (cfg, sources)
 }
 
 pub fn sanitize_slug(raw: &str) -> String {
@@ -664,15 +1034,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_is_valid_toml_v1() {
+    fn default_config_is_sparse_toml_v2() {
         let cfg = Config::default();
         assert_eq!(cfg.config_version, CONFIG_VERSION);
-        assert_eq!(CONFIG_VERSION, 1);
+        assert_eq!(CONFIG_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 8);
         assert!(cfg.validate().is_ok());
 
         let toml_str = DataLayout::render_default_config_toml();
-        let parsed: Config = toml::from_str(&toml_str).expect("valid default config.toml");
-        assert!(parsed.validate().is_ok());
+        assert_eq!(toml_str, "config_version = 2\n");
+        let parsed = parse_config_with_meta(&toml_str).expect("valid sparse config.toml");
+        assert!(parsed.explicit_keys.is_empty());
+        assert!(parsed.issue.is_none());
+    }
+
+    #[test]
+    fn config_v1_dual_read_and_compact_epsilon_diff() {
+        let raw_v1 = r#"
+config_version = 1
+[recall]
+min_score = 0.4200000001
+min_cov_star = 0.35
+[gc]
+watermark_count = 25
+cron_tz = "Asia/Shanghai"
+"#;
+        let loaded = parse_config_with_meta(raw_v1).expect("v1 dual read");
+        assert_eq!(loaded.config_version, 1);
+        assert_eq!(loaded.issue.as_deref(), Some("config_v1_upgrade_recommended"));
+        assert!(loaded.explicit_keys.contains("recall.min_cov_star"));
+        assert!(loaded.explicit_keys.contains("gc.cron_tz"));
+        assert!(!loaded.explicit_keys.contains("recall.min_score"));
+        assert!(!loaded.explicit_keys.contains("gc.watermark_count"));
+
+        let (compacted, pruned) =
+            DataLayout::compact_v1_to_v2_toml(raw_v1).expect("compact v1->v2");
+        assert!(compacted.contains("config_version = 2"));
+        assert!(compacted.contains("min_cov_star = 0.35"));
+        assert!(!compacted.contains("watermark_count"));
+        assert!(pruned.contains(&"gc.watermark_count".to_string()));
+        assert!(pruned.contains(&"recall.min_score".to_string()));
+
+        let overlay = serde_json::json!({
+            "recall.min_cov_star": 0.25,
+            "recall.min_score": 0.38
+        });
+        let (eff, prov) = merge_effective_config(&loaded, &overlay);
+        assert!((eff.recall.min_cov_star - 0.35).abs() < 1e-9);
+        assert_eq!(prov["recall.min_cov_star"], "user_locked");
+        assert!((eff.recall.min_score - 0.38).abs() < 1e-9);
+        assert_eq!(prov["recall.min_score"], "policy");
     }
 
     #[test]

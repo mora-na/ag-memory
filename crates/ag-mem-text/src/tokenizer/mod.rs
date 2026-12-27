@@ -40,6 +40,14 @@ pub fn is_soft_generic_token(tok: &str) -> bool {
     SOFT_GENERIC_WORDS.contains(tok)
 }
 
+pub fn is_in_zh_lexicon(tok: &str) -> bool {
+    ZH_LEXICON.contains(tok)
+}
+
+pub fn is_zh_stop_word(tok: &str) -> bool {
+    ZH_STOP_WORDS.contains(tok)
+}
+
 /// Strip leading Antigravity slash commands (e.g., `/boost `, `/plan `, `/compact `).
 pub fn strip_leading_slash_commands(text: &str) -> &str {
     const KNOWN: &[&str] = &[

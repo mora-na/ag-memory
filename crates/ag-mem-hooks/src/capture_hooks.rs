@@ -4,12 +4,12 @@ use crate::transcript::{
 };
 use ag_mem_store::{
     normalize_rel_path, normalize_scope_branch, resolve_workspace, OpenProfile, RuntimeStore,
-    VaultStore, WorkspaceContext,
+    TelemetryStore, VaultStore, WorkspaceContext,
 };
 use ag_mem_text::{classify_command, is_secret_path, redact_secrets, scrub_text};
 use ag_mem_types::{
     conv_hash, now_ts, AppResult, Config, DataLayout, HookOutput, HookPayload, PendingCmdRecord,
-    Scope,
+    RecallOutcomeRecord, Scope,
 };
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
@@ -341,15 +341,41 @@ pub fn record_implicit_adopt_crash_ordered(
     now: i64,
     simulate_crash_before_ack: bool,
 ) -> AppResult<usize> {
+    let (newly_adopted, _fresh, _trace_id, _latency) = record_implicit_adopt_inner(
+        runtime,
+        vault,
+        chash,
+        project_id,
+        edited_rel_path,
+        cfg,
+        now,
+        simulate_crash_before_ack,
+    )?;
+    Ok(newly_adopted.len())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_implicit_adopt_inner(
+    runtime: &RuntimeStore,
+    vault: &VaultStore,
+    chash: &str,
+    project_id: &str,
+    edited_rel_path: &str,
+    cfg: &Config,
+    now: i64,
+    simulate_crash_before_ack: bool,
+) -> AppResult<(Vec<String>, Vec<String>, String, i64)> {
     let Some(srow) = runtime.get_session_seen(chash)? else {
-        return Ok(0);
+        return Ok((Vec::new(), Vec::new(), String::new(), 0));
     };
     if srow.last_surfaced_at <= 0
         || (now - srow.last_surfaced_at) > cfg.recall.implicit_adopt_window_sec
     {
-        return Ok(0);
+        return Ok((Vec::new(), Vec::new(), String::new(), 0));
     }
 
+    let trace_id = srow.last_recall_trace_id.clone();
+    let latency = (now - srow.last_surfaced_at).max(0);
     let adopted_set: HashSet<String> = srow.adopted_ids.iter().cloned().collect();
     let candidates: Vec<String> = srow
         .surfaced_ids
@@ -358,10 +384,11 @@ pub fn record_implicit_adopt_crash_ordered(
         .cloned()
         .collect();
     if candidates.is_empty() {
-        return Ok(0);
+        return Ok((Vec::new(), Vec::new(), trace_id, latency));
     }
 
     let mut newly_adopted = Vec::new();
+    let mut fresh_adopted = Vec::new();
     for mid in candidates {
         let Some(mem) = vault.get_memory(&mid)? else {
             continue;
@@ -381,6 +408,7 @@ pub fn record_implicit_adopt_crash_ordered(
 
         let idem_key = format!("adopt:{chash}:{mid}");
         let exp = now + cfg.retention.wal_idempotency_days.max(1) * 86_400;
+        let mut inserted_fresh = false;
         vault.with_write_tx("implicit_adopt", |v| {
             let ins = v
                 .conn()
@@ -393,21 +421,59 @@ pub fn record_implicit_adopt_crash_ordered(
                 .map_err(|e| ag_mem_store::map_sqlite_err("adopt_idem", e))?;
             if ins > 0 {
                 v.record_implicit_adopt(std::slice::from_ref(&mid), now)?;
+                inserted_fresh = true;
             }
             Ok(())
         })?;
+        if inserted_fresh {
+            fresh_adopted.push(mid.clone());
+        }
         newly_adopted.push(mid);
     }
 
+    // Drain pending_surfaced items belonging to this already-open project Vault (zero extra DB opens!)
+    let _ = flush_pending_surfaced_for_project(runtime, vault, chash, project_id, cfg, now);
+
     if newly_adopted.is_empty() {
-        return Ok(0);
+        return Ok((newly_adopted, fresh_adopted, trace_id, latency));
     }
     if simulate_crash_before_ack {
-        return Ok(newly_adopted.len());
+        return Ok((newly_adopted, fresh_adopted, trace_id, latency));
     }
 
     runtime.merge_adopted_ids(chash, &newly_adopted, now)?;
-    Ok(newly_adopted.len())
+    Ok((newly_adopted, fresh_adopted, trace_id, latency))
+}
+
+/// Crash-ordered drain of `pending_surfaced_json` entries matching `target_pid` into an already-open Vault.
+pub fn flush_pending_surfaced_for_project(
+    runtime: &RuntimeStore,
+    vault: &VaultStore,
+    chash: &str,
+    target_pid: &str,
+    cfg: &Config,
+    now: i64,
+) -> AppResult<usize> {
+    let Some(srow) = runtime.get_session_seen(chash)? else {
+        return Ok(0);
+    };
+    let batch: Vec<ag_mem_types::PendingSurfacedItem> = srow
+        .pending_surfaced
+        .into_iter()
+        .filter(|it| it.project_id == target_pid)
+        .collect();
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let idem_ttl = cfg
+        .retention
+        .wal_idempotency_days
+        .max(cfg.retention.session_seen_days + 1)
+        * 86_400;
+    let flushed_seqs = vault.flush_surfaced_idempotent(chash, &batch, idem_ttl, now)?;
+    let n = flushed_seqs.len();
+    runtime.ack_pending_surfaced_seqs(chash, &flushed_seqs, now)?;
+    Ok(n)
 }
 
 fn subagent_has_file_edits(vault: &VaultStore, project_id: &str, conv_id: &str) -> bool {
@@ -736,16 +802,39 @@ pub fn handle_post_tool_use(
                 false,
             )?;
 
-            let adopted = record_implicit_adopt_crash_ordered(
-                &rt,
-                &vault,
-                &chash,
-                &ctx.project_id,
-                &rel_path,
-                cfg,
-                now,
-                false,
-            )?;
+            let (adopted_ids, fresh_adopted, trace_id, adopt_latency) =
+                record_implicit_adopt_inner(
+                    &rt,
+                    &vault,
+                    &chash,
+                    &ctx.project_id,
+                    &rel_path,
+                    cfg,
+                    now,
+                    false,
+                )?;
+            let adopted = adopted_ids.len();
+            if !fresh_adopted.is_empty() {
+                for mid in &fresh_adopted {
+                    TelemetryStore::log_recall_outcome_best_effort(
+                        &layout.telemetry_db(),
+                        &cfg.telemetry,
+                        &RecallOutcomeRecord {
+                            ts: now,
+                            trace_id: trace_id.clone(),
+                            project_id: ctx.project_id.clone(),
+                            memory_id: mid.clone(),
+                            conv_hash: chash.clone(),
+                            outcome_type: "implicit_adopt".to_string(),
+                            root_cause: "none".to_string(),
+                            latency_to_outcome_sec: adopt_latency,
+                            weight: 0.7,
+                            details_json: "{}".to_string(),
+                            ..RecallOutcomeRecord::default()
+                        },
+                    );
+                }
+            }
 
             let bucket = now / 120;
             let idem_key = format!("edit:{chash}:{rel_path}:{bucket}");
@@ -967,14 +1056,13 @@ pub fn handle_stop(
     }
 
     let rt = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)?;
-    // Throttled hourly cleanup of cross-session stale pending_cmds
-    if let Ok(mut cl) = rt.get_gc_state("__pending_cmd_expire__") {
-        if now - cl.updated_at >= 3600 {
-            let _ = rt.expire_stale_pending_cmds_all(PENDING_CMD_TTL_SEC, BG_CMD_TTL_SEC, now);
-            cl.updated_at = now;
-            cl.last_outcome = "ok".to_string();
-            let _ = rt.save_gc_state(&cl);
-        }
+    // Throttled hourly cleanup of cross-session stale pending_cmds (stored in runtime_meta)
+    let last_exp = rt
+        .get_meta_i64("maintenance.last_pending_cmd_expire_at")
+        .unwrap_or(0);
+    if now - last_exp >= 3600 {
+        let _ = rt.expire_stale_pending_cmds_all(PENDING_CMD_TTL_SEC, BG_CMD_TTL_SEC, now);
+        let _ = rt.set_meta_i64("maintenance.last_pending_cmd_expire_at", now);
     }
     let _ = reconcile_pending_cmds_crash_ordered(
         layout,
@@ -1036,6 +1124,7 @@ pub fn handle_stop(
             continue;
         }
         let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::HookRw)?;
+        let _ = flush_pending_surfaced_for_project(&rt, &vault, &chash, &ctx.project_id, cfg, now);
         let ep_opt: Option<(i64, i64, String, i64)> = vault
             .conn()
             .query_row(
@@ -1085,6 +1174,29 @@ pub fn handle_stop(
         let (p_cnt, oldest) = vault.pending_wal_stats(&ctx.project_id)?;
         let _ = rt.update_project_pending_stats(&ctx.project_id, p_cnt, oldest, now);
         emitted += 1;
+    }
+
+    // Drain any `__global__` pending_surfaced items on Stop ONLY if present in queue
+    if let Ok(Some(srow)) = rt.get_session_seen(&chash) {
+        if srow
+            .pending_surfaced
+            .iter()
+            .any(|it| it.project_id == ag_mem_types::GLOBAL_PROJECT_ID)
+        {
+            let gv_path = layout.global_vault_db();
+            if gv_path.exists() {
+                if let Ok(gv) = VaultStore::open_with_profile_rw(&gv_path, OpenProfile::HookRw) {
+                    let _ = flush_pending_surfaced_for_project(
+                        &rt,
+                        &gv,
+                        &chash,
+                        ag_mem_types::GLOBAL_PROJECT_ID,
+                        cfg,
+                        now,
+                    );
+                }
+            }
+        }
     }
 
     Ok(HookRunMeta {

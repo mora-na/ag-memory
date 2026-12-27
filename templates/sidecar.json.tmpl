@@ -4,6 +4,7 @@
     "{{GC_CRON}}",
     "{{PLUGIN_ROOT}}/bin/ag-memory",
     "gc-gate",
+    "--trigger=cron",
     "--data-dir",
     "{{AG_MEMORY_DIR}}",
     "--",
@@ -16,7 +17,7 @@
   ],
   "restart_policy": "always",
   "display_name": "Project Memory Periodic GC",
-  "description": "Every 2 hours ({{GC_CRON}}), runs native Rust ag-memory gc-gate: settles async Dispatch FSM runs, reclaims expired domain-local leases, runs 6h background tier0_sweep, 24h gc_prune, 72h online SQLite Backup v2, and dispatches zero-escalation Flash distillation (gc_ops only).",
+  "description": "Every 2 hours ({{GC_CRON}}), runs native Rust ag-memory v8 gc-gate (--trigger=cron): unified readiness evaluation with 100% gc_runs audit, pending_surfaced drain, bounded dual-lane optimizer tick, 6h background tier0_sweep, 24h gc_prune, 72h online SQLite Backup v2, and zero-escalation Flash distillation (gc_ops only).",
   "agent_permissions": {
     "access_grants": [
       "mcp(ag-memory_store/gc_ops)"

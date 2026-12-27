@@ -113,7 +113,32 @@ pub fn op_inspect_filtered(
         }
     }
 
+    let resolved_pid = if matches!(action, "diagnose" | "metrics" | "gc_runs" | "tuning") {
+        if scope == Some(Scope::Global) {
+            Some(GLOBAL_PROJECT_ID.to_string())
+        } else if workspace_path.is_some() || project_id.is_some() {
+            let (_, ctx, _, pid) =
+                resolve_target(layout, workspace_path, project_id, Scope::Project, false)?;
+            if let Some(ref c) = ctx {
+                policy.check_path(&c.root_path)?;
+            }
+            Some(pid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     match action {
+        "diagnose" => {
+            crate::diagnose::op_diagnose(layout, cfg, resolved_pid.as_deref(), policy, days)
+        }
+        "metrics" => crate::diagnose::op_metrics(layout, cfg, resolved_pid.as_deref(), days),
+        "gc_runs" => {
+            crate::diagnose::op_gc_runs(layout, resolved_pid.as_deref(), days, limit)
+        }
+        "tuning" => crate::diagnose::op_tuning(layout, resolved_pid.as_deref()),
         "logs" => {
             let allowed_pids = allowed_project_ids_for_policy(layout, policy, cancel)?;
             let tel = TelemetryStore::open_ro(&layout.telemetry_db())?;

@@ -10,6 +10,7 @@ arc-swap.workspace = true
 phf.workspace = true
 regex.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 unicode-normalization.workspace = true
 
