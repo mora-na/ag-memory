@@ -4,7 +4,10 @@ use ag_mem_store::{
     write_file_atomic_secure, OpenProfile, RuntimeStore,
 };
 use ag_mem_text::SynonymsStore;
-use ag_mem_types::{sha256_hex, AppError, AppResult, Config, DataLayout, ErrorCode};
+use ag_mem_types::{
+    is_valid_gc_model, sha256_hex, AppError, AppResult, Config, DataLayout, ErrorCode,
+    DEFAULT_GC_MODEL,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -26,7 +29,7 @@ fn locate_agentapi_bin() -> Option<PathBuf> {
     None
 }
 
-fn resolve_cron_tz(cfg: &Config) -> Option<String> {
+pub(crate) fn resolve_cron_tz(cfg: &Config) -> Option<String> {
     if let Some(ref tz) = cfg.gc.cron_tz {
         let t = tz.trim();
         if !t.is_empty() {
@@ -36,6 +39,20 @@ fn resolve_cron_tz(cfg: &Config) -> Option<String> {
     let link = std::fs::read_link("/etc/localtime").ok()?;
     let s = link.to_string_lossy();
     s.split_once("zoneinfo/").map(|(_, z)| z.to_string())
+}
+
+/// Compute the effective `args[0]` cron schedule string for Antigravity's `schedule` sidecar.
+/// Per Antigravity's Scheduled Automations spec, if `gc.cron` already begins with `CRON_TZ=`
+/// or `TZ=`, preserve it verbatim without prepending a duplicate timezone prefix.
+pub(crate) fn effective_sidecar_cron(cfg: &Config) -> String {
+    let cron = cfg.gc.cron.trim();
+    if cron.starts_with("CRON_TZ=") || cron.starts_with("TZ=") {
+        return cron.to_string();
+    }
+    match resolve_cron_tz(cfg) {
+        Some(tz) => format!("CRON_TZ={tz} {cron}"),
+        None => cron.to_string(),
+    }
 }
 
 /// Parent-prefix deduplication: if parent path `A` covers child path `B`, keep only `A`.
@@ -176,12 +193,12 @@ pub fn collect_sidecar_ro_paths(
     dedup_parent_prefix_paths(ro)
 }
 
-/// Render `sidecar.json` with parent-prefix deduplicated `read_only_paths`.
-pub fn sync_sidecar_json(
+/// Render `sidecar.json` as JSON without writing to disk (shared by `sync_sidecar_json` and `doctor`).
+pub(crate) fn render_sidecar_value(
     layout: &DataLayout,
     plugin_dir: &Path,
-    sidecar_dir: Option<&Path>,
-) -> AppResult<String> {
+    cfg: &Config,
+) -> AppResult<serde_json::Value> {
     let tmpl_path = plugin_dir.join("templates/sidecar.json.tmpl");
     if !tmpl_path.exists() {
         return Err(AppError::invalid(format!(
@@ -189,7 +206,6 @@ pub fn sync_sidecar_json(
             tmpl_path.display()
         )));
     }
-    let cfg = layout.load_config_checked().0;
     let data_dir_abs = std::fs::canonicalize(&layout.root).unwrap_or_else(|_| layout.root.clone());
     let plugin_root_abs =
         std::fs::canonicalize(plugin_dir).unwrap_or_else(|_| plugin_dir.to_path_buf());
@@ -205,15 +221,18 @@ pub fn sync_sidecar_json(
         .ok_or_else(|| AppError::invalid("unable to resolve HOME for .Trash"))?
         .join(".Trash");
 
-    let cron_expr = match resolve_cron_tz(&cfg) {
-        Some(tz) => format!("CRON_TZ={tz} {}", cfg.gc.cron),
-        None => cfg.gc.cron.clone(),
+    let cron_expr = effective_sidecar_cron(cfg);
+    let gc_model = if is_valid_gc_model(&cfg.gc.model) {
+        cfg.gc.model.as_str()
+    } else {
+        DEFAULT_GC_MODEL
     };
     let raw_tmpl = std::fs::read_to_string(&tmpl_path)?;
     let rendered = raw_tmpl
         .replace("{{PLUGIN_ROOT}}", &plugin_root_abs.display().to_string())
         .replace("{{AG_MEMORY_DIR}}", &data_dir_abs.display().to_string())
         .replace("{{GC_CRON}}", &cron_expr)
+        .replace("{{GC_MODEL}}", gc_model)
         .replace("{{MAX_BATCHES}}", &cfg.gc.max_batches_per_run.to_string())
         .replace("{{BATCH_LIMIT}}", &cfg.gc.batch_limit.to_string())
         .replace("{{AGENTAPI_BIN}}", &agentapi_bin.display().to_string())
@@ -227,8 +246,19 @@ pub fn sync_sidecar_json(
     }
     let mut sc_val: serde_json::Value = serde_json::from_str(&rendered)
         .map_err(|e| AppError::invalid(format!("rendered sidecar.json is not valid JSON: {e}")))?;
-    let ro_paths = collect_sidecar_ro_paths(layout, &plugin_root_abs, agentapi_dir, &cfg);
+    let ro_paths = collect_sidecar_ro_paths(layout, &plugin_root_abs, agentapi_dir, cfg);
     sc_val["sandbox"]["read_only_paths"] = serde_json::json!(ro_paths);
+    Ok(sc_val)
+}
+
+/// Render `sidecar.json` with parent-prefix deduplicated `read_only_paths`.
+pub fn sync_sidecar_json(
+    layout: &DataLayout,
+    plugin_dir: &Path,
+    sidecar_dir: Option<&Path>,
+) -> AppResult<String> {
+    let cfg = layout.load_config_checked().0;
+    let sc_val = render_sidecar_value(layout, plugin_dir, &cfg)?;
 
     let sc_dir = match sidecar_dir {
         Some(d) => d.to_path_buf(),

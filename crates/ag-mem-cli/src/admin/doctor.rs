@@ -1,8 +1,9 @@
-use super::install::sync_sidecar_json;
+use super::install::{effective_sidecar_cron, render_sidecar_value, sync_sidecar_json};
 use super::verify_manifest;
+use ag_mem_engine::extract_spawn_model;
 use ag_mem_store::{
-    assert_not_symlink, ensure_data_layout, map_sqlite_err, migrate_with_pre_backup_v8_to_v9,
-    OpenProfile, RuntimeStore, VaultStore,
+    assert_not_symlink, check_runtime_session_seen_columns, ensure_data_layout, map_sqlite_err,
+    migrate_with_pre_backup_v8_to_v9, OpenProfile, RuntimeStore, VaultStore,
 };
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{now_ts, AppResult, DataLayout, CONFIG_VERSION, SCHEMA_VERSION};
@@ -322,11 +323,140 @@ pub fn cmd_doctor(
         "orphan_plugin_data_warning": check_orphan_plugin_data(layout),
     }));
 
-    // 4. Project vaults + independent sidecar_sandbox check
+    // 4. Project vaults + independent sidecar_sandbox & sidecar_config checks
     let mut vault_checks = Vec::new();
-    let mut gc_state_orphans = 0i64;
+    let mut runtime_schema_issues: Vec<String> = Vec::new();
+    let mut legacy_compact_cur_count: i64 = 0;
     let mut uncovered_roots: Vec<String> = Vec::new();
     let mut sidecar_present = false;
+    let mut sidecar_model: Option<String> = None;
+    let mut sidecar_cron: Option<String> = None;
+    let mut sidecar_config_issues: Vec<String> = Vec::new();
+    let configured_gc_model = loaded_cfg.config.gc.model.clone();
+    let expected_sidecar_cron = effective_sidecar_cron(&loaded_cfg.config);
+
+    let sc_file = match sidecar_dir {
+        Some(d) => Some(d.join("sidecar.json")),
+        None => {
+            dirs::home_dir().map(|h| h.join(".gemini/config/sidecars/ag-memory-gc/sidecar.json"))
+        }
+    };
+    let mut sidecar_ro_paths: Option<Vec<String>> = None;
+    if let Some(sc_path) = sc_file {
+        if let Ok(raw) = std::fs::read_to_string(&sc_path) {
+            sidecar_present = true;
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(val) => {
+                    if val.get("builtin").and_then(|v| v.as_str()) != Some("schedule") {
+                        sidecar_config_issues.push("builtin must be \"schedule\"".to_string());
+                    }
+                    if val.get("restart_policy").and_then(|v| v.as_str()) != Some("always") {
+                        sidecar_config_issues.push("restart_policy must be \"always\"".to_string());
+                    }
+                    if val
+                        .pointer("/agent_permissions/allows_user_interactions")
+                        .and_then(|v| v.as_bool())
+                        != Some(false)
+                    {
+                        sidecar_config_issues.push(
+                            "agent_permissions.allows_user_interactions should be false"
+                                .to_string(),
+                        );
+                    }
+                    let has_gc_ops_grant = val
+                        .pointer("/agent_permissions/access_grants")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|grants| {
+                            grants
+                                .iter()
+                                .any(|g| g.as_str() == Some("mcp(ag-memory_store/gc_ops)"))
+                        });
+                    if !has_gc_ops_grant {
+                        sidecar_config_issues.push(
+                            "agent_permissions.access_grants missing \"mcp(ag-memory_store/gc_ops)\""
+                                .to_string(),
+                        );
+                    }
+                    let args: Vec<&str> = val
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                        .unwrap_or_default();
+                    if let Some(first_arg) = args.first() {
+                        sidecar_cron = Some((*first_arg).to_string());
+                        if *first_arg != expected_sidecar_cron {
+                            sidecar_config_issues.push(format!(
+                                "sidecar cron ({first_arg:?}) differs from expected ({expected_sidecar_cron:?})"
+                            ));
+                        }
+                    } else {
+                        sidecar_config_issues
+                            .push("args[0] missing cron schedule expression".to_string());
+                    }
+                    if let Some(nc_pos) = args.iter().position(|a| *a == "new-conversation") {
+                        let tail = &args[nc_pos + 1..];
+                        let sep_pos = tail.iter().position(|a| *a == "--");
+                        let flag_slice = match sep_pos {
+                            Some(pos) => {
+                                if !tail.get(pos + 1).is_some_and(|p| !p.trim().is_empty()) {
+                                    sidecar_config_issues.push(
+                                        "missing prompt after \"--\" separator in args".to_string(),
+                                    );
+                                }
+                                &tail[..pos]
+                            }
+                            None => {
+                                sidecar_config_issues.push(
+                                    "missing \"--\" separator before prompt in args".to_string(),
+                                );
+                                tail
+                            }
+                        };
+                        sidecar_model = extract_spawn_model(flag_slice);
+                        if sidecar_model.as_deref() != Some(configured_gc_model.as_str()) {
+                            sidecar_config_issues.push(format!(
+                                "sidecar model ({:?}) differs from configured gc.model ({:?})",
+                                sidecar_model, configured_gc_model
+                            ));
+                        }
+                    } else {
+                        sidecar_config_issues
+                            .push("args missing agentapi new-conversation".to_string());
+                    }
+                    if let Some(tmpl_dir) = pdir.as_deref().or(source_dir) {
+                        if tmpl_dir.join("templates/sidecar.json.tmpl").exists() {
+                            if let Ok(expected_sc) =
+                                render_sidecar_value(layout, tmpl_dir, &loaded_cfg.config)
+                            {
+                                if val.get("args") != expected_sc.get("args") {
+                                    sidecar_config_issues.push(
+                                        "sidecar args/prompt differ from current template/config"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    sidecar_ro_paths = Some(
+                        val.pointer("/sandbox/read_only_paths")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    );
+                }
+                Err(e) => {
+                    sidecar_config_issues.push(format!("sidecar.json is not valid JSON: {e}"));
+                }
+            }
+        }
+    }
+
+    let mut gc_state_orphans = 0i64;
     if let Ok(Some(rt)) =
         RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
     {
@@ -339,38 +469,28 @@ pub fn cmd_doctor(
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        runtime_schema_issues = check_runtime_session_seen_columns(rt.conn()).unwrap_or_default();
+        legacy_compact_cur_count = rt
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM runtime_meta WHERE key LIKE 'compact_cur:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
 
-        let sc_file = match sidecar_dir {
-            Some(d) => Some(d.join("sidecar.json")),
-            None => dirs::home_dir()
-                .map(|h| h.join(".gemini/config/sidecars/ag-memory-gc/sidecar.json")),
-        };
-        if let Some(sc_path) = sc_file {
-            if let Ok(raw) = std::fs::read_to_string(&sc_path) {
-                sidecar_present = true;
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let ro_paths: Vec<String> = val
-                        .pointer("/sandbox/read_only_paths")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(ToString::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if let Ok(mut stmt) = rt.conn().prepare("SELECT root_path FROM project_roots") {
-                        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                            for rp in rows.flatten() {
-                                if !Path::new(&rp).exists() {
-                                    continue;
-                                }
-                                let covered = ro_paths
-                                    .iter()
-                                    .any(|base| ag_mem_types::path_matches_prefix(&rp, base));
-                                if !covered {
-                                    uncovered_roots.push(rp);
-                                }
-                            }
+        if let Some(ro_paths) = sidecar_ro_paths.as_deref() {
+            if let Ok(mut stmt) = rt.conn().prepare("SELECT root_path FROM project_roots") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for rp in rows.flatten() {
+                        if !Path::new(&rp).exists() {
+                            continue;
+                        }
+                        let covered = ro_paths
+                            .iter()
+                            .any(|base| ag_mem_types::path_matches_prefix(&rp, base));
+                        if !covered {
+                            uncovered_roots.push(rp);
                         }
                     }
                 }
@@ -379,40 +499,131 @@ pub fn cmd_doctor(
 
         for p in rt.list_projects()? {
             let vp = layout.vaults_dir().join(&p.vault_file);
-            let (mut vok, mut parity_ok, sver, mut ep_drift_cnt, mut pend_mismatch, fk_errs) =
-                if vp.exists() {
-                    if fix && ensure_incremental_auto_vacuum(&vp).unwrap_or(false) {
-                        fixed_actions.push(format!("{}: auto_vacuum=INCREMENTAL", p.vault_file));
-                    }
-                    VaultStore::open_with_profile_ro(&vp, OpenProfile::AdminRo)
-                        .ok()
-                        .flatten()
-                        .map(|v| {
-                            let i_ok = v.check_integrity().unwrap_or(false);
-                            let sv = read_schema_version(v.conn(), "vault_meta");
-                            let p_ok = v.check_fts_parity().map(|r| r.fts_parity_ok).unwrap_or(false);
-                            let ep_d = v
+            let (
+                mut vok,
+                mut parity_ok,
+                sver,
+                mut ep_drift_cnt,
+                mut pend_mismatch,
+                fk_errs,
+                mut orphan_wal_pid,
+                mut orphan_mem_pid,
+            ) = if vp.exists() {
+                if fix && ensure_incremental_auto_vacuum(&vp).unwrap_or(false) {
+                    fixed_actions.push(format!("{}: auto_vacuum=INCREMENTAL", p.vault_file));
+                }
+                VaultStore::open_with_profile_ro(&vp, OpenProfile::AdminRo)
+                    .ok()
+                    .flatten()
+                    .map(|v| {
+                        let i_ok = v.check_integrity().unwrap_or(false);
+                        let sv = read_schema_version(v.conn(), "vault_meta");
+                        let p_ok = v.check_fts_parity().map(|r| r.fts_parity_ok).unwrap_or(false);
+                        let ep_d = v
+                            .check_wal_episodes_drift(&p.project_id)
+                            .map(|d| d.len())
+                            .unwrap_or(0);
+                        let actual_pend = v
+                            .pending_wal_stats(&p.project_id)
+                            .map(|(c, _)| c)
+                            .unwrap_or(p.pending_wal_count);
+                        let fke: i64 = v
+                            .conn()
+                            .prepare("PRAGMA foreign_key_check;")
+                            .ok()
+                            .and_then(|mut s| {
+                                s.query_map([], |_| Ok(1i64))
+                                    .ok()
+                                    .map(|rs| rs.count() as i64)
+                            })
+                            .unwrap_or(0);
+                        let owp: i64 = v
+                            .conn()
+                            .query_row(
+                                "SELECT COUNT(*) FROM wal_events WHERE project_id != ?1",
+                                [&p.project_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        let omp: i64 = v
+                            .conn()
+                            .query_row(
+                                "SELECT COUNT(*) FROM memories WHERE project_id != ?1",
+                                [&p.project_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        (
+                            i_ok,
+                            p_ok,
+                            sv,
+                            ep_d,
+                            actual_pend != p.pending_wal_count,
+                            fke,
+                            owp,
+                            omp,
+                        )
+                    })
+                    .unwrap_or((false, false, None, 0, false, 1, 0, 0))
+            } else {
+                (true, true, Some(expected_ver.clone()), 0, false, 0, 0, 0)
+            };
+            if fix
+                && vp.exists()
+                && vok
+                && (!parity_ok
+                    || ep_drift_cnt > 0
+                    || pend_mismatch
+                    || orphan_wal_pid > 0
+                    || orphan_mem_pid > 0)
+            {
+                if let Ok(pv_rw) = VaultStore::open_with_profile_rw(&vp, OpenProfile::AdminRw) {
+                    if orphan_wal_pid > 0 || orphan_mem_pid > 0 {
+                        let rehomed = pv_rw.with_write_tx("doctor_rehome_project_id", |v| {
+                            let w = v
+                                .conn()
+                                .execute(
+                                    "UPDATE wal_events SET project_id = ?1 WHERE project_id != ?1",
+                                    [&p.project_id],
+                                )
+                                .map_err(|e| map_sqlite_err("doctor_rehome_wal", e))?;
+                            let m = v
+                                .conn()
+                                .execute(
+                                    "UPDATE memories SET project_id = ?1 WHERE project_id != ?1",
+                                    [&p.project_id],
+                                )
+                                .map_err(|e| map_sqlite_err("doctor_rehome_mem", e))?;
+                            let _ = v.conn().execute(
+                                "DELETE FROM wal_episodes WHERE project_id != ?1",
+                                [&p.project_id],
+                            );
+                            Ok((w, m))
+                        });
+                        if let Ok((w, m)) = rehomed {
+                            if w > 0 {
+                                let _ =
+                                    pv_rw.recompute_all_wal_episodes(&p.project_id, now_ts());
+                                orphan_wal_pid = 0;
+                                pend_mismatch = true;
+                                fixed_actions.push(format!(
+                                    "{}: rehomed_orphan_wal_project_id={w}",
+                                    p.vault_file
+                                ));
+                            }
+                            if m > 0 {
+                                orphan_mem_pid = 0;
+                                fixed_actions.push(format!(
+                                    "{}: rehomed_orphan_mem_project_id={m}",
+                                    p.vault_file
+                                ));
+                            }
+                            ep_drift_cnt = pv_rw
                                 .check_wal_episodes_drift(&p.project_id)
                                 .map(|d| d.len())
                                 .unwrap_or(0);
-                            let actual_pend = v
-                                .pending_wal_stats(&p.project_id)
-                                .map(|(c, _)| c)
-                                .unwrap_or(p.pending_wal_count);
-                            let fke: i64 = v
-                                .conn()
-                                .prepare("PRAGMA foreign_key_check;")
-                                .ok()
-                                .and_then(|mut s| s.query_map([], |_| Ok(1i64)).ok().map(|rs| rs.count() as i64))
-                                .unwrap_or(0);
-                            (i_ok, p_ok, sv, ep_d, actual_pend != p.pending_wal_count, fke)
-                        })
-                        .unwrap_or((false, false, None, 0, false, 1))
-                } else {
-                    (true, true, Some(expected_ver.clone()), 0, false, 0)
-                };
-            if fix && vp.exists() && vok && (!parity_ok || ep_drift_cnt > 0 || pend_mismatch) {
-                if let Ok(pv_rw) = VaultStore::open_with_profile_rw(&vp, OpenProfile::AdminRw) {
+                        }
+                    }
                     if !parity_ok && pv_rw.reindex_all().is_ok() {
                         parity_ok = pv_rw
                             .check_fts_parity()
@@ -454,7 +665,14 @@ pub fn cmd_doctor(
                 }
             }
             let ver_ok = sver.as_deref() == Some(expected_ver.as_str());
-            vok = vok && parity_ok && ver_ok && ep_drift_cnt == 0 && !pend_mismatch && fk_errs == 0;
+            vok = vok
+                && parity_ok
+                && ver_ok
+                && ep_drift_cnt == 0
+                && !pend_mismatch
+                && fk_errs == 0
+                && orphan_wal_pid == 0
+                && orphan_mem_pid == 0;
             if !vok {
                 ok_all = false;
             }
@@ -468,11 +686,16 @@ pub fn cmd_doctor(
                 "foreign_key_errors": fk_errs,
                 "wal_episode_drift_count": ep_drift_cnt,
                 "pending_wal_count_mismatch": pend_mismatch,
+                "orphan_wal_project_id_count": orphan_wal_pid,
+                "orphan_memory_project_id_count": orphan_mem_pid,
             }));
         }
     }
     let sidecar_ok = uncovered_roots.is_empty();
-    if gc_state_orphans > 0 || !sidecar_ok {
+    let sidecar_config_ok = !sidecar_present || sidecar_config_issues.is_empty();
+    let runtime_health_ok =
+        gc_state_orphans == 0 && runtime_schema_issues.is_empty() && legacy_compact_cur_count == 0;
+    if !runtime_health_ok || !sidecar_ok || !sidecar_config_ok {
         ok_all = false;
     }
     checks.push(serde_json::json!({
@@ -488,9 +711,24 @@ pub fn cmd_doctor(
         "hint": if sidecar_ok { None } else { Some("run `ag-memory doctor --sync-sidecar`") },
     }));
     checks.push(serde_json::json!({
+        "check": "sidecar_config",
+        "ok": sidecar_config_ok,
+        "sidecar_present": sidecar_present,
+        "configured_model": configured_gc_model,
+        "sidecar_model": sidecar_model,
+        "configured_cron": loaded_cfg.config.gc.cron,
+        "expected_sidecar_cron": expected_sidecar_cron,
+        "sidecar_cron": sidecar_cron,
+        "issues": sidecar_config_issues,
+        "hint": if sidecar_config_ok { None } else { Some("run `ag-memory doctor --sync-sidecar`") },
+    }));
+    checks.push(serde_json::json!({
         "check": "v9_runtime_health",
-        "ok": gc_state_orphans == 0,
+        "ok": runtime_health_ok,
         "gc_state_orphan_count": gc_state_orphans,
+        "legacy_compact_cur_count": legacy_compact_cur_count,
+        "runtime_schema_issues": runtime_schema_issues,
+        "hint": if runtime_health_ok { None } else { Some("run `ag-memory doctor --fix`") },
     }));
 
     // 5. Bidirectional MANIFEST.sha256 + mcp_config.json check

@@ -88,6 +88,12 @@ impl Config {
         if self.gc.cron.trim().is_empty() {
             errs.push("gc.cron must be non-empty".to_string());
         }
+        if !is_valid_gc_model(&self.gc.model) {
+            errs.push(format!(
+                "gc.model must be 1..=64 ASCII chars [A-Za-z0-9._-] starting with alphanumeric, got '{}'",
+                self.gc.model
+            ));
+        }
         if !(1..=1000).contains(&self.gc.watermark_count) {
             errs.push(format!(
                 "gc.watermark_count must be in 1..=1000, got {}",
@@ -254,11 +260,26 @@ impl Config {
     }
 }
 
+pub const DEFAULT_GC_MODEL: &str = "gemini-helium-low";
+
+pub fn is_valid_gc_model(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GcConfig {
     pub cron: String,
     pub cron_tz: Option<String>,
+    pub model: String,
     pub sidecar_read_only_paths: Vec<String>,
     pub watermark_count: usize,
     pub watermark_age_hours: i64,
@@ -283,6 +304,7 @@ impl Default for GcConfig {
         Self {
             cron: "0 */2 * * *".to_string(),
             cron_tz: None,
+            model: DEFAULT_GC_MODEL.to_string(),
             sidecar_read_only_paths: Vec::new(),
             watermark_count: 25,
             watermark_age_hours: 6,
@@ -888,6 +910,55 @@ cold_archive_days = 150
         assert!(errs.iter().any(|e| e.contains("pinned_immutable")));
         assert!(errs.iter().any(|e| e.contains("drift.*")));
         assert!(errs.iter().any(|e| e.contains("retention.*")));
+    }
+
+    #[test]
+    fn gc_model_default_validation_and_sparse_compaction() {
+        let cfg = Config::default();
+        assert_eq!(cfg.gc.model, "gemini-helium-low");
+        assert!(is_valid_gc_model("gemini-helium-low"));
+        assert!(is_valid_gc_model("flash_lite"));
+        assert!(is_valid_gc_model("flash"));
+        assert!(is_valid_gc_model("pro"));
+        assert!(is_valid_gc_model("gemini-3.8-flash-high"));
+
+        for bad in [
+            "",
+            " gemini-helium-low",
+            "gemini-helium-low ",
+            "--model=flash",
+            "-leading-dash",
+            "has space",
+            "{{GC_MODEL}}",
+            "bad/slash",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                !is_valid_gc_model(bad),
+                "expected invalid gc.model: {bad:?}"
+            );
+            let mut c = Config::default();
+            c.gc.model = bad.to_string();
+            assert!(
+                c.validate()
+                    .expect_err("must reject invalid gc.model")
+                    .iter()
+                    .any(|e| e.contains("gc.model")),
+                "missing gc.model error for {bad:?}"
+            );
+        }
+
+        // v2->v3 compaction strips unchanged default gc.model; v3 preserves explicit override
+        let raw_v2_default = "config_version = 2\n[gc]\nmodel = \"gemini-helium-low\"\n";
+        let (compact_def, pruned) =
+            DataLayout::compact_to_v3_toml(raw_v2_default).expect("compact v2 default");
+        assert!(!compact_def.contains("gemini-helium-low"));
+        assert!(pruned.contains(&"gc.model".to_string()));
+
+        let raw_custom = "config_version = 3\n[gc]\nmodel = \"gemini-helium-medium\"\n";
+        let (compact_custom, _) =
+            DataLayout::compact_to_v3_toml(raw_custom).expect("compact v3 custom");
+        assert!(compact_custom.contains("model = \"gemini-helium-medium\""));
     }
 
     #[test]

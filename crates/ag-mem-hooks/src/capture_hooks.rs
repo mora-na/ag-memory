@@ -1297,15 +1297,7 @@ pub fn handle_stop(
     }
 
     if let Some(ch) = emitted_conclusion_hash {
-        let mut s = rt.get_session_seen(&chash)?.unwrap_or_default();
-        s.conv_hash = chash.clone();
-        if s.project_id.is_empty() && !first_pid.is_empty() {
-            s.project_id = first_pid.clone();
-        }
-        s.last_conclusion_hash = ch;
-        s.conclusion_emit_count += 1;
-        s.updated_at = now;
-        let _ = rt.upsert_session_seen(&s);
+        let _ = rt.record_session_conclusion(&chash, &first_pid, &ch, now);
     }
 
     Ok(HookRunMeta {

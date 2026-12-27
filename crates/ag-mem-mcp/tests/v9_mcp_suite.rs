@@ -331,3 +331,336 @@ fn mcp_v9_qualification_restore_dream_and_pin_immutable() {
     .unwrap();
     assert!(gprune.get("pruned_idempotency").is_some());
 }
+
+#[test]
+fn mcp_gc_ops_model_tier_defaults_to_gc_model_and_commit_reports_remaining_wal() {
+    // 1. Tool schema allows pinned model IDs (no legacy 3-value enum on model_tier)
+    let tools = tool_definitions();
+    let gc_ops_tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "gc_ops")
+        .expect("gc_ops tool");
+    let mt_schema = &gc_ops_tool["inputSchema"]["properties"]["model_tier"];
+    assert_eq!(mt_schema["type"], "string");
+    assert!(
+        mt_schema.get("enum").is_none(),
+        "model_tier schema must not restrict to legacy 3-value enum: {mt_schema}"
+    );
+
+    // 2. Omitting model_tier defaults to config gc.model (gemini-helium-low by default)
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"m\"\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+    let root = repo.to_str().unwrap();
+
+    let ctx = McpContext::new(layout.clone(), vec![]);
+    let cancel = CancelToken::new();
+    let _ = dispatch_tool(
+        &ctx,
+        "record",
+        &json!({
+            "workspace_path": root,
+            "kind": "convention",
+            "title": "Seed memory",
+            "summary": "Seed summary",
+            "why_context": "Ensure project vault exists",
+            "search_aliases": "seed memory 种子记忆"
+        }),
+        &cancel,
+    )
+    .unwrap();
+
+    let wctx = resolve_workspace(root, None).unwrap();
+    let rt = RuntimeStore::open_ro(&layout.runtime_db())
+        .unwrap()
+        .unwrap();
+    let proj = rt.get_project_by_root(&wctx.root_path).unwrap().unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&proj.vault_file)).unwrap();
+
+    // Seed 4 completed sessions so Batch 1 takes 3 sessions and leaves 1 session pending
+    for i in 0..4 {
+        pv.append_wal_idempotent(
+            Some(&format!("wal-mt-{i}")),
+            &proj.project_id,
+            &format!("conv-mt-{i}"),
+            "main",
+            "plan_why",
+            "exit_plan_mode",
+            &["src/lib.rs".to_string()],
+            r#"{"why":"test","summary":"session event"}"#,
+            true,
+            false,
+            now_ts() - 1200 + i * 10,
+            14,
+        )
+        .unwrap();
+    }
+
+    let prep1 = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "workspace_path": root, "action": "prepare_dream", "limit": 200 }),
+        &cancel,
+    )
+    .unwrap();
+    let lid1 = prep1["lease_id"].as_str().unwrap().to_string();
+    let recorded_mt1: String = pv
+        .conn()
+        .query_row(
+            "SELECT model_tier FROM gc_leases WHERE lease_id = ?1",
+            [&lid1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded_mt1, "gemini-helium-low");
+
+    let commit1 = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "workspace_path": root, "action": "commit_dream", "lease_id": lid1, "upserts": [] }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(commit1["pending_wal_remaining"], 1);
+
+    // 3. Updating config.toml gc.model updates default recorded model_tier on next prepare_dream
+    std::fs::write(
+        layout.config_path(),
+        "config_version = 3\n[gc]\nmodel = \"gemini-helium-medium\"\n",
+    )
+    .unwrap();
+    let prep2 = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "workspace_path": root, "action": "prepare_dream", "limit": 200 }),
+        &cancel,
+    )
+    .unwrap();
+    let lid2 = prep2["lease_id"].as_str().unwrap().to_string();
+    let recorded_mt2: String = pv
+        .conn()
+        .query_row(
+            "SELECT model_tier FROM gc_leases WHERE lease_id = ?1",
+            [&lid2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded_mt2, "gemini-helium-medium");
+
+    let commit2 = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "workspace_path": root, "action": "commit_dream", "lease_id": lid2, "upserts": [] }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(commit2["pending_wal_remaining"], 0);
+
+    // 4. Invalid explicit model_tier values are rejected consistently with gc.model validation
+    for bad in ["--model=flash", "bad/slash", "has space", &"a".repeat(65)] {
+        let err = dispatch_tool(
+            &ctx,
+            "gc_ops",
+            &json!({
+                "workspace_path": root,
+                "action": "prepare_dream",
+                "model_tier": bad,
+                "limit": 200
+            }),
+            &cancel,
+        )
+        .expect_err("invalid model_tier must be rejected");
+        assert!(
+            err.to_string().contains("model_tier"),
+            "unexpected error for {bad:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn mcp_gc_ops_contract_aliases_array_hot_wal_early_stop_and_compact_budget() {
+    // 1. Verify schema removes legacy prepare_batch/commit_batch and defines full upserts.items
+    let tools = tool_definitions();
+    let gc_ops_tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "gc_ops")
+        .expect("gc_ops tool");
+    let actions: Vec<&str> = gc_ops_tool["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!actions.contains(&"prepare_batch"));
+    assert!(!actions.contains(&"commit_batch"));
+    let upsert_props = &gc_ops_tool["inputSchema"]["properties"]["upserts"]["items"]["properties"];
+    for field in [
+        "kind",
+        "title",
+        "summary",
+        "why_context",
+        "body",
+        "search_aliases",
+        "paths",
+        "symbols",
+    ] {
+        assert!(
+            upsert_props.get(field).is_some(),
+            "upserts.items.properties missing {field}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"b\"\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn b() -> u32 { 1 }\n").unwrap();
+    let root = repo.to_str().unwrap();
+
+    let ctx = McpContext::new(layout.clone(), vec![]);
+    let cancel = CancelToken::new();
+
+    // Legacy action names must be rejected
+    for legacy in ["prepare_batch", "commit_batch"] {
+        assert!(dispatch_tool(
+            &ctx,
+            "gc_ops",
+            &json!({ "workspace_path": root, "action": legacy }),
+            &cancel
+        )
+        .is_err());
+    }
+
+    // Seed 16 memories with verbose summaries + drifted anchors
+    for i in 0..16 {
+        let rel = format!("src/m_{i}.rs");
+        std::fs::write(
+            repo.join(&rel),
+            format!("pub fn fn_{i}() -> usize {{ {} }}\n", i + 1),
+        )
+        .unwrap();
+        let _ = dispatch_tool(
+            &ctx,
+            "record",
+            &json!({
+                "workspace_path": root,
+                "kind": "convention",
+                "title": format!("Rule {i} for subsystem module"),
+                "summary": format!("Summary {i}: {}", "verbose detail ".repeat(18)),
+                "why_context": format!("Because subsystem {i} requires strict invariants across boundaries"),
+                "search_aliases": format!("rule{i} 规则{i} module{i}"),
+                "paths": [rel],
+                "symbols": [format!("fn_{i}")]
+            }),
+            &cancel,
+        )
+        .unwrap();
+    }
+
+    let wctx = resolve_workspace(root, None).unwrap();
+    let rt = RuntimeStore::open_ro(&layout.runtime_db())
+        .unwrap()
+        .unwrap();
+    let proj = rt.get_project_by_root(&wctx.root_path).unwrap().unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&proj.vault_file)).unwrap();
+
+    // Force 10 memories into symbol_modified so code_evidence is exercised heavily
+    pv.conn()
+        .execute(
+            "UPDATE memory_state SET drift_status = 'symbol_modified' WHERE memory_id IN (SELECT id FROM memories LIMIT 10)",
+            [],
+        )
+        .unwrap();
+
+    // Seed 1 completed eligible session + 1 hot-in-flight session (age = 10s)
+    let now = now_ts();
+    for i in 0..5 {
+        pv.append_wal_idempotent(
+            Some(&format!("wal-heavy-{i}")),
+            &proj.project_id,
+            "conv-eligible-1",
+            "main",
+            "plan_why",
+            "exit_plan_mode",
+            &["src/lib.rs".to_string()],
+            &format!(r#"{{"why":"heavy","summary":"{}"}}"#, "x".repeat(1200)),
+            i == 4,
+            false,
+            now - 1200 + i * 5,
+            14,
+        )
+        .unwrap();
+    }
+    pv.append_wal_idempotent(
+        Some("wal-hot-1"),
+        &proj.project_id,
+        "conv-hot-in-flight",
+        "main",
+        "file_edit",
+        "edit_file",
+        &["src/lib.rs".to_string()],
+        r#"{"edit_summary":"recent edit"}"#,
+        false,
+        false,
+        now - 10,
+        14,
+    )
+    .unwrap();
+
+    let prep = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "workspace_path": root, "action": "prepare_dream", "limit": 200 }),
+        &cancel,
+    )
+    .unwrap();
+    let compact_len = serde_json::to_string(&prep).unwrap().len();
+    assert!(
+        compact_len <= 24 * 1024,
+        "prepare_dream compact JSON exceeded 24KB budget: {compact_len} bytes"
+    );
+    assert!(prep["related_memories"].as_array().unwrap().len() <= 12);
+    assert!(
+        prep["related_memories"][0].get("body_preview").is_none(),
+        "body_preview must be omitted from related_memories"
+    );
+    let lid = prep["lease_id"].as_str().unwrap().to_string();
+
+    // Commit accepts search_aliases as an array of strings AND reports has_more_batches=false while hot WAL remains
+    let commit = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({
+            "workspace_path": root,
+            "action": "commit_dream",
+            "lease_id": lid,
+            "upserts": [{
+                "kind": "decision",
+                "title": "Array aliases acceptance decision",
+                "summary": "Verify commit_dream accepts array search_aliases cleanly",
+                "why_context": "Prevents wasted retry turns from LLM sequence outputs",
+                "search_aliases": ["array aliases", "数组别名", "dreaming"],
+                "paths": ["src/lib.rs"],
+                "symbols": ["b"]
+            }]
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(commit["written_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(commit["pending_wal_remaining"], 1);
+    assert_eq!(commit["eligible_pending_wal_remaining"], 0);
+    assert_eq!(commit["eligible_sessions_remaining"], 0);
+    assert_eq!(commit["has_more_batches"], false);
+}

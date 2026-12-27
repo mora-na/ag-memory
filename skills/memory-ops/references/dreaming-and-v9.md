@@ -17,5 +17,7 @@
 
 ## Sandboxed Sidecar & Rollback
 - `doctor --fix` repairs SQLite state without modifying `~/.gemini/config/**`.
-- Use `doctor --sync-sidecar` explicitly to re-render `sidecar.json` with parent-prefix deduplicated `read_only_paths`.
+- Default Dreaming model is `gc.model = "gemini-helium-low"` (lowest Helium tier; Antigravity automatically falls back to `flash` if unavailable). `doctor` reports `sidecar_config` drift if `sidecar.json` differs from `gc.model`, effective `gc.cron`/`gc.cron_tz`, lacks `allows_user_interactions: false`, or misses `mcp(ag-memory_store/gc_ops)` in `access_grants`.
+- `commit_dream` returns `pending_wal_remaining`, `eligible_pending_wal_remaining`, `eligible_sessions_remaining`, and `has_more_batches` so unattended Dreaming skips redundant follow-up `prepare_dream` turns once eligible sessions are drained (even if hot-in-flight WAL remains).
+- Use `doctor --sync-sidecar` explicitly to re-render `sidecar.json` with `gc.model`, `allows_user_interactions: false`, and parent-prefix deduplicated `read_only_paths`.
 - Cross-version v9 -> v8 rollback restores all 3 planes (`runtime.db`, `telemetry.db`, `config.toml`, `synonyms.toml`, and `vaults/*.db`) from `backups/pre-v9-<ts>/` after moving v9 files via `safe-trash`.

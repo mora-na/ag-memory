@@ -489,17 +489,17 @@ impl RuntimeStore {
         Ok(())
     }
 
-    // === session_seen (v9 slimmed: 3-Zone Index Map + /compact 4-signal + Zone-3 prefetch tracking) ===
+    // === session_seen (v9 ownership-partitioned partial mutators; zero whole-row clobbering) ===
     pub fn get_session_seen(&self, conv_hash: &str) -> AppResult<Option<SessionSeenRecord>> {
         self.conn
             .query_row(
                 "SELECT conv_hash, project_id, is_isolated_gate, isolation_state, has_file_edits,
                         user_why, user_why_seq, flushed_why_seq, last_failed_cats_json,
-                        transcript_inode, transcript_offset,
+                        transcript_inode, transcript_offset, compact_inode, compact_offset,
                         session_turn_seq, last_user_input_hash,
                         last_index_epoch, last_critical_epoch, last_index_hash,
                         last_index_turn, last_index_step, last_index_ts,
-                        last_initial_steps, needs_index_reinject,
+                        last_initial_steps,
                         queried_paths_json, last_conclusion_hash, conclusion_emit_count,
                         updated_at
                  FROM session_seen WHERE conv_hash = ?1",
@@ -510,86 +510,201 @@ impl RuntimeStore {
             .map_err(|e| map_sqlite_err("get_session_seen", e))
     }
 
-    pub fn upsert_session_seen(&self, s: &SessionSeenRecord) -> AppResult<()> {
-        let failed_json = serde_json::to_string(&s.last_failed_cats)?;
-        let queried_json = serde_json::to_string(&s.queried_paths)?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_index_injected(
+        &self,
+        conv_hash: &str,
+        project_id: &str,
+        isolation_state: &str,
+        index_epoch: i64,
+        critical_epoch: i64,
+        index_hash: &str,
+        index_turn: i64,
+        index_step: i64,
+        index_ts: i64,
+        initial_steps: i64,
+        reset_initial_steps: bool,
+        compact_inode: i64,
+        compact_offset: i64,
+        now: i64,
+    ) -> AppResult<()> {
         self.conn
             .execute(
                 "INSERT INTO session_seen(
-                    conv_hash, project_id, is_isolated_gate, isolation_state, has_file_edits,
-                    user_why, user_why_seq, flushed_why_seq, last_failed_cats_json,
-                    transcript_inode, transcript_offset,
-                    session_turn_seq, last_user_input_hash,
+                    conv_hash, project_id, isolation_state,
                     last_index_epoch, last_critical_epoch, last_index_hash,
                     last_index_turn, last_index_step, last_index_ts,
-                    last_initial_steps, needs_index_reinject,
-                    queried_paths_json, last_conclusion_hash, conclusion_emit_count,
-                    updated_at
+                    last_initial_steps, compact_inode, compact_offset, updated_at
                  ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9,
-                    ?10, ?11,
-                    ?12, ?13,
-                    ?14, ?15, ?16,
-                    ?17, ?18, ?19,
-                    ?20, ?21,
-                    ?22, ?23, ?24,
-                    ?25
+                    ?1, ?2, ?3,
+                    ?4, ?5, ?6,
+                    ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13
                  )
                  ON CONFLICT(conv_hash) DO UPDATE SET
                     project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE session_seen.project_id END,
-                    is_isolated_gate = excluded.is_isolated_gate,
-                    isolation_state = excluded.isolation_state,
-                    has_file_edits = MAX(session_seen.has_file_edits, excluded.has_file_edits),
-                    user_why = CASE WHEN excluded.user_why != '' THEN excluded.user_why ELSE session_seen.user_why END,
-                    user_why_seq = MAX(session_seen.user_why_seq, excluded.user_why_seq),
-                    flushed_why_seq = MAX(session_seen.flushed_why_seq, excluded.flushed_why_seq),
-                    last_failed_cats_json = excluded.last_failed_cats_json,
-                    transcript_inode = excluded.transcript_inode,
-                    transcript_offset = excluded.transcript_offset,
-                    session_turn_seq = excluded.session_turn_seq,
-                    last_user_input_hash = excluded.last_user_input_hash,
+                    isolation_state = CASE WHEN excluded.isolation_state != '' THEN excluded.isolation_state ELSE session_seen.isolation_state END,
                     last_index_epoch = excluded.last_index_epoch,
                     last_critical_epoch = excluded.last_critical_epoch,
                     last_index_hash = excluded.last_index_hash,
                     last_index_turn = excluded.last_index_turn,
                     last_index_step = excluded.last_index_step,
                     last_index_ts = excluded.last_index_ts,
-                    last_initial_steps = excluded.last_initial_steps,
-                    needs_index_reinject = excluded.needs_index_reinject,
-                    queried_paths_json = excluded.queried_paths_json,
-                    last_conclusion_hash = excluded.last_conclusion_hash,
-                    conclusion_emit_count = excluded.conclusion_emit_count,
+                    last_initial_steps = CASE
+                        WHEN ?14 != 0 AND excluded.last_initial_steps > 0 THEN excluded.last_initial_steps
+                        ELSE MAX(session_seen.last_initial_steps, excluded.last_initial_steps)
+                    END,
+                    compact_inode = CASE WHEN excluded.compact_inode > 0 THEN excluded.compact_inode ELSE session_seen.compact_inode END,
+                    compact_offset = CASE WHEN excluded.compact_inode > 0 THEN excluded.compact_offset ELSE session_seen.compact_offset END,
                     updated_at = excluded.updated_at",
                 params![
-                    s.conv_hash,
-                    s.project_id,
-                    i64::from(s.is_isolated_gate),
-                    s.isolation_state,
-                    i64::from(s.has_file_edits),
-                    s.user_why,
-                    s.user_why_seq,
-                    s.flushed_why_seq,
-                    failed_json,
-                    s.transcript_inode,
-                    s.transcript_offset,
-                    s.session_turn_seq,
-                    s.last_user_input_hash,
-                    s.last_index_epoch,
-                    s.last_critical_epoch,
-                    s.last_index_hash,
-                    s.last_index_turn,
-                    s.last_index_step,
-                    s.last_index_ts,
-                    s.last_initial_steps,
-                    i64::from(s.needs_index_reinject),
-                    queried_json,
-                    s.last_conclusion_hash,
-                    s.conclusion_emit_count,
-                    s.updated_at,
+                    conv_hash,
+                    project_id,
+                    isolation_state,
+                    index_epoch,
+                    critical_epoch,
+                    index_hash,
+                    index_turn,
+                    index_step,
+                    index_ts,
+                    initial_steps,
+                    compact_inode,
+                    compact_offset,
+                    now,
+                    i64::from(reset_initial_steps),
                 ],
             )
-            .map_err(|e| map_sqlite_err("upsert_session_seen", e))?;
+            .map_err(|e| map_sqlite_err("record_session_index_injected", e))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pre_invocation_turn_state(
+        &self,
+        conv_hash: &str,
+        session_turn_seq: i64,
+        last_user_input_hash: Option<&str>,
+        last_initial_steps: Option<i64>,
+        user_why: Option<&str>,
+        compact_inode: i64,
+        compact_offset: i64,
+        now: i64,
+    ) -> AppResult<()> {
+        let input_hash = last_user_input_hash.unwrap_or("");
+        let has_steps = last_initial_steps.is_some();
+        let steps_val = last_initial_steps.unwrap_or(0);
+        let why_val = user_why.unwrap_or("");
+        let initial_why_seq = if why_val.is_empty() { 0i64 } else { 1i64 };
+        self.conn
+            .execute(
+                "INSERT INTO session_seen(
+                    conv_hash, session_turn_seq, last_user_input_hash, last_initial_steps,
+                    user_why, user_why_seq, compact_inode, compact_offset, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(conv_hash) DO UPDATE SET
+                    session_turn_seq = MAX(session_seen.session_turn_seq, excluded.session_turn_seq),
+                    last_user_input_hash = CASE
+                        WHEN excluded.last_user_input_hash != '' THEN excluded.last_user_input_hash
+                        ELSE session_seen.last_user_input_hash
+                    END,
+                    last_initial_steps = CASE
+                        WHEN ?10 != 0 THEN excluded.last_initial_steps
+                        ELSE session_seen.last_initial_steps
+                    END,
+                    user_why = CASE
+                        WHEN excluded.user_why != '' AND excluded.user_why != session_seen.user_why THEN excluded.user_why
+                        ELSE session_seen.user_why
+                    END,
+                    user_why_seq = CASE
+                        WHEN excluded.user_why != '' AND excluded.user_why != session_seen.user_why THEN session_seen.user_why_seq + 1
+                        ELSE session_seen.user_why_seq
+                    END,
+                    compact_inode = CASE WHEN excluded.compact_inode > 0 THEN excluded.compact_inode ELSE session_seen.compact_inode END,
+                    compact_offset = CASE WHEN excluded.compact_inode > 0 THEN excluded.compact_offset ELSE session_seen.compact_offset END,
+                    updated_at = excluded.updated_at",
+                params![
+                    conv_hash,
+                    session_turn_seq,
+                    input_hash,
+                    steps_val,
+                    why_val,
+                    initial_why_seq,
+                    compact_inode,
+                    compact_offset,
+                    now,
+                    i64::from(has_steps),
+                ],
+            )
+            .map_err(|e| map_sqlite_err("update_pre_invocation_turn_state", e))?;
+        Ok(())
+    }
+
+    pub fn update_session_index_epoch_and_cursor(
+        &self,
+        conv_hash: &str,
+        index_epoch: i64,
+        compact_inode: i64,
+        compact_offset: i64,
+        now: i64,
+    ) -> AppResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO session_seen(
+                    conv_hash, last_index_epoch, compact_inode, compact_offset, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(conv_hash) DO UPDATE SET
+                    last_index_epoch = excluded.last_index_epoch,
+                    compact_inode = CASE WHEN excluded.compact_inode > 0 THEN excluded.compact_inode ELSE session_seen.compact_inode END,
+                    compact_offset = CASE WHEN excluded.compact_inode > 0 THEN excluded.compact_offset ELSE session_seen.compact_offset END,
+                    updated_at = excluded.updated_at",
+                params![conv_hash, index_epoch, compact_inode, compact_offset, now],
+            )
+            .map_err(|e| map_sqlite_err("update_session_index_epoch_and_cursor", e))?;
+        Ok(())
+    }
+
+    pub fn update_compact_cursor(
+        &self,
+        conv_hash: &str,
+        compact_inode: i64,
+        compact_offset: i64,
+        now: i64,
+    ) -> AppResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO session_seen(
+                    conv_hash, compact_inode, compact_offset, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(conv_hash) DO UPDATE SET
+                    compact_inode = excluded.compact_inode,
+                    compact_offset = excluded.compact_offset,
+                    updated_at = excluded.updated_at",
+                params![conv_hash, compact_inode, compact_offset, now],
+            )
+            .map_err(|e| map_sqlite_err("update_compact_cursor", e))?;
+        Ok(())
+    }
+
+    pub fn record_session_conclusion(
+        &self,
+        conv_hash: &str,
+        project_id: &str,
+        conclusion_hash: &str,
+        now: i64,
+    ) -> AppResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO session_seen(
+                    conv_hash, project_id, last_conclusion_hash, conclusion_emit_count, updated_at
+                 ) VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(conv_hash) DO UPDATE SET
+                    project_id = CASE WHEN session_seen.project_id = '' AND excluded.project_id != '' THEN excluded.project_id ELSE session_seen.project_id END,
+                    last_conclusion_hash = excluded.last_conclusion_hash,
+                    conclusion_emit_count = session_seen.conclusion_emit_count + 1,
+                    updated_at = excluded.updated_at",
+                params![conv_hash, project_id, conclusion_hash, now],
+            )
+            .map_err(|e| map_sqlite_err("record_session_conclusion", e))?;
         Ok(())
     }
 
@@ -617,21 +732,6 @@ impl RuntimeStore {
                 params![conv_hash, now],
             )
             .map_err(|e| map_sqlite_err("mark_session_has_file_edits", e))?;
-        Ok(())
-    }
-
-    pub fn mark_session_isolated(&self, conv_hash: &str, state: &str, now: i64) -> AppResult<()> {
-        self.conn
-            .execute(
-                "INSERT INTO session_seen(conv_hash, is_isolated_gate, isolation_state, updated_at)
-                 VALUES (?1, 1, ?2, ?3)
-                 ON CONFLICT(conv_hash) DO UPDATE SET
-                    is_isolated_gate = 1,
-                    isolation_state = excluded.isolation_state,
-                    updated_at = excluded.updated_at",
-                params![conv_hash, state, now],
-            )
-            .map_err(|e| map_sqlite_err("mark_session_isolated", e))?;
         Ok(())
     }
 
@@ -1179,12 +1279,6 @@ impl RuntimeStore {
             .conn
             .execute("DELETE FROM pending_cmds WHERE created_at < ?1", [cutoff])
             .map_err(|e| map_sqlite_err("prune_pending_cmds", e))?;
-        let _ = self.conn.execute(
-            "DELETE FROM runtime_meta
-             WHERE key LIKE 'compact_cur:%'
-               AND substr(key, 13) NOT IN (SELECT conv_hash FROM session_seen)",
-            [],
-        );
         Ok((ss, pc))
     }
 
@@ -1235,7 +1329,7 @@ fn row_to_gc_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<GcStateRecord> {
 
 fn row_to_session_seen(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSeenRecord> {
     let failed_json: String = r.get(8)?;
-    let queried_json: String = r.get(21)?;
+    let queried_json: String = r.get(22)?;
     Ok(SessionSeenRecord {
         conv_hash: r.get(0)?,
         project_id: r.get(1)?,
@@ -1248,20 +1342,21 @@ fn row_to_session_seen(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSeenRec
         last_failed_cats: serde_json::from_str(&failed_json).unwrap_or_default(),
         transcript_inode: r.get(9)?,
         transcript_offset: r.get(10)?,
-        session_turn_seq: r.get(11)?,
-        last_user_input_hash: r.get(12)?,
-        last_index_epoch: r.get(13)?,
-        last_critical_epoch: r.get(14)?,
-        last_index_hash: r.get(15)?,
-        last_index_turn: r.get(16)?,
-        last_index_step: r.get(17)?,
-        last_index_ts: r.get(18)?,
-        last_initial_steps: r.get(19)?,
-        needs_index_reinject: r.get::<_, i64>(20)? != 0,
+        compact_inode: r.get(11)?,
+        compact_offset: r.get(12)?,
+        session_turn_seq: r.get(13)?,
+        last_user_input_hash: r.get(14)?,
+        last_index_epoch: r.get(15)?,
+        last_critical_epoch: r.get(16)?,
+        last_index_hash: r.get(17)?,
+        last_index_turn: r.get(18)?,
+        last_index_step: r.get(19)?,
+        last_index_ts: r.get(20)?,
+        last_initial_steps: r.get(21)?,
         queried_paths: serde_json::from_str(&queried_json).unwrap_or_default(),
-        last_conclusion_hash: r.get(22)?,
-        conclusion_emit_count: r.get(23)?,
-        updated_at: r.get(24)?,
+        last_conclusion_hash: r.get(23)?,
+        conclusion_emit_count: r.get(24)?,
+        updated_at: r.get(25)?,
     })
 }
 

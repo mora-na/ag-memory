@@ -425,6 +425,288 @@ fn ac15_sidecar_parent_prefix_dedup_and_doctor_fix_isolation() {
         ro_after.contains(&repo_b_str.as_str()),
         "sync-sidecar should add repoB: {ro_after:?}"
     );
+    // Verify default Helium lowest tier + Antigravity unattended best-practice fields
+    assert_eq!(sc_after_sync["builtin"], "schedule");
+    assert_eq!(sc_after_sync["restart_policy"], "always");
+    assert_eq!(
+        sc_after_sync["agent_permissions"]["allows_user_interactions"],
+        false
+    );
+    let args_after: Vec<&str> = sc_after_sync["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        args_after.contains(&"--model=gemini-helium-low"),
+        "expected default --model=gemini-helium-low in sidecar args: {args_after:?}"
+    );
+
+    // Changing gc.model triggers sidecar_config drift in doctor; doctor --fix still never mutates sidecar.json
+    let _ = run_json(
+        &data_dir,
+        &["config", "set", "gc.model", "gemini-helium-medium"],
+    );
+    let sc_before_model_drift = std::fs::read_to_string(&sc_path).unwrap();
+    let doc_drift = run_json(
+        &data_dir,
+        &[
+            "doctor",
+            "--fix",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        sc_before_model_drift,
+        std::fs::read_to_string(&sc_path).unwrap(),
+        "doctor --fix must NEVER mutate sidecar.json on model drift"
+    );
+    assert_eq!(
+        doc_drift["ok"], false,
+        "doctor must report sidecar_config model drift"
+    );
+    let cfg_chk = doc_drift["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "sidecar_config")
+        .expect("sidecar_config check present");
+    assert_eq!(cfg_chk["ok"], false);
+    assert_eq!(cfg_chk["configured_model"], "gemini-helium-medium");
+    assert_eq!(cfg_chk["sidecar_model"], "gemini-helium-low");
+
+    // Explicit `doctor --sync-sidecar` reconciles model drift and passes doctor
+    let doc_sync2 = Command::new(bin())
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "doctor",
+            "--sync-sidecar",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        doc_sync2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doc_sync2.stderr)
+    );
+    let sync2_json: Value = serde_json::from_slice(&doc_sync2.stdout).unwrap();
+    assert_eq!(
+        sync2_json["ok"], true,
+        "doctor --sync-sidecar must clear model drift: {sync2_json}"
+    );
+    let sc_reconciled: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sc_path).unwrap()).unwrap();
+    assert!(
+        sc_reconciled["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("--model=gemini-helium-medium")),
+        "sidecar.json must reflect updated gc.model"
+    );
+
+    // Changing gc.cron also triggers sidecar_config drift until synced
+    let _ = run_json(&data_dir, &["config", "set", "gc.cron", "0 */4 * * *"]);
+    let doc_cron_drift = run_json(
+        &data_dir,
+        &[
+            "doctor",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        doc_cron_drift["ok"], false,
+        "doctor must report sidecar_config cron drift"
+    );
+    let cron_chk = doc_cron_drift["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "sidecar_config")
+        .unwrap();
+    assert_eq!(cron_chk["ok"], false);
+    assert_eq!(cron_chk["configured_cron"], "0 */4 * * *");
+
+    // Syncing gc.cron + changing gc.cron_tz must be caught by doctor (not bypassed by ends_with)
+    let _ = run_json(&data_dir, &["config", "set", "gc.cron_tz", "Asia/Shanghai"]);
+    let sync_tz1 = Command::new(bin())
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "doctor",
+            "--sync-sidecar",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sync_tz1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync_tz1.stderr)
+    );
+    let sc_tz1: Value = serde_json::from_str(&std::fs::read_to_string(&sc_path).unwrap()).unwrap();
+    assert_eq!(sc_tz1["args"][0], "CRON_TZ=Asia/Shanghai 0 */4 * * *");
+    assert!(
+        !sc_tz1["description"]
+            .as_str()
+            .unwrap()
+            .contains("Every 2 hours"),
+        "description must not hardcode Every 2 hours when cron changed"
+    );
+
+    let _ = run_json(
+        &data_dir,
+        &["config", "set", "gc.cron_tz", "America/New_York"],
+    );
+    let doc_tz_drift = run_json(
+        &data_dir,
+        &[
+            "doctor",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        doc_tz_drift["ok"], false,
+        "doctor must catch gc.cron_tz drift"
+    );
+    let tz_chk = doc_tz_drift["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "sidecar_config")
+        .unwrap();
+    assert_eq!(tz_chk["ok"], false);
+    assert_eq!(
+        tz_chk["expected_sidecar_cron"],
+        "CRON_TZ=America/New_York 0 */4 * * *"
+    );
+
+    // Custom gc.cron already starting with CRON_TZ= must NOT be double-prefixed
+    let _ = run_json(
+        &data_dir,
+        &["config", "set", "gc.cron", "CRON_TZ=UTC 0 */3 * * *"],
+    );
+    let sync_prefixed = Command::new(bin())
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "doctor",
+            "--sync-sidecar",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sync_prefixed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync_prefixed.stderr)
+    );
+    let sync_prefixed_j: Value = serde_json::from_slice(&sync_prefixed.stdout).unwrap();
+    assert_eq!(
+        sync_prefixed_j["ok"], true,
+        "doctor must pass on CRON_TZ-prefixed gc.cron: {sync_prefixed_j}"
+    );
+    let sc_prefixed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sc_path).unwrap()).unwrap();
+    assert_eq!(sc_prefixed["args"][0], "CRON_TZ=UTC 0 */3 * * *");
+
+    // Missing mcp(ag-memory_store/gc_ops) grant in sidecar.json must be caught by doctor
+    let mut broken_sc = sc_prefixed.clone();
+    broken_sc["agent_permissions"]["access_grants"] = serde_json::json!([]);
+    std::fs::write(&sc_path, serde_json::to_vec_pretty(&broken_sc).unwrap()).unwrap();
+    let doc_grant = run_json(
+        &data_dir,
+        &[
+            "doctor",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        doc_grant["ok"], false,
+        "doctor must flag missing gc_ops access_grant"
+    );
+    let grant_chk = doc_grant["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "sidecar_config")
+        .unwrap();
+    assert!(
+        grant_chk["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("access_grants")),
+        "missing access_grants issue: {grant_chk}"
+    );
+
+    // Trailing empty `--model=` or missing prompt after `--` must be caught by doctor
+    let mut bad_model_sc = sc_prefixed.clone();
+    let bad_args = bad_model_sc["args"].as_array_mut().unwrap();
+    let sep_idx = bad_args
+        .iter()
+        .rposition(|v| v.as_str() == Some("--"))
+        .unwrap();
+    bad_args.insert(sep_idx, serde_json::json!("--model="));
+    bad_args.truncate(sep_idx + 2); // keep `--`, drop prompt
+    std::fs::write(&sc_path, serde_json::to_vec_pretty(&bad_model_sc).unwrap()).unwrap();
+    let doc_bad_args = run_json(
+        &data_dir,
+        &[
+            "doctor",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(doc_bad_args["ok"], false);
+    let bad_chk = doc_bad_args["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "sidecar_config")
+        .unwrap();
+    assert_eq!(bad_chk["ok"], false);
+    assert!(
+        bad_chk["sidecar_model"].is_null(),
+        "trailing --model= must invalidate sidecar_model: {bad_chk}"
+    );
+    assert!(
+        bad_chk["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("missing prompt")),
+        "missing prompt after -- must be flagged: {bad_chk}"
+    );
 }
 
 #[test]
@@ -669,4 +951,168 @@ fn regression_cli_global_scope_flags_and_import_superseded_closure() {
     );
     assert_eq!(imp["imported"], 2, "expected parent+child imported: {imp}");
     assert_eq!(imp["failed_count"], 0, "unexpected import failures: {imp}");
+}
+
+#[test]
+fn doctor_repairs_orphan_wal_pid_legacy_compact_cur_and_template_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let plugin_dir = dir.path().join("plugin");
+    let sidecar_dir = dir.path().join("sidecar");
+    let fake_bin = dir.path().join("fake_bin");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    std::fs::create_dir_all(plugin_dir.join("templates")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"docfix\"\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    // Fake agentapi binary
+    let fake_agentapi = fake_bin.join("agentapi");
+    std::fs::write(&fake_agentapi, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_agentapi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_with_fake = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let src_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ws = repo.to_str().unwrap();
+    let _ = run_json(&data_dir, &["init"]);
+    let _ = run_json(
+        &data_dir,
+        &[
+            "record",
+            "--workspace",
+            ws,
+            "--kind",
+            "convention",
+            "--title",
+            "Doctor test mem",
+            "--summary",
+            "Seed project for doctor checks",
+            "--why",
+            "Ensure project vault is created",
+            "--aliases",
+            "doctor test 体检测试",
+        ],
+    );
+
+    // Install into temp plugin_dir so MANIFEST.sha256 & mcp_config.json exist
+    let inst = Command::new(bin())
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "install",
+            "--source",
+            src_root.to_str().unwrap(),
+            "--target",
+            plugin_dir.to_str().unwrap(),
+            "--binary",
+            bin(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(inst.status.success(), "{}", String::from_utf8_lossy(&inst.stderr));
+
+    // Inject (1) orphan wal_events.project_id, (2) legacy compact_cur:* + stale needs_index_reinject, (3) prompt drift
+    let layout = DataLayout::new(data_dir.clone());
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let proj = rt.list_projects().unwrap().into_iter().next().unwrap();
+    let vp = layout.vaults_dir().join(&proj.vault_file);
+    rt.conn()
+        .execute(
+            "INSERT INTO runtime_meta(key, value) VALUES ('compact_cur:deadbeef', '1:2')",
+            [],
+        )
+        .unwrap();
+    rt.conn()
+        .execute_batch("ALTER TABLE session_seen ADD COLUMN needs_index_reinject INTEGER NOT NULL DEFAULT 0;")
+        .unwrap();
+    drop(rt);
+    {
+        let pv = VaultStore::open_rw(&vp).unwrap();
+        pv.append_wal_idempotent(
+            Some("orphan-wal-1"),
+            "old_dead_pid",
+            "conv-orphan",
+            "main",
+            "user_why",
+            "exit_plan_mode",
+            &["src/lib.rs".to_string()],
+            r#"{"why":"orphan"}"#,
+            true,
+            false,
+            ag_mem_types::now_ts() - 600,
+            14,
+        )
+        .unwrap();
+    }
+    let sc_path = sidecar_dir.join("sidecar.json");
+    let mut sc_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sc_path).unwrap()).unwrap();
+    let last_idx = sc_val["args"].as_array().unwrap().len() - 1;
+    sc_val["args"][last_idx] = serde_json::json!("[AG-MEMORY-GC] outdated prompt text");
+    std::fs::write(&sc_path, serde_json::to_vec_pretty(&sc_val).unwrap()).unwrap();
+
+    // Doctor MUST report all 3 issues
+    let doc_bad = Command::new(bin())
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "doctor",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let j_bad: Value = serde_json::from_slice(&doc_bad.stdout).unwrap();
+    assert_eq!(j_bad["ok"], false, "expected issues: {j_bad}");
+    let chks = j_bad["checks"].as_array().unwrap();
+    let vchk = chks.iter().find(|c| c["check"] == "project_vaults").unwrap();
+    assert_eq!(vchk["vaults"][0]["orphan_wal_project_id_count"], 1);
+    let rchk = chks.iter().find(|c| c["check"] == "v9_runtime_health").unwrap();
+    assert_eq!(rchk["ok"], false);
+    assert_eq!(rchk["legacy_compact_cur_count"], 1);
+    let schk = chks.iter().find(|c| c["check"] == "sidecar_config").unwrap();
+    assert!(schk["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap_or("").contains("template/config")));
+
+    // Doctor --fix --sync-sidecar repairs ALL 3 cleanly
+    let doc_fix = Command::new(bin())
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "doctor",
+            "--fix",
+            "--sync-sidecar",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(doc_fix.status.success(), "{}", String::from_utf8_lossy(&doc_fix.stderr));
+    let j_fix: Value = serde_json::from_slice(&doc_fix.stdout).unwrap();
+    assert_eq!(j_fix["ok"], true, "doctor --fix --sync-sidecar must pass: {j_fix}");
+
+    // Confirm orphan WAL was re-homed, not dropped
+    let pv = VaultStore::open_ro(&vp).unwrap().unwrap();
+    let (pend, _) = pv.pending_wal_stats(&proj.project_id).unwrap();
+    assert_eq!(pend, 1);
 }

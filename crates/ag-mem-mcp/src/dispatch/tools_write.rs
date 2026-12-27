@@ -7,8 +7,8 @@ use ag_mem_engine::{
 };
 use ag_mem_store::{normalize_scope_branch, OpenProfile, RuntimeStore, VaultStore};
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, FeedbackVerdict, MemoryKind, MemoryOrigin, MemoryStatus,
-    ResolutionAction, Scope, ToolMetricRecord,
+    is_valid_gc_model, now_ts, AppError, AppResult, Config, FeedbackVerdict, MemoryKind,
+    MemoryOrigin, MemoryStatus, ResolutionAction, Scope, ToolMetricRecord,
 };
 use serde_json::{json, Value};
 use std::str::FromStr;
@@ -316,11 +316,18 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             )?;
             Ok(serde_json::to_value(rep)?)
         }
-        "prepare_dream" | "prepare_batch" => {
+        "prepare_dream" => {
             let model_tier = args
                 .get("model_tier")
                 .and_then(Value::as_str)
-                .unwrap_or("flash");
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cfg.gc.model.as_str());
+            if !is_valid_gc_model(model_tier) {
+                return Err(AppError::invalid(format!(
+                    "model_tier must be 1..=64 ASCII chars [A-Za-z0-9._-] starting with alphanumeric, got '{model_tier}'"
+                )));
+            }
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -403,7 +410,7 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             gc_release_lease(&vault, Some(&rt), lid)?;
             Ok(json!({ "lease_id": lid, "status": "released" }))
         }
-        "commit_dream" | "commit_batch" => {
+        "commit_dream" => {
             let lid = args
                 .get("lease_id")
                 .and_then(Value::as_str)

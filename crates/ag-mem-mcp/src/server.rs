@@ -647,8 +647,8 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                             "trace_id": dr.meta.trace_id,
                         }),
                     );
-                    let text = serde_json::to_string_pretty(&dr.payload)
-                        .unwrap_or_else(|_| "{}".to_string());
+                    let text =
+                        serde_json::to_string(&dr.payload).unwrap_or_else(|_| "{}".to_string());
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": item.req_id,
@@ -686,7 +686,7 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                         &err.to_string(),
                         &json!({}),
                     );
-                    let err_text = serde_json::to_string_pretty(&err.to_error_json())
+                    let err_text = serde_json::to_string(&err.to_error_json())
                         .unwrap_or_else(|_| err.to_string());
                     Some(json!({
                         "jsonrpc": "2.0",

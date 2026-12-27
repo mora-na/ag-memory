@@ -324,10 +324,24 @@ fn ac10_compact_four_signals_and_debounce() {
     assert_eq!(s3.outcome, "compact_s3_event");
 
     // S4: >= 40 steps AND >= 1800s elapsed triggers immediate reinject
-    let mut srow = rt.get_session_seen(&chash).unwrap().unwrap();
-    srow.last_index_ts = now - 1900;
-    srow.last_index_step = 4;
-    rt.upsert_session_seen(&srow).unwrap();
+    let srow = rt.get_session_seen(&chash).unwrap().unwrap();
+    rt.record_session_index_injected(
+        &chash,
+        &srow.project_id,
+        &srow.isolation_state,
+        srow.last_index_epoch,
+        srow.last_critical_epoch,
+        &srow.last_index_hash,
+        srow.last_index_turn,
+        4,
+        now - 1900,
+        srow.last_initial_steps,
+        false,
+        srow.compact_inode,
+        srow.compact_offset,
+        now,
+    )
+    .unwrap();
     let s4 = handle_pre_invocation(
         &HookPayload {
             conversation_id: Some(conv_id.into()),
@@ -617,14 +631,8 @@ fn regression_compact_cursor_isolated_legacy_pid_synced_and_scoped_prefetch() {
         &[serde_json::json!({"source":"USER","type":"USER_INPUT","content":"hello world"})],
     );
     let ch = conv_hash("conv-cur");
-    let mut s = ag_mem_types::SessionSeenRecord {
-        conv_hash: ch.clone(),
-        project_id: legacy_pid.clone(),
-        transcript_inode: 42,
-        transcript_offset: 7,
-        ..Default::default()
-    };
-    rt.upsert_session_seen(&s).unwrap();
+    rt.update_transcript_cursor(&ch, 42, 7, now_ts())
+        .unwrap();
     handle_pre_invocation(
         &HookPayload {
             conversation_id: Some("conv-cur".into()),
@@ -638,16 +646,19 @@ fn regression_compact_cursor_isolated_legacy_pid_synced_and_scoped_prefetch() {
         &cfg,
     )
     .unwrap();
-    s = rt.get_session_seen(&ch).unwrap().unwrap();
+    let s = rt.get_session_seen(&ch).unwrap().unwrap();
     assert_eq!(s.transcript_inode, 42);
     assert_eq!(s.transcript_offset, 7);
-    assert!(rt.get_meta(&format!("compact_cur:{ch}")).unwrap().is_some());
+    assert!(s.compact_inode > 0);
+    assert!(s.compact_offset > 0);
+    assert!(rt
+        .get_meta(&format!("compact_cur:{ch}"))
+        .unwrap()
+        .is_none());
 
     // 2. exit_plan_mode must sync legacy project_id to session_seen & wal_events
-    s.user_why = "refactoring billing rounding rules".into();
-    s.user_why_seq = 1;
-    s.flushed_why_seq = 0;
-    rt.upsert_session_seen(&s).unwrap();
+    rt.record_session_user_why(&ch, "refactoring billing rounding rules", now_ts())
+        .unwrap();
     handle_post_tool_use(
         &HookPayload {
             conversation_id: Some("conv-cur".into()),
@@ -723,4 +734,275 @@ fn regression_compact_cursor_isolated_legacy_pid_synced_and_scoped_prefetch() {
     let diag = op_inspect(&layout, &cfg, "diagnose", None, None, false, 7, None, None, 10).unwrap();
     assert_eq!(diag["metrics"]["zone3_blind_edits"], 1);
     assert_eq!(diag["metrics"]["zone3_prefetched_edits"], 0);
+}
+
+#[test]
+fn structured_compact_detection_mid_turn_s3_s1_gate_and_partial_ownership() {
+    use ag_mem_hooks::recall_hooks::{handle_pre_invocation, handle_session_start};
+    let _env = RootSessionEnvGuard::acquire();
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let cfg = Config::default();
+
+    let repo = dir.path().join("repo-compact");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"cp\"\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn cp() {}\n").unwrap();
+    let root = repo.to_string_lossy().into_owned();
+
+    // Empty project: PreInvocation must NOT inject empty XML
+    let tp_empty = dir.path().join("t-empty.jsonl");
+    write_user_transcript(
+        &tp_empty,
+        &[serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hi"})],
+    );
+    let empty_pre = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some("conv-empty-pre".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp_empty.to_string_lossy().into_owned()),
+            last_user_input: Some("hi".into()),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(empty_pre.outcome, "empty");
+    assert!(empty_pre.output.inject_steps.is_none());
+
+    // Seed a memory whose title literally contains `compact_cur:*`
+    let wctx = resolve_workspace(&root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&wctx.vault_file)).unwrap();
+    rt.upsert_project(&wctx, now_ts()).unwrap();
+    op_record(
+        &pv,
+        &wctx.project_id,
+        &wctx.root_path,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "Isolate compact_cur:* and CHECKPOINT summary handling".into(),
+            summary: "Regression memory referencing compact and checkpoint words".into(),
+            why_context: "Ensure content keywords never trigger S3 false positives".into(),
+            paths: vec!["src/lib.rs".into()],
+            importance: 5,
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+
+    // 1. SessionStart initializes compact_inode/compact_offset baseline
+    let conv_id = "conv-struct-s3";
+    let ch = conv_hash(conv_id);
+    let tp = dir.path().join("t-s3.jsonl");
+    write_user_transcript(
+        &tp,
+        &[
+            serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"start"}),
+            serde_json::json!({"step_index":1,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"<ag-memory-index>M-abc: Isolate compact_cur:* checkpoint context_summary</ag-memory-index>"}),
+        ],
+    );
+    let ss = handle_session_start(
+        &HookPayload {
+            conversation_id: Some(conv_id.into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            initial_num_steps: Some(1),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(ss.outcome, "index_injected");
+    let s0 = rt.get_session_seen(&ch).unwrap().unwrap();
+    assert!(s0.compact_inode > 0 && s0.compact_offset > 0);
+
+    // 2. First PreInvocation sees NO false-positive S3 even with SYSTEM_SDK + MODEL/GENERIC + USER_INPUT
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
+        for ev in [
+            serde_json::json!({"step_index":2,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SYSTEM CHECKPOINT COMPACT CONTEXT_SUMMARY"}),
+            serde_json::json!({"step_index":3,"source":"MODEL","type":"GENERIC","content":"{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"summary\":\"compact\"}"}),
+            serde_json::json!({"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","content":"We should analyze compact_cur and summarization checkpoint logic."}),
+            serde_json::json!({"step_index":5,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Check CHECKPOINT and COMPACT summary logs"}),
+        ] {
+            writeln!(f, "{ev}").unwrap();
+        }
+    }
+    let p_noop = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(conv_id.into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            last_user_input: Some("Check CHECKPOINT and COMPACT summary logs".into()),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(p_noop.outcome, "noop", "content keywords must NEVER trigger S3");
+
+    // 3. Mid-turn inv_num > 0 with small appended line (<128 KiB) returns fast_noop WITHOUT writing compact_offset
+    let off_before = rt.get_session_seen(&ch).unwrap().unwrap().compact_offset;
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"step_index":6,"source":"MODEL","type":"GENERIC","content":"ordinary tool output"})
+        )
+        .unwrap();
+    }
+    let mid_noop = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(conv_id.into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            last_user_input: Some("Check CHECKPOINT and COMPACT summary logs".into()),
+            invocation_num: Some(2),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(mid_noop.outcome, "fast_noop");
+    assert_eq!(
+        rt.get_session_seen(&ch).unwrap().unwrap().compact_offset,
+        off_before,
+        "inv_num > 0 fast path must NOT write SQLite for <128 KiB growth"
+    );
+
+    // 4. Mid-turn real SYSTEM/CHECKPOINT at inv_num = 3 triggers immediate compact_s3_event reinjection
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"step_index":7,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","content":"context summary"})
+        )
+        .unwrap();
+    }
+    let mid_s3 = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(conv_id.into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            last_user_input: Some("Check CHECKPOINT and COMPACT summary logs".into()),
+            invocation_num: Some(3),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(mid_s3.outcome, "compact_s3_event");
+    assert!(mid_s3.output.inject_steps.is_some());
+
+    // 5. S1 `/compact` fires once at inv_num == 0 && is_new_turn, and does NOT re-fire at inv_num > 0
+    let s1 = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(conv_id.into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            last_user_input: Some("/compact please".into()),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(s1.outcome, "compact_s1_cmd");
+    let s1_mid = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(conv_id.into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            last_user_input: Some("/compact please".into()),
+            invocation_num: Some(1),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(s1_mid.outcome, "fast_noop");
+
+    // 6. S4 via transcript step_index even when initial_num_steps is omitted
+    let s_pre_s4 = rt.get_session_seen(&ch).unwrap().unwrap();
+    rt.record_session_index_injected(
+        &ch,
+        &s_pre_s4.project_id,
+        "root",
+        s_pre_s4.last_index_epoch,
+        s_pre_s4.last_critical_epoch,
+        &s_pre_s4.last_index_hash,
+        s_pre_s4.last_index_turn,
+        7,
+        now_ts() - 2000,
+        7,
+        false,
+        s_pre_s4.compact_inode,
+        s_pre_s4.compact_offset,
+        now_ts(),
+    )
+    .unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"step_index":55,"source":"MODEL","type":"PLANNER_RESPONSE","content":"done"})
+        )
+        .unwrap();
+    }
+    let s4 = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(conv_id.into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            last_user_input: Some("continue after long break".into()),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(s4.outcome, "compact_s4_long");
+
+    // 7. Partial ownership: capture_hooks columns survive recall_hooks updates
+    rt.mark_session_has_file_edits(&ch, now_ts()).unwrap();
+    rt.update_transcript_cursor(&ch, 99, 123, now_ts()).unwrap();
+    rt.record_session_conclusion(&ch, &wctx.project_id, "hash-conc", now_ts())
+        .unwrap();
+    handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(conv_id.into()),
+            workspace_paths: Some(vec![root]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            last_user_input: Some("preserve other columns".into()),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    let final_s = rt.get_session_seen(&ch).unwrap().unwrap();
+    assert!(final_s.has_file_edits);
+    assert_eq!(final_s.transcript_inode, 99);
+    assert_eq!(final_s.transcript_offset, 123);
+    assert_eq!(final_s.last_conclusion_hash, "hash-conc");
+    assert_eq!(final_s.conclusion_emit_count, 1);
 }

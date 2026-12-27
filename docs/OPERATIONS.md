@@ -38,6 +38,7 @@ Key settings & defaults:
 
 - `[gc]`
   - `cron = "0 */2 * * *"` — periodic Sidecar schedule (`cron_tz` auto-detected from `/etc/localtime` if unset).
+  - `model = "gemini-helium-low"` — Antigravity `agentapi new-conversation --model=<id>` target for unattended Dreaming (lowest Helium thinking tier; Antigravity automatically falls back to `flash` if a pinned model ID is unavailable on an account). After changing via `ag-memory config set gc.model <id>`, run `ag-memory doctor --sync-sidecar` to re-render `sidecar.json`.
   - `sidecar_read_only_paths = []` — optional parent workspace roots readable in sandboxed sidecar runs (deduplicated by parent prefix during `install` / `doctor --sync-sidecar`).
   - `watermark_count = 25`, `watermark_age_hours = 6`, `watermark_signal_score = 12.0`, `completed_session_age_sec = 300` — unified readiness triggers shared by `gc-gate` and `prepare_dream`.
   - `max_batches_per_run = 4`, `batch_limit = 200`, `max_raw_events_per_lease = 250`.

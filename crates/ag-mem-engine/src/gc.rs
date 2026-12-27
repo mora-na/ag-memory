@@ -24,14 +24,63 @@ use std::time::{Duration, Instant};
 
 pub const ENVELOPE_VERSION: u32 = 3;
 const MAX_SPAWN_CAPTURE_BYTES: usize = 64 * 1024;
-const MAX_NARRATIVE_BUDGET_BYTES: usize = 12 * 1024;
-const MAX_CODE_EVIDENCE_BYTES: usize = 16 * 1024;
+const MAX_NARRATIVE_BUDGET_BYTES: usize = 10 * 1024;
+const MAX_NARRATIVE_ITEM_BYTES: usize = 1536;
+const MAX_CODE_EVIDENCE_BYTES: usize = 8 * 1024;
+const MAX_RELATED_MEMORIES: usize = 12;
+const MAX_RELATED_MEMORIES_BYTES: usize = 6 * 1024;
 const MAX_SLICE_BYTES: usize = 4 * 1024;
 const MAX_SLICE_LINES: usize = 80;
-const MAX_SUMMARY_PATHS: usize = 30;
+const MAX_SUMMARY_PATHS: usize = 20;
 const AUTO_PRUNE_AGE_SEC: i64 = 7200;
 const GLOBAL_SWEEP_INTERVAL_SEC: i64 = 6 * 3600;
 const PERIODIC_AUDIT_INTERVAL_SEC: i64 = 7 * 86_400;
+
+fn deserialize_aliases_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{SeqAccess, Visitor};
+    use std::fmt;
+
+    struct AliasesVisitor;
+    impl<'de> Visitor<'de> for AliasesVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a string or array of strings for search_aliases")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
+            Ok(v)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<String, A::Error> {
+            let mut parts: Vec<String> = Vec::new();
+            while let Some(item) = seq.next_element::<String>()? {
+                let t = item.trim();
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                }
+            }
+            Ok(parts.join(", "))
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<String, E> {
+            Ok(String::new())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<String, E> {
+            Ok(String::new())
+        }
+    }
+
+    deserializer.deserialize_any(AliasesVisitor)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommitUpsertItem {
@@ -44,7 +93,7 @@ pub struct CommitUpsertItem {
     pub why_context: String,
     #[serde(default)]
     pub body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_aliases_string")]
     pub search_aliases: String,
     #[serde(default)]
     pub paths: Vec<String>,
@@ -217,7 +266,7 @@ fn extract_edit_snippet(ev: &WalEventRecord) -> String {
             if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
                 let t = s.trim();
                 if !t.is_empty() {
-                    return clip_utf8_safe(t, 240);
+                    return clip_utf8_safe(t, 160);
                 }
             }
         }
@@ -229,12 +278,12 @@ fn build_session_dossier(
     conversation_id: String,
     events: &[WalEventRecord],
     default_branch: &str,
+    remaining_narrative_budget: &mut usize,
 ) -> WalSessionDossier {
     let mut first_ts = i64::MAX;
     let mut last_ts = 0i64;
     let mut branches: BTreeSet<String> = BTreeSet::new();
     let mut narrative: Vec<NarrativeEvent> = Vec::new();
-    let mut narrative_bytes = 0usize;
 
     #[derive(Default)]
     struct EditAcc {
@@ -281,17 +330,17 @@ fn build_session_dossier(
                 }
             }
         } else {
-            let add_bytes = ev.payload_json.len().min(2048);
-            if narrative_bytes + add_bytes <= MAX_NARRATIVE_BUDGET_BYTES || narrative.len() < 4 {
+            let add_bytes = ev.payload_json.len().min(MAX_NARRATIVE_ITEM_BYTES);
+            if add_bytes <= *remaining_narrative_budget || narrative.len() < 2 {
                 narrative.push(NarrativeEvent {
                     id: ev.id,
                     event_type: ev.event_type.clone(),
                     tool_name: ev.tool_name.clone(),
                     target_paths: ev.target_paths.clone(),
-                    payload_json: clip_utf8_safe(&ev.payload_json, 2048),
+                    payload_json: clip_utf8_safe(&ev.payload_json, MAX_NARRATIVE_ITEM_BYTES),
                     created_at: ev.created_at,
                 });
-                narrative_bytes += add_bytes;
+                *remaining_narrative_budget = remaining_narrative_budget.saturating_sub(add_bytes);
             }
         }
     }
@@ -1095,11 +1144,21 @@ pub fn gc_prepare_batch(
     } else {
         "main".to_string()
     };
-    let mut sessions: Vec<WalSessionDossier> = by_conv
+    let mut remaining_narrative_budget = MAX_NARRATIVE_BUDGET_BYTES;
+    let mut conv_entries: Vec<(i64, String, Vec<WalEventRecord>)> = by_conv
         .into_iter()
-        .map(|(cid, evs)| build_session_dossier(cid, &evs, &default_branch))
+        .map(|(cid, evs)| {
+            let first = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
+            (first, cid, evs)
+        })
         .collect();
-    sessions.sort_by_key(|s| s.first_ts);
+    conv_entries.sort_by_key(|(first, cid, _)| (*first, cid.clone()));
+    let sessions: Vec<WalSessionDossier> = conv_entries
+        .into_iter()
+        .map(|(_, cid, evs)| {
+            build_session_dossier(cid, &evs, &default_branch, &mut remaining_narrative_budget)
+        })
+        .collect();
 
     let batch_kw: HashSet<String> = tokenize_query(&batch_text, &[]).into_iter().collect();
     let active_mems = vault.list_active_memories_for_dream(project_id, 300)?;
@@ -1132,28 +1191,31 @@ pub fn gc_prepare_batch(
         .collect();
     scored_mems.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
-    let related_memories: Vec<serde_json::Value> = scored_mems
-        .into_iter()
-        .take(20)
-        .map(|(_, _, m)| {
-            serde_json::json!({
-                "id": m.memory.id,
-                "kind": m.memory.kind.as_str(),
-                "module_scope": m.memory.module_scope,
-                "revision": m.memory.revision,
-                "pinned": m.memory.pinned,
-                "importance": m.memory.importance,
-                "scope_branch": m.memory.scope_branch,
-                "drift_status": m.state.drift_status.as_str(),
-                "title": m.memory.title,
-                "summary": m.memory.summary,
-                "search_aliases": m.memory.search_aliases,
-                "body_preview": clip_utf8_safe(&m.memory.body, 240),
-                "paths": m.memory.paths,
-                "symbols": m.memory.symbols,
-            })
-        })
-        .collect();
+    let mut related_memories: Vec<serde_json::Value> = Vec::new();
+    let mut related_bytes = 0usize;
+    for (_, _, m) in scored_mems.into_iter().take(MAX_RELATED_MEMORIES) {
+        let entry = serde_json::json!({
+            "id": m.memory.id,
+            "kind": m.memory.kind.as_str(),
+            "module_scope": m.memory.module_scope,
+            "revision": m.memory.revision,
+            "pinned": m.memory.pinned,
+            "importance": m.memory.importance,
+            "scope_branch": m.memory.scope_branch,
+            "drift_status": m.state.drift_status.as_str(),
+            "title": m.memory.title,
+            "summary": clip_utf8_safe(&m.memory.summary, 200),
+            "search_aliases": clip_utf8_safe(&m.memory.search_aliases, 160),
+            "paths": m.memory.paths,
+            "symbols": m.memory.symbols,
+        });
+        let sz = serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+        if !related_memories.is_empty() && related_bytes + sz > MAX_RELATED_MEMORIES_BYTES {
+            break;
+        }
+        related_bytes += sz;
+        related_memories.push(entry);
+    }
 
     let code_evidence = collect_code_evidence(vault, project_id, root_path);
     let maintenance_tasks = collect_maintenance_tasks(vault, project_id, cfg);
@@ -1583,14 +1645,32 @@ pub fn gc_commit_batch(
         })
     })?;
 
+    let (pending_wal_remaining, oldest_pending) = vault.pending_wal_stats(&out.project_id)?;
+    let remaining_raw = load_pending_wal_events(vault, &out.project_id, 1000)?;
+    let remaining_part = partition_pending_wal_sessions(remaining_raw, cfg, now, false);
+    let eligible_sessions_remaining = remaining_part.eligible.len();
+    let eligible_pending_wal_remaining: usize = remaining_part
+        .eligible
+        .iter()
+        .map(|(_, _, evs)| evs.len())
+        .sum();
+    let has_more_batches = eligible_sessions_remaining > 0;
     if let Some(rt) = runtime {
-        let (pending, oldest) = vault.pending_wal_stats(&out.project_id)?;
-        let _ = rt.update_project_pending_stats(&out.project_id, pending, oldest, now);
+        let _ = rt.update_project_pending_stats(
+            &out.project_id,
+            pending_wal_remaining,
+            oldest_pending,
+            now,
+        );
     }
 
     Ok(serde_json::json!({
         "lease_id": lease_id,
         "distilled_events": out.distilled_count,
+        "pending_wal_remaining": pending_wal_remaining,
+        "eligible_pending_wal_remaining": eligible_pending_wal_remaining,
+        "eligible_sessions_remaining": eligible_sessions_remaining,
+        "has_more_batches": has_more_batches,
         "written_ids": out.written_ids,
         "rejected_items": out.rejected_items,
         "archived_ids": out.archived,
@@ -1986,6 +2066,44 @@ fn settle_dispatched_projects(
     settled
 }
 
+pub fn extract_spawn_model<S: AsRef<str>>(raw_args: &[S]) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        let arg = raw_args[idx].as_ref();
+        if arg == "--" {
+            break;
+        }
+        if let Some(m) = arg.strip_prefix("--model=") {
+            found = if !m.is_empty() && !m.starts_with('-') {
+                Some(m.to_string())
+            } else {
+                None
+            };
+        } else if arg == "--model" {
+            match raw_args.get(idx + 1).map(AsRef::as_ref) {
+                Some("--") => {
+                    found = None;
+                    break;
+                }
+                Some(m) if !m.is_empty() && !m.starts_with('-') => {
+                    found = Some(m.to_string());
+                    idx += 1;
+                }
+                Some("") => {
+                    found = None;
+                    idx += 1;
+                }
+                _ => {
+                    found = None;
+                }
+            }
+        }
+        idx += 1;
+    }
+    found
+}
+
 pub fn run_gc_gate(
     layout: &DataLayout,
     cfg: &Config,
@@ -2287,6 +2405,7 @@ pub fn run_gc_gate_with_opts(
         let selected = due_candidates.into_iter().next();
         let mut spawned = false;
         let mut conversation_id = String::new();
+        let mut spawned_model: Option<String> = None;
         let decision: &str;
         let mut skip_reason_code = String::new();
         let mut due_project_id: Option<String> = None;
@@ -2307,6 +2426,7 @@ pub fn run_gc_gate_with_opts(
             if let Some((prog, raw_args)) = spawn_cmd.split_first() {
                 let spawn_start = now_ts();
                 let committed_before = count_committed_leases_since(layout, &dp, spawn_start);
+                spawned_model = extract_spawn_model(raw_args);
                 let args: Vec<String> = raw_args
                     .iter()
                     .map(|a| a.replace("{DUE_PROJECT_ID}", &dp.project_id))
@@ -2360,6 +2480,7 @@ pub fn run_gc_gate_with_opts(
                     if out.ok { "" } else { &out.stderr_tail },
                     &serde_json::json!({
                         "conversation_id": conversation_id,
+                        "model": spawned_model,
                         "pending_before": pending_before,
                         "signal_score": signal_score,
                         "completed_sessions": completed_sessions,
@@ -2419,6 +2540,7 @@ pub fn run_gc_gate_with_opts(
             "skip_reason_code": skip_reason_code,
             "due_project_id": due_project_id,
             "conversation_id": conversation_id,
+            "spawned_model": spawned_model,
             "signal_score": signal_score,
             "completed_sessions": completed_sessions,
             "settled_dispatches": settled_dispatches,
@@ -2454,4 +2576,76 @@ pub fn run_gc_gate_with_opts(
         })
     );
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_spawn_model;
+
+    #[test]
+    fn extract_spawn_model_uses_last_flag_before_separator() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model=gemini-helium-low",
+                "--title=ag-memory-gc",
+                "--",
+                "--model=pro"
+            ])),
+            Some("gemini-helium-low".to_string())
+        );
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model=flash",
+                "--model",
+                "gemini-helium-medium",
+                "--",
+                "prompt"
+            ])),
+            Some("gemini-helium-medium".to_string())
+        );
+        assert_eq!(
+            extract_spawn_model(&s(&["new-conversation", "--", "--model=gemini-helium-low"])),
+            None
+        );
+        // Dangling `--model` immediately before `--` must NOT skip `--` into prompt text
+        assert_eq!(
+            extract_spawn_model(&s(&["new-conversation", "--model", "--", "--model=pro"])),
+            None
+        );
+        // Trailing empty or dangling `--model` invalidates an earlier `--model` flag
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model=gemini-helium-low",
+                "--model=",
+                "--",
+                "prompt"
+            ])),
+            None
+        );
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model=gemini-helium-low",
+                "--model",
+                "--",
+                "prompt"
+            ])),
+            None
+        );
+        // `--model` followed by another flag must not treat that flag as the model value
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model",
+                "--title=ag-memory-gc",
+                "--",
+                "prompt"
+            ])),
+            None
+        );
+    }
 }

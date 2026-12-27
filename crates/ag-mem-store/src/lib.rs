@@ -41,8 +41,8 @@ pub use proc_info::{
 };
 pub use runtime::{CoordLeaseGuard, GcStateRecord, RuntimeStore};
 pub use schema::{
-    migrate_all_v8_to_v9, migrate_runtime_v8_to_v9, migrate_telemetry_v8_to_v9,
-    migrate_vault_v8_to_v9, OpenProfile,
+    check_runtime_session_seen_columns, ensure_runtime_session_seen_columns, migrate_all_v8_to_v9,
+    migrate_runtime_v8_to_v9, migrate_telemetry_v8_to_v9, migrate_vault_v8_to_v9, OpenProfile,
 };
 pub use telemetry::{TelemetryStore, TelemetryWriter};
 pub use vault::{

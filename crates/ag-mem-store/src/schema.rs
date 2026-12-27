@@ -400,7 +400,7 @@ CREATE TABLE IF NOT EXISTS gc_leases (
     project_id TEXT NOT NULL,
     owner_pid INTEGER NOT NULL,
     proc_start_us INTEGER NOT NULL DEFAULT 0,
-    model_tier TEXT NOT NULL DEFAULT 'flash',
+    model_tier TEXT NOT NULL DEFAULT 'gemini-helium-low',
     event_ids_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'committed', 'released', 'expired')),
     created_at INTEGER NOT NULL,
@@ -534,6 +534,8 @@ CREATE TABLE IF NOT EXISTS session_seen (
     last_failed_cats_json TEXT NOT NULL DEFAULT '[]',
     transcript_inode INTEGER NOT NULL DEFAULT 0,
     transcript_offset INTEGER NOT NULL DEFAULT 0,
+    compact_inode INTEGER NOT NULL DEFAULT 0,
+    compact_offset INTEGER NOT NULL DEFAULT 0,
     session_turn_seq INTEGER NOT NULL DEFAULT 0,
     last_user_input_hash TEXT NOT NULL DEFAULT '',
     last_index_epoch INTEGER NOT NULL DEFAULT 0,
@@ -543,7 +545,6 @@ CREATE TABLE IF NOT EXISTS session_seen (
     last_index_step INTEGER NOT NULL DEFAULT 0,
     last_index_ts INTEGER NOT NULL DEFAULT 0,
     last_initial_steps INTEGER NOT NULL DEFAULT 0,
-    needs_index_reinject INTEGER NOT NULL DEFAULT 0 CHECK (needs_index_reinject IN (0, 1)),
     queried_paths_json TEXT NOT NULL DEFAULT '[]',
     last_conclusion_hash TEXT NOT NULL DEFAULT '',
     conclusion_emit_count INTEGER NOT NULL DEFAULT 0,
@@ -756,9 +757,111 @@ pub fn init_vault_schema(conn: &Connection) -> AppResult<()> {
     }
 }
 
+pub fn check_runtime_session_seen_columns(conn: &Connection) -> AppResult<Vec<String>> {
+    let mut cols: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(session_seen);")
+            .map_err(|e| map_sqlite_err("check_ss_cols_prep", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| map_sqlite_err("check_ss_cols_q", e))?;
+        for row in rows {
+            cols.insert(row.map_err(|e| map_sqlite_err("check_ss_cols_row", e))?);
+        }
+    }
+    let mut issues = Vec::new();
+    if !cols.contains("compact_inode") {
+        issues.push("missing column session_seen.compact_inode".to_string());
+    }
+    if !cols.contains("compact_offset") {
+        issues.push("missing column session_seen.compact_offset".to_string());
+    }
+    if cols.contains("needs_index_reinject") {
+        issues.push("stale column session_seen.needs_index_reinject".to_string());
+    }
+    let legacy_cur: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM runtime_meta WHERE key LIKE 'compact_cur:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if legacy_cur > 0 {
+        issues.push(format!("legacy runtime_meta compact_cur:* rows: {legacy_cur}"));
+    }
+    Ok(issues)
+}
+
+/// Idempotent v9 runtime column reconciliation (no SCHEMA_VERSION bump).
+/// Adds `compact_inode`/`compact_offset`, drops dead `needs_index_reinject`,
+/// and clears legacy `runtime_meta` `compact_cur:*` entries.
+pub fn ensure_runtime_session_seen_columns(conn: &Connection) -> AppResult<bool> {
+    if check_runtime_session_seen_columns(conn)?.is_empty() {
+        return Ok(false);
+    }
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| map_sqlite_err("ens_ss_cols_begin", e))?;
+    let res = (|| -> AppResult<bool> {
+        let mut cols: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(session_seen);")
+                .map_err(|e| map_sqlite_err("ens_ss_cols_prep", e))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| map_sqlite_err("ens_ss_cols_q", e))?;
+            for row in rows {
+                cols.insert(row.map_err(|e| map_sqlite_err("ens_ss_cols_row", e))?);
+            }
+        }
+        let mut changed = false;
+        if !cols.contains("compact_inode") {
+            conn.execute_batch(
+                "ALTER TABLE session_seen ADD COLUMN compact_inode INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(|e| map_sqlite_err("ens_ss_add_compact_ino", e))?;
+            changed = true;
+        }
+        if !cols.contains("compact_offset") {
+            conn.execute_batch(
+                "ALTER TABLE session_seen ADD COLUMN compact_offset INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(|e| map_sqlite_err("ens_ss_add_compact_off", e))?;
+            changed = true;
+        }
+        if cols.contains("needs_index_reinject") {
+            conn.execute_batch("ALTER TABLE session_seen DROP COLUMN needs_index_reinject;")
+                .map_err(|e| map_sqlite_err("ens_ss_drop_reinject", e))?;
+            changed = true;
+        }
+        let deleted = conn
+            .execute("DELETE FROM runtime_meta WHERE key LIKE 'compact_cur:%'", [])
+            .map_err(|e| map_sqlite_err("ens_ss_del_compact_cur", e))?;
+        if deleted > 0 {
+            changed = true;
+        }
+        Ok(changed)
+    })();
+    match res {
+        Ok(changed) => {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| map_sqlite_err("ens_ss_cols_commit", e))?;
+            Ok(changed)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
 pub fn init_runtime_schema(conn: &Connection) -> AppResult<()> {
     match check_schema_version_once(conn, "runtime_meta")? {
-        SchemaCheck::Match => return Ok(()),
+        SchemaCheck::Match => {
+            let _ = ensure_runtime_session_seen_columns(conn)?;
+            return Ok(());
+        }
         SchemaCheck::Incompatible(v) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
@@ -1506,6 +1609,8 @@ pub fn migrate_runtime_v8_to_v9(path: &Path) -> AppResult<bool> {
                 last_failed_cats_json TEXT NOT NULL DEFAULT '[]',
                 transcript_inode INTEGER NOT NULL DEFAULT 0,
                 transcript_offset INTEGER NOT NULL DEFAULT 0,
+                compact_inode INTEGER NOT NULL DEFAULT 0,
+                compact_offset INTEGER NOT NULL DEFAULT 0,
                 session_turn_seq INTEGER NOT NULL DEFAULT 0,
                 last_user_input_hash TEXT NOT NULL DEFAULT '',
                 last_index_epoch INTEGER NOT NULL DEFAULT 0,
@@ -1515,7 +1620,6 @@ pub fn migrate_runtime_v8_to_v9(path: &Path) -> AppResult<bool> {
                 last_index_step INTEGER NOT NULL DEFAULT 0,
                 last_index_ts INTEGER NOT NULL DEFAULT 0,
                 last_initial_steps INTEGER NOT NULL DEFAULT 0,
-                needs_index_reinject INTEGER NOT NULL DEFAULT 0 CHECK (needs_index_reinject IN (0, 1)),
                 queried_paths_json TEXT NOT NULL DEFAULT '[]',
                 last_conclusion_hash TEXT NOT NULL DEFAULT '',
                 conclusion_emit_count INTEGER NOT NULL DEFAULT 0,

@@ -1,4 +1,6 @@
-use crate::transcript::{classify_isolation, detect_transcript_compact, IsolationState};
+use crate::transcript::{
+    classify_isolation, scan_transcript_compact, transcript_eof_cursor, IsolationState,
+};
 use ag_mem_engine::{compute_index_hash, render_index_map, RenderedIndexMap};
 use ag_mem_store::{
     resolve_workspace_with_mode, OpenProfile, ResolveMode, RuntimeStore, VaultStore,
@@ -8,8 +10,9 @@ use ag_mem_types::{
     conv_hash, now_ts, path_matches_prefix, sha256_hex, AppResult, Config, DataLayout, HookOutput,
     HookPayload, SessionSeenRecord, GLOBAL_PROJECT_ID,
 };
-use std::collections::HashSet;
 use std::path::Path;
+
+const MID_TURN_CURSOR_FLUSH_BYTES: i64 = 128 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct HookRunMeta {
@@ -91,8 +94,39 @@ fn read_epochs(
     (pe + ge, pc + gc)
 }
 
-fn build_index_and_notice(
+struct OpenedVaults {
+    gv: Option<VaultStore>,
+    pv: Option<VaultStore>,
+    project_id: String,
+    slug: String,
+    root_path: String,
+}
+
+fn open_hook_vaults(
     payload: &HookPayload,
+    layout: &DataLayout,
+    rt_ro: Option<&RuntimeStore>,
+) -> AppResult<OpenedVaults> {
+    let gv = VaultStore::open_with_profile_ro(&layout.global_vault_db(), OpenProfile::HookRo)?;
+    let primary = resolve_primary_project(payload, rt_ro);
+    let (pv, project_id, slug, root_path) = if let Some((p_id, p_slug, p_vf, p_root)) = primary {
+        let vp = layout.vaults_dir().join(&p_vf);
+        let pv = VaultStore::open_with_profile_ro(&vp, OpenProfile::HookRo)?;
+        (pv, p_id, p_slug, p_root)
+    } else {
+        (None, String::new(), "global".to_string(), String::new())
+    };
+    Ok(OpenedVaults {
+        gv,
+        pv,
+        project_id,
+        slug,
+        root_path,
+    })
+}
+
+fn build_index_and_notice(
+    vaults: &OpenedVaults,
     layout: &DataLayout,
     cfg: &Config,
     rt_ro: Option<&RuntimeStore>,
@@ -100,35 +134,28 @@ fn build_index_and_notice(
     include_notices: bool,
     now: i64,
 ) -> AppResult<BuiltIndexResult> {
-    let gv = VaultStore::open_with_profile_ro(&layout.global_vault_db(), OpenProfile::HookRo)?;
-    let primary = resolve_primary_project(payload, rt_ro);
-
-    let (pv_opt, pid, slug, root_path) = if let Some((p_id, p_slug, p_vf, p_root)) = primary {
-        let vp = layout.vaults_dir().join(&p_vf);
-        let pv = VaultStore::open_with_profile_ro(&vp, OpenProfile::HookRo)?;
-        (pv, p_id, p_slug, p_root)
+    let proj_pid_ref = if vaults.project_id.is_empty() {
+        None
     } else {
-        (None, String::new(), "global".to_string(), String::new())
+        Some(vaults.project_id.as_str())
     };
-
-    let proj_pid_ref = if pid.is_empty() { None } else { Some(pid.as_str()) };
     let rendered: RenderedIndexMap = render_index_map(
-        pv_opt.as_ref(),
+        vaults.pv.as_ref(),
         proj_pid_ref,
-        &slug,
-        gv.as_ref(),
+        &vaults.slug,
+        vaults.gv.as_ref(),
         cfg,
         now,
     )?;
-    let (index_epoch, critical_epoch) = read_epochs(pv_opt.as_ref(), gv.as_ref());
+    let (index_epoch, critical_epoch) = read_epochs(vaults.pv.as_ref(), vaults.gv.as_ref());
     let index_hash = compute_index_hash(&rendered.xml);
 
     let mut user_notice = None;
     if include_notices {
-        let notice_key = if pid.is_empty() {
+        let notice_key = if vaults.project_id.is_empty() {
             GLOBAL_PROJECT_ID
         } else {
-            pid.as_str()
+            vaults.project_id.as_str()
         };
         if !is_notice_throttled(rt_ro, notice_key, now) {
             let mut lines = Vec::new();
@@ -139,9 +166,10 @@ fn build_index_and_notice(
             if let Some(syn_err) = synonyms.last_error() {
                 lines.push(format!("**ag-memory synonyms.toml error**: {syn_err}"));
             }
-            if !root_path.is_empty() && !is_root_covered_by_sidecar(&root_path, cfg) {
+            if !vaults.root_path.is_empty() && !is_root_covered_by_sidecar(&vaults.root_path, cfg) {
                 lines.push(format!(
-                    "**ag-memory sidecar sandbox**: `{root_path}` not covered; run `ag-memory doctor --sync-sidecar`."
+                    "**ag-memory sidecar sandbox**: `{}` not covered; run `ag-memory doctor --sync-sidecar`.",
+                    vaults.root_path
                 ));
             }
             let mut maint = Vec::new();
@@ -164,7 +192,8 @@ fn build_index_and_notice(
                     "run `inspect(action='audit')`"
                 };
                 lines.push(format!(
-                    "**ag-memory** (`{slug}`): {} — {hint}.",
+                    "**ag-memory** (`{}`): {} — {hint}.",
+                    vaults.slug,
                     maint.join(", ")
                 ));
             }
@@ -180,8 +209,8 @@ fn build_index_and_notice(
         index_hash,
         index_epoch,
         critical_epoch,
-        project_id: pid,
-        slug,
+        project_id: vaults.project_id.clone(),
+        slug: vaults.slug.clone(),
         user_notice,
         total_chars: rendered.total_chars,
         zone3_count: rendered.zone3_modules.len(),
@@ -239,8 +268,9 @@ pub fn handle_session_start_with_issue(
     }
 
     let rt_ro = RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)?;
+    let vaults = open_hook_vaults(payload, layout, rt_ro.as_ref())?;
     let built = build_index_and_notice(
-        payload,
+        &vaults,
         layout,
         cfg,
         rt_ro.as_ref(),
@@ -250,25 +280,28 @@ pub fn handle_session_start_with_issue(
     )?;
 
     if !chash.is_empty() {
+        let (c_ino, c_off, c_step) =
+            transcript_eof_cursor(payload.transcript_path.as_deref().unwrap_or(""));
+        let init_step = payload.initial_num_steps.unwrap_or(0).max(c_step);
         if let Ok(rt_rw) =
             RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
         {
-            let mut s = rt_rw.get_session_seen(&chash)?.unwrap_or(SessionSeenRecord {
-                conv_hash: chash.clone(),
-                ..SessionSeenRecord::default()
-            });
-            s.project_id = built.project_id.clone();
-            s.isolation_state = "root".to_string();
-            s.last_index_epoch = built.index_epoch;
-            s.last_critical_epoch = built.critical_epoch;
-            s.last_index_hash = built.index_hash.clone();
-            s.last_index_turn = s.session_turn_seq;
-            s.last_index_step = payload.initial_num_steps.unwrap_or(0);
-            s.last_index_ts = now;
-            s.last_initial_steps = payload.initial_num_steps.unwrap_or(0);
-            s.needs_index_reinject = false;
-            s.updated_at = now;
-            let _ = rt_rw.upsert_session_seen(&s);
+            let _ = rt_rw.record_session_index_injected(
+                &chash,
+                &built.project_id,
+                "root",
+                built.index_epoch,
+                built.critical_epoch,
+                &built.index_hash,
+                0,
+                init_step,
+                now,
+                init_step,
+                false,
+                c_ino,
+                c_off,
+                now,
+            );
         }
     }
 
@@ -309,7 +342,8 @@ pub fn handle_pre_invocation(
 }
 
 /// v9 ZERO-SEARCH `PreInvocation`:
-/// - `invocationNum > 0`: O(1) fast return `{}` (`<1ms`), checking only backfill or `critical_epoch`.
+/// - `invocationNum > 0`: O(1) read-only fast path checking mid-turn `SYSTEM/CHECKPOINT` / rollback
+///   and `critical_epoch`; flushes compact cursor only on compaction/rollback or >=128 KiB growth.
 /// - `invocationNum == 0`: bumps monotonic `session_turn_seq`, checks 4 `/compact` signals (S1–S4),
 ///   `critical_epoch` immediate reinject, and `index_hash` debounce (`>= 300s || turn_delta >= 3`).
 pub fn handle_pre_invocation_with_issue(
@@ -350,31 +384,44 @@ pub fn handle_pre_invocation_with_issue(
         ..SessionSeenRecord::default()
     });
 
-    // Fast path for intra-turn tool continuation (`invocationNum > 0`)
+    // Open global & project vaults ONCE for the entire PreInvocation call.
+    let vaults = open_hook_vaults(payload, layout, rt_ro.as_ref())?;
+    let (cur_epoch, cur_crit) = read_epochs(vaults.pv.as_ref(), vaults.gv.as_ref());
+
+    // Stream new complete transcript lines read-only for S2 (rollback) / S3 (structured CHECKPOINT).
+    let transcript_path = payload.transcript_path.as_deref().unwrap_or("");
+    let scan = scan_transcript_compact(transcript_path, s.compact_inode, s.compact_offset);
+    let cur_steps_payload = payload.initial_num_steps.unwrap_or(0);
+    let effective_steps = cur_steps_payload.max(scan.max_step_index);
+    let s2_step_rollback =
+        cur_steps_payload > 0 && s.last_initial_steps > 0 && cur_steps_payload < s.last_initial_steps;
+    let s2_rollback = s2_step_rollback || scan.s2_rollback;
+    let backfill = iso.state == IsolationState::RootConfirmed && s.last_index_hash.is_empty();
+    let s3_compact_event = scan.s3_compact_event;
+
+    // Fast path for intra-turn tool continuation (`invocationNum > 0`):
+    // zero disk writes unless compaction/rollback fired or unread cursor grew >= 128 KiB.
     if inv_num > 0 {
-        let needs_backfill =
-            iso.state == IsolationState::RootConfirmed && s.last_index_hash.is_empty();
-        if !needs_backfill && !s.needs_index_reinject {
-            // Check only lightweight critical_epoch without rendering index
-            let gv = VaultStore::open_with_profile_ro(&layout.global_vault_db(), OpenProfile::HookRo)?;
-            let primary = resolve_primary_project(payload, rt_ro.as_ref());
-            let pv = primary.as_ref().and_then(|(_, _, vf, _)| {
-                VaultStore::open_with_profile_ro(&layout.vaults_dir().join(vf), OpenProfile::HookRo)
-                    .ok()
-                    .flatten()
-            });
-            let (_, cur_crit) = read_epochs(pv.as_ref(), gv.as_ref());
-            if cur_crit <= s.last_critical_epoch {
-                return Ok(HookRunMeta {
-                    output: HookOutput::empty(),
-                    outcome: "fast_noop".to_string(),
-                    project_id: s.project_id,
-                    slug: String::new(),
-                    conv_hash: chash,
-                    skip_log: true,
-                    details: serde_json::json!({ "inv_num": inv_num }),
-                });
+        let mid_turn_compact = s2_rollback || s3_compact_event;
+        if !backfill && !mid_turn_compact && cur_crit <= s.last_critical_epoch {
+            let cursor_grew_far = (scan.inode > 0 && scan.inode != s.compact_inode)
+                || scan.offset.saturating_sub(s.compact_offset) >= MID_TURN_CURSOR_FLUSH_BYTES;
+            if cursor_grew_far {
+                if let Ok(rt_rw) =
+                    RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
+                {
+                    let _ = rt_rw.update_compact_cursor(&chash, scan.inode, scan.offset, now);
+                }
             }
+            return Ok(HookRunMeta {
+                output: HookOutput::empty(),
+                outcome: "fast_noop".to_string(),
+                project_id: s.project_id,
+                slug: String::new(),
+                conv_hash: chash,
+                skip_log: true,
+                details: serde_json::json!({ "inv_num": inv_num }),
+            });
         }
     }
 
@@ -385,52 +432,39 @@ pub fn handle_pre_invocation_with_issue(
     } else {
         sha256_hex(trimmed_in.as_bytes()).chars().take(16).collect()
     };
-    let cur_steps = payload.initial_num_steps.unwrap_or(0);
 
-    // Bump monotonic session_turn_seq on new user turns (invocationNum == 0)
+    // Bump monotonic session_turn_seq on new user turns (`invocationNum == 0`).
     let mut state_dirty = false;
+    let mut new_input_hash: Option<&str> = None;
     let is_new_turn = inv_num == 0
         && ((!input_hash.is_empty() && input_hash != s.last_user_input_hash)
-            || (cur_steps > 0 && cur_steps > s.last_initial_steps));
+            || (effective_steps > 0 && effective_steps > s.last_initial_steps));
     if is_new_turn {
         s.session_turn_seq += 1;
         if !input_hash.is_empty() {
-            s.last_user_input_hash = input_hash;
+            new_input_hash = Some(input_hash.as_str());
         }
         state_dirty = true;
     }
 
-    // Record non-secret user_why for WAL flush on edit/plan
+    // Record non-secret user_why for WAL flush on edit/plan.
+    let mut new_user_why: Option<String> = None;
     if inv_num == 0 && trimmed_in.chars().count() >= 6 && !contains_secret(trimmed_in) {
         let why = scrub_text(trimmed_in, 360);
         if !why.is_empty() && why != s.user_why {
-            s.user_why = why;
-            s.user_why_seq += 1;
+            new_user_why = Some(why);
             state_dirty = true;
         }
     }
 
-    // Evaluate 4 /compact signals (S1–S4) using a dedicated compact cursor in runtime_meta
-    // so PreInvocation NEVER clobbers pending_cmds' session_seen.(transcript_inode, transcript_offset).
-    let s1_compact_cmd = trimmed_in.to_ascii_lowercase().starts_with("/compact");
-    let transcript_path = payload.transcript_path.as_deref().unwrap_or("");
-    let compact_key = format!("compact_cur:{chash}");
-    let (prev_c_ino, prev_c_off) = rt_ro
-        .as_ref()
-        .and_then(|rt| rt.get_meta(&compact_key).ok().flatten())
-        .and_then(|val| {
-            let (a, b) = val.split_once(':')?;
-            Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?))
-        })
-        .unwrap_or((0, 0));
-    let (new_ino, new_off, s2_transcript_rollback, s3_compact_event) =
-        detect_transcript_compact(transcript_path, prev_c_ino, prev_c_off);
-    let compact_cursor_dirty = new_ino != prev_c_ino || new_off != prev_c_off;
-    let s2_step_rollback = cur_steps > 0 && s.last_initial_steps > 0 && cur_steps < s.last_initial_steps;
-    let s2_rollback = s2_step_rollback || s2_transcript_rollback;
+    // Gate S1 (`/compact`) strictly to the start of a new user turn so mid-turn
+    // wake-ups never re-trigger S1 from the same user message.
+    let s1_compact_cmd =
+        inv_num == 0 && is_new_turn && trimmed_in.to_ascii_lowercase().starts_with("/compact");
+    let compact_cursor_dirty = scan.inode != s.compact_inode || scan.offset != s.compact_offset;
 
-    let step_delta = if cur_steps > 0 && s.last_index_step > 0 {
-        cur_steps - s.last_index_step
+    let step_delta = if effective_steps > 0 && s.last_index_step > 0 {
+        effective_steps - s.last_index_step
     } else {
         0
     };
@@ -442,30 +476,31 @@ pub fn handle_pre_invocation_with_issue(
     };
     let s4_long_session = (step_delta >= 40 || turn_delta >= 12) && time_delta >= 1800;
 
-    let backfill = iso.state == IsolationState::RootConfirmed && s.last_index_hash.is_empty();
     let force_reinject =
-        s1_compact_cmd || s2_rollback || s3_compact_event || s4_long_session || backfill || s.needs_index_reinject;
+        s1_compact_cmd || s2_rollback || s3_compact_event || s4_long_session || backfill;
 
-    if cur_steps > 0 && cur_steps != s.last_initial_steps {
-        s.last_initial_steps = cur_steps;
+    let new_initial_steps = if effective_steps > 0 && effective_steps != s.last_initial_steps {
         state_dirty = true;
-    }
+        Some(effective_steps)
+    } else {
+        None
+    };
 
-    let save_compact_cursor = |rt_rw: &RuntimeStore| {
-        if compact_cursor_dirty {
-            let _ = rt_rw.set_meta(&compact_key, &format!("{new_ino}:{new_off}"));
+    let persist_turn_state = |rt_rw: &RuntimeStore| {
+        if state_dirty || compact_cursor_dirty {
+            let _ = rt_rw.update_pre_invocation_turn_state(
+                &chash,
+                s.session_turn_seq,
+                new_input_hash,
+                new_initial_steps,
+                new_user_why.as_deref(),
+                scan.inode,
+                scan.offset,
+                now,
+            );
         }
     };
 
-    // Fast epoch check before rendering the index map
-    let gv_opt = VaultStore::open_with_profile_ro(&layout.global_vault_db(), OpenProfile::HookRo)?;
-    let primary = resolve_primary_project(payload, rt_ro.as_ref());
-    let pv_opt = primary.as_ref().and_then(|(_, _, vf, _)| {
-        VaultStore::open_with_profile_ro(&layout.vaults_dir().join(vf), OpenProfile::HookRo)
-            .ok()
-            .flatten()
-    });
-    let (cur_epoch, cur_crit) = read_epochs(pv_opt.as_ref(), gv_opt.as_ref());
     let critical_changed = cur_crit > s.last_critical_epoch;
     let epoch_changed = cur_epoch != s.last_index_epoch;
 
@@ -475,11 +510,7 @@ pub fn handle_pre_invocation_with_issue(
             if let Ok(rt_rw) =
                 RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
             {
-                if state_dirty {
-                    s.updated_at = now;
-                    let _ = rt_rw.upsert_session_seen(&s);
-                }
-                save_compact_cursor(&rt_rw);
+                persist_turn_state(&rt_rw);
             }
         }
         return Ok(HookRunMeta {
@@ -493,17 +524,13 @@ pub fn handle_pre_invocation_with_issue(
         });
     }
 
-    // Debounce ordinary index_epoch changes unless >= 300s OR >= 3 turns elapsed
+    // Debounce ordinary index_epoch changes unless >= 300s OR >= 3 turns elapsed.
     if !force_reinject && !critical_changed && epoch_changed && time_delta < 300 && turn_delta < 3 {
         if state_dirty || compact_cursor_dirty {
             if let Ok(rt_rw) =
                 RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
             {
-                if state_dirty {
-                    s.updated_at = now;
-                    let _ = rt_rw.upsert_session_seen(&s);
-                }
-                save_compact_cursor(&rt_rw);
+                persist_turn_state(&rt_rw);
             }
         }
         return Ok(HookRunMeta {
@@ -521,7 +548,7 @@ pub fn handle_pre_invocation_with_issue(
     }
 
     let built = build_index_and_notice(
-        payload,
+        &vaults,
         layout,
         cfg,
         rt_ro.as_ref(),
@@ -530,15 +557,19 @@ pub fn handle_pre_invocation_with_issue(
         now,
     )?;
 
-    // Even if epoch changed, skip re-inject when rendered hash is identical and not forced
+    // Even if epoch changed, skip re-inject when rendered hash is identical and not forced.
     if !force_reinject && !critical_changed && built.index_hash == s.last_index_hash {
-        s.last_index_epoch = built.index_epoch;
-        s.updated_at = now;
         if let Ok(rt_rw) =
             RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
         {
-            let _ = rt_rw.upsert_session_seen(&s);
-            save_compact_cursor(&rt_rw);
+            persist_turn_state(&rt_rw);
+            let _ = rt_rw.update_session_index_epoch_and_cursor(
+                &chash,
+                built.index_epoch,
+                scan.inode,
+                scan.offset,
+                now,
+            );
         }
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
@@ -567,30 +598,46 @@ pub fn handle_pre_invocation_with_issue(
         "index_epoch_changed"
     };
 
-    s.project_id = built.project_id.clone();
-    s.last_index_epoch = built.index_epoch;
-    s.last_critical_epoch = built.critical_epoch;
-    s.last_index_hash = built.index_hash;
-    s.last_index_turn = s.session_turn_seq;
-    s.last_index_step = cur_steps;
-    s.last_index_ts = now;
-    s.needs_index_reinject = false;
-    s.updated_at = now;
-
     if let Ok(rt_rw) = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
     {
-        let _ = rt_rw.upsert_session_seen(&s);
-        save_compact_cursor(&rt_rw);
+        persist_turn_state(&rt_rw);
+        let _ = rt_rw.record_session_index_injected(
+            &chash,
+            &built.project_id,
+            "",
+            built.index_epoch,
+            built.critical_epoch,
+            &built.index_hash,
+            s.session_turn_seq,
+            effective_steps,
+            now,
+            effective_steps,
+            s2_rollback,
+            scan.inode,
+            scan.offset,
+            now,
+        );
     }
 
-    let _unused: HashSet<String> = HashSet::new();
+    let output = if built.has_any_entries {
+        HookOutput::inject(built.xml, false, built.user_notice)
+    } else if let Some(notice) = built.user_notice {
+        HookOutput::user_notice_only(notice)
+    } else {
+        HookOutput::empty()
+    };
+    let outcome = if built.has_any_entries {
+        reason
+    } else {
+        "empty"
+    };
     Ok(HookRunMeta {
-        output: HookOutput::inject(built.xml, false, built.user_notice),
-        outcome: reason.to_string(),
+        output,
+        outcome: outcome.to_string(),
         project_id: built.project_id,
         slug: built.slug,
         conv_hash: chash,
-        skip_log: false,
+        skip_log: !built.has_any_entries,
         details: serde_json::json!({
             "reason": reason,
             "chars": built.total_chars,

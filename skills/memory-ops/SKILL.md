@@ -18,7 +18,7 @@ See [dreaming-and-v9.md](references/dreaming-and-v9.md) for Schema v9 architectu
 2. **Tier-0 Sweep & P4/P11 Maintenance**:
    - Call `gc_ops(action="tier0_sweep", workspace_path="<repo>")` to verify pure-Rust lexical `code_anchor` hashes, detect 3-layer Squash/Rebase merges, mark 90d unverified global/anchorless memories as `unverified_ttl`, and conservatively cold-archive 120d/180d zero-hit non-pinned memories (`cold_archived`).
 3. **Dreaming (`prepare_dream` -> `read_code_slice` -> `commit_dream`)**:
-   - Call `gc_ops(action="prepare_dream", workspace_path="<repo>", model_tier="flash", limit=200)` (auto-picks when omitted). Returns `sessions[]`, `related_memories[]`, `code_evidence[]` (`<= 16 KB`), and `maintenance_tasks[]`.
+   - Call `gc_ops(action="prepare_dream", workspace_path="<repo>", limit=200)` (auto-picks project and defaults `model_tier` to `gc.model`, i.e., `gemini-helium-low`). Returns `sessions[]`, `related_memories[]` (`<= 6 KB`, max 12), `code_evidence[]` (`<= 8 KB`), and `maintenance_tasks[]`.
    - If `lease_id` is `null`, stop with `NO_WORK`.
    - When verifying drifted anchors, call `gc_ops(action="read_code_slice", lease_id=..., rel_path=..., start_line=..., max_lines<=80)` (sandboxed, non-secret, `<= 4 KB`).
    - Commit via `gc_ops(action="commit_dream", lease_id=..., upserts=..., archive_ids=[], alias_patches=[], low_risk_merges=[])`. Strict gates hard-reject template parrots (`REJECTED_TEMPLATE_PARROT`), tautological `why_context` (`REJECTED_TAUTOLOGICAL_WHY`), and host-global scope mismatches (`DROPPED_SCOPE_MISMATCH`).

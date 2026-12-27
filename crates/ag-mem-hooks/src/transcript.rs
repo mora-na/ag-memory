@@ -247,115 +247,346 @@ pub fn classify_transcript_isolation(
     }
 }
 
-/// Stream the first 8 lines (max 128KB) of `transcript_path` checking whether a genuine
-/// `<ag-memory-index ` or `<ag-memory-pin ` injection already exists.
-pub fn transcript_has_injected_pin(transcript_path: &str) -> bool {
-    if transcript_path.is_empty() {
-        return false;
-    }
-    let Ok(file) = File::open(transcript_path) else {
-        return false;
-    };
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let mut total_bytes = 0usize;
-    let mut lines_seen = 0usize;
-
-    while lines_seen < 8 && total_bytes < 128 * 1024 {
-        line.clear();
-        let Ok(n) = reader.read_line(&mut line) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        total_bytes += n;
-        lines_seen += 1;
-        let trimmed = line.trim();
-        if !trimmed.contains("<ag-memory-index ") && !trimmed.contains("<ag-memory-pin ") {
-            continue;
-        }
-        let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let src = obj
-            .get("source")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let typ = obj
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if src == "SYSTEM_SDK" && typ == "SYSTEM_MESSAGE" {
-            let content = obj
-                .get("content")
-                .or_else(|| obj.get("text"))
-                .or_else(|| obj.get("message"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if content.contains("<ag-memory-index ") || content.contains("<ag-memory-pin ") {
-                return true;
-            }
-        }
-    }
-    false
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactScanResult {
+    pub inode: i64,
+    pub offset: i64,
+    pub s2_rollback: bool,
+    pub s3_compact_event: bool,
+    pub max_step_index: i64,
 }
 
-/// Inspect transcript metadata and tail for `/compact` signals S2 (inode/length rollback)
-/// and S3 (`COMPACT`/`SUMMARIZ` event in newly appended lines).
-pub fn detect_transcript_compact(
-    transcript_path: &str,
-    prev_inode: i64,
-    prev_offset: i64,
-) -> (i64, i64, bool, bool) {
-    if transcript_path.is_empty() {
-        return (prev_inode, prev_offset, false, false);
-    }
-    let path = Path::new(transcript_path);
-    let Ok(meta) = std::fs::metadata(path) else {
-        return (prev_inode, prev_offset, false, false);
-    };
-    if !meta.is_file() {
-        return (prev_inode, prev_offset, false, false);
-    }
-    let ino = meta.ino() as i64;
-    let file_len = meta.len() as i64;
-    let s2_rollback = (prev_inode > 0 && ino != prev_inode) || (prev_offset > 0 && file_len < prev_offset);
+#[derive(serde::Deserialize)]
+struct TranscriptEnvelopeMeta {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default, rename = "type")]
+    typ: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default, alias = "stepIndex", alias = "step_idx", alias = "stepIdx")]
+    step_index: Option<i64>,
+}
 
-    let start = if s2_rollback {
-        (file_len - CONCLUSION_TAIL_BYTES).max(0) as u64
-    } else if prev_offset >= 0 && prev_offset < file_len {
-        prev_offset.max(file_len - CONCLUSION_TAIL_BYTES) as u64
-    } else {
-        return (ino, file_len, false, false);
-    };
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
 
-    let mut s3_event = false;
-    if let Ok(mut file) = File::open(path) {
-        if file.seek(SeekFrom::Start(start)).is_ok() {
-            let mut raw = Vec::new();
-            if file
-                .take(CONCLUSION_TAIL_BYTES as u64)
-                .read_to_end(&mut raw)
-                .is_ok()
-            {
-                let text = String::from_utf8_lossy(&raw);
-                for line in text.lines() {
-                    let up = line.to_ascii_uppercase();
-                    if (up.contains("COMPACT") || up.contains("SUMMARIZ") || up.contains("CONTEXT_SUMMARY"))
-                        && (up.contains("\"TYPE\"") || up.contains("\"SOURCE\""))
-                        && (up.contains("SYSTEM") || up.contains("CHECKPOINT") || up.contains("SUMMARY"))
-                    {
-                        s3_event = true;
-                        break;
-                    }
+fn line_may_contain_compact_event(line: &[u8]) -> bool {
+    contains_ascii_ci(line, b"checkpoint")
+        || contains_ascii_ci(line, b"compact")
+        || contains_ascii_ci(line, b"context_summary")
+        || contains_ascii_ci(line, b"conversation_summary")
+        || contains_ascii_ci(line, b"summariz")
+}
+
+fn is_structured_compact_event(meta: &TranscriptEnvelopeMeta) -> bool {
+    let src = meta.source.as_deref().unwrap_or("").to_ascii_uppercase();
+    if matches!(
+        src.as_str(),
+        "SYSTEM_SDK" | "MODEL" | "AGENT" | "SUBAGENT" | "AGENT_API"
+    ) || src.starts_with("USER")
+    {
+        return false;
+    }
+    if !src.is_empty() && src != "SYSTEM" {
+        return false;
+    }
+    let status = meta.status.as_deref().unwrap_or("").to_ascii_uppercase();
+    if status == "ERROR" {
+        return false;
+    }
+    let kind = meta
+        .typ
+        .as_deref()
+        .or(meta.event.as_deref())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        kind.as_str(),
+        "CHECKPOINT"
+            | "COMPACT"
+            | "COMPACTION"
+            | "CONTEXT_SUMMARY"
+            | "CONVERSATION_SUMMARY"
+            | "SUMMARIZATION"
+    ) || kind.starts_with("CHECKPOINT_")
+        || kind.starts_with("COMPACT_")
+}
+
+/// Extract top-level `step_index` cheaply from the leading header prefix of a JSONL line
+/// without parsing the whole JSON object or touching `"content"`.
+fn extract_step_index_prefix(line: &[u8]) -> Option<i64> {
+    let prefix = &line[..line.len().min(128)];
+    // Never scan past the start of a content/thinking/tool_calls payload field.
+    let stop = [b"\"content\"".as_slice(), b"\"thinking\"", b"\"tool_calls\""]
+        .iter()
+        .filter_map(|needle| prefix.windows(needle.len()).position(|w| w == *needle))
+        .min()
+        .unwrap_or(prefix.len());
+    let head = &prefix[..stop];
+    for key in [
+        b"\"step_index\"".as_slice(),
+        b"\"stepIndex\"",
+        b"\"step_idx\"",
+        b"\"stepIdx\"",
+    ] {
+        if let Some(pos) = head.windows(key.len()).position(|w| w == key) {
+            let mut rest = &head[pos + key.len()..];
+            while let Some(&b) = rest.first() {
+                if b.is_ascii_whitespace() || b == b':' {
+                    rest = &rest[1..];
+                } else {
+                    break;
+                }
+            }
+            let digits: usize = rest
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digits > 0 {
+                if let Ok(s) = std::str::from_utf8(&rest[..digits]) {
+                    return s.parse::<i64>().ok();
                 }
             }
         }
     }
-    (ino, file_len, s2_rollback, s3_event)
+    None
+}
+
+/// Extract top-level `step_index` safely regardless of JSON key ordering:
+/// 1) Fast zero-alloc prefix scan (stops before `"content"`/`"thinking"`/`"tool_calls"`).
+/// 2) Bounded `serde_json` metadata-only fallback for lines <= 8 KiB when keys are sorted alphabetically.
+fn extract_step_index_from_line(line: &[u8]) -> Option<i64> {
+    if let Some(st) = extract_step_index_prefix(line) {
+        return Some(st);
+    }
+    if line.len() <= 8192 && contains_ascii_ci(line, b"\"step") {
+        if let Ok(env) = serde_json::from_slice::<TranscriptEnvelopeMeta>(line) {
+            return env.step_index;
+        }
+    }
+    None
+}
+
+/// Fast EOF baseline cursor for `SessionStart`: returns `(inode, complete_line_offset, max_step_index)`
+/// without scanning the whole transcript.
+pub fn transcript_eof_cursor(transcript_path: &str) -> (i64, i64, i64) {
+    if transcript_path.is_empty() {
+        return (0, 0, 0);
+    }
+    let path = Path::new(transcript_path);
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0, 0);
+    };
+    if !meta.is_file() {
+        return (0, 0, 0);
+    }
+    let ino = meta.ino() as i64;
+    let file_len = meta.len() as i64;
+    if file_len == 0 {
+        return (ino, 0, 0);
+    }
+    let start = (file_len - CONCLUSION_TAIL_BYTES).max(0) as u64;
+    let Ok(mut file) = File::open(path) else {
+        return (ino, file_len, 0);
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (ino, file_len, 0);
+    }
+    let mut tail = Vec::new();
+    if file
+        .take(CONCLUSION_TAIL_BYTES as u64)
+        .read_to_end(&mut tail)
+        .is_err()
+    {
+        return (ino, file_len, 0);
+    }
+    let complete_off = match tail.iter().rposition(|&b| b == b'\n') {
+        Some(pos) => start as i64 + pos as i64 + 1,
+        None => {
+            if start == 0 {
+                0
+            } else {
+                start as i64
+            }
+        }
+    };
+    let mut max_step = 0i64;
+    let mut end = tail.len();
+    while end > 0 && tail[end - 1] == b'\n' {
+        end -= 1;
+    }
+    for line in tail[..end].split(|&b| b == b'\n').rev().take(6) {
+        if let Some(st) = extract_step_index_from_line(line) {
+            max_step = max_step.max(st);
+        }
+    }
+    (ino, complete_off, max_step)
+}
+
+/// Streaming, metadata-only `/compact` detector sharing `read_bounded_complete_line`:
+/// - Detects S2 (inode change or file shrink).
+/// - Detects S3 strictly from top-level JSON metadata (`source == "SYSTEM"` or omitted,
+///   `status != "ERROR"`, `type`/`event` ∈ compact/checkpoint enum). NEVER inspects `content`.
+/// - Never advances `offset` past an incomplete trailing line without `\n`.
+pub fn scan_transcript_compact(
+    transcript_path: &str,
+    prev_inode: i64,
+    prev_offset: i64,
+) -> CompactScanResult {
+    if transcript_path.is_empty() {
+        return CompactScanResult {
+            inode: prev_inode,
+            offset: prev_offset,
+            ..Default::default()
+        };
+    }
+    let path = Path::new(transcript_path);
+    let Ok(meta) = std::fs::metadata(path) else {
+        return CompactScanResult {
+            inode: prev_inode,
+            offset: prev_offset,
+            ..Default::default()
+        };
+    };
+    if !meta.is_file() {
+        return CompactScanResult {
+            inode: prev_inode,
+            offset: prev_offset,
+            ..Default::default()
+        };
+    }
+    let ino = meta.ino() as i64;
+    let file_len = meta.len() as i64;
+    let s2_rollback =
+        (prev_inode > 0 && ino != prev_inode) || (prev_offset > 0 && file_len < prev_offset);
+
+    let (mut start_offset, skip_partial_first_line) = if s2_rollback {
+        if file_len > ROTATION_TAIL_BYTES {
+            ((file_len - ROTATION_TAIL_BYTES).max(0), true)
+        } else {
+            (0, false)
+        }
+    } else if prev_inode == ino && prev_offset >= 0 && prev_offset <= file_len {
+        (prev_offset, false)
+    } else if file_len > ROTATION_TAIL_BYTES {
+        ((file_len - ROTATION_TAIL_BYTES).max(0), true)
+    } else {
+        (0, false)
+    };
+
+    if start_offset == file_len {
+        return CompactScanResult {
+            inode: ino,
+            offset: file_len,
+            s2_rollback,
+            s3_compact_event: false,
+            max_step_index: 0,
+        };
+    }
+
+    let Ok(mut file) = File::open(path) else {
+        return CompactScanResult {
+            inode: prev_inode,
+            offset: prev_offset,
+            s2_rollback,
+            s3_compact_event: false,
+            max_step_index: 0,
+        };
+    };
+    if file.seek(SeekFrom::Start(start_offset as u64)).is_err() {
+        return CompactScanResult {
+            inode: prev_inode,
+            offset: prev_offset,
+            s2_rollback,
+            s3_compact_event: false,
+            max_step_index: 0,
+        };
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    if skip_partial_first_line {
+        match read_bounded_complete_line(&mut reader, MAX_SINGLE_LINE_BYTES) {
+            Ok(Some((n, _))) => start_offset += n as i64,
+            _ => {
+                return CompactScanResult {
+                    inode: ino,
+                    offset: prev_offset.max(0),
+                    s2_rollback,
+                    s3_compact_event: false,
+                    max_step_index: 0,
+                };
+            }
+        }
+    }
+
+    let mut cursor = start_offset;
+    let mut total_scanned = 0usize;
+    let mut s3_compact_event = false;
+    let mut max_step_index = 0i64;
+
+    while total_scanned < MAX_INCREMENTAL_SCAN_BYTES {
+        let Ok(Some((consumed, maybe_bytes))) =
+            read_bounded_complete_line(&mut reader, MAX_SINGLE_LINE_BYTES)
+        else {
+            break;
+        };
+        cursor += consumed as i64;
+        total_scanned += consumed;
+        let Some(line_bytes) = maybe_bytes else {
+            continue;
+        };
+        let trimmed = trim_ascii_whitespace(&line_bytes);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(st) = extract_step_index_from_line(trimmed) {
+            max_step_index = max_step_index.max(st);
+        }
+        if !s3_compact_event && line_may_contain_compact_event(trimmed) {
+            if let Ok(env) = serde_json::from_slice::<TranscriptEnvelopeMeta>(trimmed) {
+                if let Some(st) = env.step_index {
+                    max_step_index = max_step_index.max(st);
+                }
+                if is_structured_compact_event(&env) {
+                    s3_compact_event = true;
+                }
+            }
+        }
+    }
+
+    CompactScanResult {
+        inode: ino,
+        offset: cursor,
+        s2_rollback,
+        s3_compact_event,
+        max_step_index,
+    }
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&b) = bytes.first() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.last() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 #[derive(Debug, Clone)]
