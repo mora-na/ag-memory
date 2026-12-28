@@ -1721,3 +1721,138 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
         "expected pruned_gc_state_orphans=1 in fixed: {j_fix}"
     );
 }
+
+#[test]
+fn doctor_gitleaks_rt_allowlist_same_line_detection_and_multiline_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".ag-memory-root"), "").unwrap();
+    let ws = repo.to_str().unwrap();
+    let no_sidecar = dir.path().join("no_sidecar");
+
+    run_json(&data_dir, &["init"]);
+    let rec = run_json(
+        &data_dir,
+        &[
+            "record",
+            "--workspace",
+            ws,
+            "--kind",
+            "decision",
+            "--title",
+            "Gitleaks mapping baseline",
+            "--summary",
+            "Ensure multiline records map accurately",
+            "--why",
+            "Regression guard for structured redacted doctor output",
+            "--aliases",
+            "gitleaks mapping doctor",
+        ],
+    );
+    let mem_id = rec["memory_id"].as_str().unwrap().to_string();
+
+    let wctx = ag_mem_store::resolve_workspace(ws, None).unwrap();
+    let vp = data_dir.join("vaults").join(&wctx.vault_file);
+    let rt_tok = concat!("RT-", "b0d8655741fa");
+
+    // 1. WAL row with only ephemeral RT-* CAS token passes cleanly
+    {
+        let vs = VaultStore::open_rw(&vp).unwrap();
+        let payload = format!(r#"{{"error_tail":"_token': '{rt_tok}', 'trust': 'data-only'"}}"#);
+        vs.conn()
+            .execute(
+                "INSERT INTO wal_events(id, project_id, conversation_id, scope_branch, event_type, tool_name, target_paths_json, payload_json, processed_state, lease_id, created_at)
+                 VALUES (737, ?1, 'conv-test', '*', 'cmd_fail', 'run_command', '[]', ?2, 'distilled', NULL, 1700000000)",
+                [wctx.project_id.as_str(), payload.as_str()],
+            )
+            .unwrap();
+    }
+    let clean = run_json(
+        &data_dir,
+        &[
+            "doctor",
+            "--gitleaks",
+            "--sidecar-dir",
+            no_sidecar.to_str().unwrap(),
+        ],
+    );
+    let clean_gl = clean["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "offline_gitleaks")
+        .unwrap();
+    if clean_gl.get("skipped").and_then(|v| v.as_bool()) == Some(true) {
+        return;
+    }
+    assert_eq!(clean_gl["ok"], true, "RT-* alone must be allowlisted: {clean_gl}");
+    assert_eq!(clean_gl["exit_code"], 0);
+    assert_eq!(clean_gl["findings_count"], 0);
+    assert_eq!(clean_gl["findings"].as_array().unwrap().len(), 0);
+
+    // 2. Same-line RT-* + synthetic secret MUST still be caught, with zero plaintext leak
+    let syn_secret = concat!("ghp_", "A9bC8dE7fG6hJ5kL4mN3pQ2rS1tU0vW9xY8z");
+    {
+        let vs = VaultStore::open_rw(&vp).unwrap();
+        let mixed_payload = format!(
+            r#"{{"error_tail":"_token': '{rt_tok}', 'leak': '{syn_secret}'"}}"#
+        );
+        vs.conn()
+            .execute(
+                "INSERT INTO wal_events(id, project_id, conversation_id, scope_branch, event_type, tool_name, target_paths_json, payload_json, processed_state, lease_id, created_at)
+                 VALUES (738, ?1, 'conv-test', '*', 'cmd_fail', 'run_command', '[]', ?2, 'pending', NULL, 1700000001)",
+                [wctx.project_id.as_str(), mixed_payload.as_str()],
+            )
+            .unwrap();
+        // 3. Multiline body secret on line 3+ must map back to exact M-* record_id
+        let multiline_body = format!("line one\nline two\nkey={syn_secret}\nline four");
+        vs.conn()
+            .execute(
+                "UPDATE memories SET body = ?1 WHERE id = ?2",
+                [multiline_body.as_str(), mem_id.as_str()],
+            )
+            .unwrap();
+    }
+    let dirty = run_json(
+        &data_dir,
+        &[
+            "doctor",
+            "--gitleaks",
+            "--sidecar-dir",
+            no_sidecar.to_str().unwrap(),
+        ],
+    );
+    let dirty_gl = dirty["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "offline_gitleaks")
+        .unwrap();
+    assert_eq!(dirty_gl["ok"], false, "mixed secret must fail: {dirty_gl}");
+    assert_eq!(dirty_gl["exit_code"], 1);
+    assert!(
+        dirty_gl["findings_count"].as_u64().unwrap_or(0) >= 2,
+        "expected >= 2 findings (WAL-738 + multiline {mem_id}): {dirty_gl}"
+    );
+    let serialized = dirty_gl.to_string();
+    assert!(
+        !serialized.contains(syn_secret) && !serialized.contains(rt_tok),
+        "doctor JSON must never leak secret plaintext: {serialized}"
+    );
+    let findings = dirty_gl["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["vault"] == wctx.vault_file
+            && f["record_id"] == "WAL-738"
+            && f["rule_id"].as_str().unwrap_or("").contains("github")),
+        "missing WAL-738 finding: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["vault"] == wctx.vault_file
+            && f["record_id"] == mem_id
+            && f["line"].as_u64().unwrap_or(0) >= 3
+            && f["rule_id"].as_str().unwrap_or("").contains("github")),
+        "missing multiline {mem_id} finding: {findings:?}"
+    );
+}

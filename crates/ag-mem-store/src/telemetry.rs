@@ -396,7 +396,7 @@ impl TelemetryStore {
         Ok(out)
     }
 
-    pub fn prune_v9(&self, ret: &RetentionConfig, now: i64) -> AppResult<usize> {
+    pub fn prune_retention(&self, ret: &RetentionConfig, now: i64) -> AppResult<usize> {
         let mut deleted = self.prune(ret.telemetry_days, ret.telemetry_max_rows, now)?;
         let cut = now - ret.telemetry_days.max(7) * 86_400;
         let gc_cut = now - ret.gc_runs_days.max(7) * 86_400;

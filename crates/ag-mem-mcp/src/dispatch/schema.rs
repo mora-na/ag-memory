@@ -123,7 +123,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 10 },
+                    "ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 10, "description": "Array of 1-10 memory or staging IDs, e.g. [\"M-...\"] or [\"WAL-...\"]." },
                     "workspace_path": { "type": "string" },
                     "project_id": { "type": "string" },
                     "scope": { "type": "string", "enum": ["project", "global"], "default": "project" }

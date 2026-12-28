@@ -90,7 +90,7 @@ pub fn op_record(
     )
 }
 
-/// Full v9 atomic write path:
+/// Full atomic write path:
 /// - Zero silent `merged_near_dup` concatenation.
 /// - Quality gate (boilerplate body stripping / dream parrot hard reject).
 /// - Scope mismatch gate (interactive warning / dream hard reject).

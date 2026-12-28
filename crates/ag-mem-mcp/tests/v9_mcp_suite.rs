@@ -1,7 +1,7 @@
 use ag_mem_engine::{op_record, RecordRequest};
 use ag_mem_mcp::dispatch::{
-    dispatch_tool, handle_resource_read, resource_definitions, tool_definitions, CancelToken,
-    McpContext,
+    dispatch_tool, dispatch_tool_with_meta, handle_resource_read, resource_definitions,
+    tool_definitions, CancelToken, McpContext,
 };
 use ag_mem_store::{ensure_data_layout, resolve_workspace, HumanPinGuard, RuntimeStore, VaultStore};
 use ag_mem_types::{
@@ -790,4 +790,368 @@ fn v10_mcp_prepare_dream_verifications_multibatch_and_run_settlement() {
     let st_after = rt_chk.get_gc_state(&proj.project_id).unwrap();
     assert_eq!(st_after.dispatch_state, "idle");
     assert!(st_after.dispatch_run_id.is_empty());
+}
+
+#[test]
+fn mcp_get_id_fallbacks_and_tool_metric_slugs_are_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+
+    let repo = dir.path().join("acme-svc");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"acme-svc\"\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+    let root = repo.to_str().unwrap();
+
+    let ctx = McpContext::new(layout.clone(), vec![]);
+    let cancel = CancelToken::new();
+
+    // Record a project memory
+    let rec_proj = dispatch_tool(
+        &ctx,
+        "record",
+        &json!({
+            "workspace_path": root,
+            "kind": "decision",
+            "title": "Use explicit slug in telemetry",
+            "summary": "Emit slug across search, get, and record metrics",
+            "why_context": "Prevents empty or placeholder project slugs in diagnostics",
+            "search_aliases": "telemetry slug metric",
+            "paths": ["src/lib.rs"]
+        }),
+        &cancel,
+    )
+    .unwrap();
+    let proj_mid = rec_proj["memory_id"].as_str().unwrap().to_string();
+
+    // Record a global memory
+    let rec_glob = dispatch_tool(
+        &ctx,
+        "record",
+        &json!({
+            "scope": "global",
+            "kind": "convention",
+            "title": "Global toolchain baseline",
+            "summary": "Keep Rust edition aligned",
+            "why_context": "Avoids cross-project compiler mismatches",
+            "search_aliases": "global rust toolchain"
+        }),
+        &cancel,
+    )
+    .unwrap();
+    let glob_mid = rec_glob["memory_id"].as_str().unwrap().to_string();
+
+    // 1. Trigger scope_mismatch (project write referencing host path without repo-relative path)
+    let sm = dispatch_tool(
+        &ctx,
+        "record",
+        &json!({
+            "workspace_path": root,
+            "kind": "convention",
+            "title": "Homebrew cargo config",
+            "summary": "Install cargo via /opt/homebrew/bin/brew and check ~/.gemini/config",
+            "why_context": "Local workstation toolchain setup note for macos brew",
+            "search_aliases": "homebrew cargo gemini"
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert!(
+        sm["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").starts_with("SCOPE_MISMATCH_SUGGEST_GLOBAL")),
+        "expected SCOPE_MISMATCH_SUGGEST_GLOBAL warning: {sm}"
+    );
+
+    // 2. tool_search with project_id="__global__" must emit slug="__global__", never "project"
+    let _ = dispatch_tool(
+        &ctx,
+        "search",
+        &json!({ "project_id": "__global__", "query": "toolchain" }),
+        &cancel,
+    )
+    .unwrap();
+
+    // 4. tool_get accepts ids[], ids (string), id (string), memory_id (string)
+    for args in [
+        json!({ "workspace_path": root, "ids": [proj_mid] }),
+        json!({ "workspace_path": root, "ids": proj_mid }),
+        json!({ "workspace_path": root, "id": proj_mid }),
+        json!({ "workspace_path": root, "memory_id": proj_mid }),
+    ] {
+        let out = dispatch_tool(&ctx, "get", &args, &cancel).unwrap();
+        assert_eq!(
+            out["memories"].as_array().unwrap().len(),
+            1,
+            "expected hit for {args}: {out}"
+        );
+    }
+    let glob_get = dispatch_tool(
+        &ctx,
+        "get",
+        &json!({ "project_id": "__global__", "id": glob_mid }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(glob_get["memories"].as_array().unwrap().len(), 1);
+
+    // 5. Explicit empty ids[] and missing ids must still be rejected
+    let empty_err = dispatch_tool(&ctx, "get", &json!({ "ids": [], "id": proj_mid }), &cancel)
+        .expect_err("explicit empty ids[] must NOT fall back to id");
+    assert_eq!(empty_err.code(), ErrorCode::InvalidArgument);
+    let missing_err = dispatch_tool(&ctx, "get", &json!({ "workspace_path": root }), &cancel)
+        .expect_err("missing ids must fail");
+    assert_eq!(missing_err.code(), ErrorCode::InvalidArgument);
+    assert!(
+        missing_err.to_string().contains("ids array is required"),
+        "unexpected error msg: {missing_err}"
+    );
+
+    // 6. Verify all tool_metrics slugs are non-empty and never "project"
+    let tel = ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db())
+        .unwrap()
+        .expect("telemetry.db created");
+    let rows: Vec<(String, String, String)> = tel
+        .conn()
+        .prepare("SELECT metric_type, project_id, slug FROM tool_metrics")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        rows.iter().all(|(_, _, slug)| !slug.is_empty() && slug != "project"),
+        "found empty or placeholder slug in tool_metrics: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(mt, pid, slug)| mt == "mcp_search" && pid == "__global__" && slug == "__global__"),
+        "missing mcp_search __global__ slug: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(mt, _, slug)| mt == "mcp_get" && slug == "acme-svc"),
+        "missing mcp_get project slug: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(mt, pid, slug)| mt == "mcp_get" && pid == "__global__" && slug == "__global__"),
+        "missing mcp_get __global__ slug: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(mt, _, slug)| mt == "scope_mismatch" && slug == "acme-svc"),
+        "missing scope_mismatch slug: {rows:?}"
+    );
+}
+
+#[test]
+fn commit_dream_rejected_items_log_quality_gate_and_scope_mismatch_slugs() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+
+    let repo = dir.path().join("acme-svc");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"acme-svc\"\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+    let root = repo.to_str().unwrap();
+
+    let proj = ag_mem_store::resolve_workspace(root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    rt.upsert_project(&proj, now_ts()).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&proj.vault_file)).unwrap();
+    pv.append_wal_idempotent(
+        Some("wal-dream-rej-1"),
+        &proj.project_id,
+        "conv-dr1",
+        "main",
+        "plan_why",
+        "exit_plan_mode",
+        &["src/lib.rs".to_string()],
+        r#"{"why":"tighten timeout","summary":"enforce socket read timeout"}"#,
+        true,
+        false,
+        now_ts() - 1200,
+        14,
+    )
+    .unwrap();
+
+    let ctx = McpContext::new(layout.clone(), vec![]);
+    let cancel = CancelToken::new();
+
+    let prep = dispatch_tool_with_meta(
+        &ctx,
+        "gc_ops",
+        &json!({ "workspace_path": root, "action": "prepare_dream" }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(prep.meta.project_id, proj.project_id);
+    assert_eq!(prep.meta.slug, "acme-svc");
+    let lid = prep.payload["lease_id"].as_str().unwrap().to_string();
+
+    // Lease-only commit_dream (no workspace_path/project_id) exercises find_vault_for_lease + slug resolution
+    let commit = dispatch_tool_with_meta(
+        &ctx,
+        "gc_ops",
+        &json!({
+            "action": "commit_dream",
+            "lease_id": lid,
+            "final_batch": true,
+            "upserts": [
+                {
+                    "kind": "decision",
+                    "title": "Keep timeout strict",
+                    "summary": "Always enforce explicit socket read timeout in gateway",
+                    "why_context": "Always enforce explicit socket read timeout in gateway",
+                    "body": "",
+                    "paths": ["src/lib.rs"]
+                },
+                {
+                    "kind": "decision",
+                    "title": "Keep pool bounded",
+                    "summary": "Bound worker pool size to avoid socket exhaustion",
+                    "why_context": "Bound worker pool size to avoid socket exhaustion",
+                    "body": "Bound worker pool size to avoid socket exhaustion",
+                    "paths": ["src/lib.rs"]
+                },
+                {
+                    "kind": "convention",
+                    "title": "Local brew config",
+                    "summary": "Install tools via /opt/homebrew/bin/brew and ~/.gemini/config",
+                    "why_context": "Workstation macOS setup convention for developer shell",
+                    "paths": []
+                }
+            ]
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(commit.meta.project_id, proj.project_id);
+    assert_eq!(commit.meta.slug, "acme-svc");
+
+    let rej_items = commit.payload["rejected_items"]
+        .as_array()
+        .expect("rejected_items must be an array");
+    for expected_code in [
+        "REJECTED_TAUTOLOGICAL_WHY",
+        "REJECTED_TEMPLATE_PARROT",
+        "DROPPED_SCOPE_MISMATCH",
+    ] {
+        assert!(
+            rej_items
+                .iter()
+                .any(|i| i.get("code").and_then(serde_json::Value::as_str) == Some(expected_code)),
+            "missing {expected_code} in {rej_items:?}"
+        );
+    }
+
+    let tel = ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db())
+        .unwrap()
+        .expect("telemetry.db created");
+    let rows: Vec<(String, String, String, String)> = tel
+        .conn()
+        .prepare("SELECT metric_type, project_id, slug, detail_json FROM tool_metrics")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        rows.iter().all(|(_, _, slug, _)| !slug.is_empty() && slug != "project"),
+        "found empty or placeholder slug in tool_metrics: {rows:?}"
+    );
+    let qg_rows: Vec<&(String, String, String, String)> = rows
+        .iter()
+        .filter(|(mt, pid, slug, _)| {
+            mt == "quality_gate_reject" && pid == &proj.project_id && slug == "acme-svc"
+        })
+        .collect();
+    assert_eq!(qg_rows.len(), 2, "expected 2 quality_gate_reject rows: {rows:?}");
+    assert!(qg_rows.iter().any(|r| r.3.contains("REJECTED_TAUTOLOGICAL_WHY")));
+    assert!(qg_rows.iter().any(|r| r.3.contains("REJECTED_TEMPLATE_PARROT")));
+    let sm_rows: Vec<&(String, String, String, String)> = rows
+        .iter()
+        .filter(|(mt, pid, slug, _)| {
+            mt == "scope_mismatch" && pid == &proj.project_id && slug == "acme-svc"
+        })
+        .collect();
+    assert_eq!(sm_rows.len(), 1, "expected 1 scope_mismatch row: {rows:?}");
+    assert!(sm_rows[0].3.contains("DROPPED_SCOPE_MISMATCH"));
+
+    let diag = dispatch_tool_with_meta(
+        &ctx,
+        "inspect",
+        &json!({ "workspace_path": root, "action": "diagnose" }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(diag.meta.project_id, proj.project_id);
+    assert_eq!(diag.meta.slug, "acme-svc");
+    assert!(
+        diag.payload["metrics"]["quality_gate_rejects"].as_i64().unwrap() >= 2,
+        "diagnose quality_gate_rejects missing: {}",
+        diag.payload
+    );
+    assert!(
+        diag.payload["metrics"]["scope_mismatches"].as_i64().unwrap() >= 1,
+        "diagnose scope_mismatches missing: {}",
+        diag.payload
+    );
+
+    // Verify record (project + global) and mutate populate DispatchTelemetryMeta cleanly
+    let rec_proj = dispatch_tool_with_meta(
+        &ctx,
+        "record",
+        &json!({
+            "workspace_path": root,
+            "kind": "convention",
+            "title": "Meta check rule",
+            "summary": "Verify DispatchTelemetryMeta fields across record and mutate",
+            "why_context": "Ensure events table records real project_id and slug",
+            "search_aliases": "meta telemetry slug",
+            "paths": ["src/lib.rs"]
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(rec_proj.meta.project_id, proj.project_id);
+    assert_eq!(rec_proj.meta.slug, "acme-svc");
+    let rec_mid = rec_proj.payload["memory_id"].as_str().unwrap().to_string();
+
+    let mut_fb = dispatch_tool_with_meta(
+        &ctx,
+        "mutate",
+        &json!({
+            "workspace_path": root,
+            "action": "feedback",
+            "memory_id": rec_mid,
+            "verdict": "useful"
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(mut_fb.meta.project_id, proj.project_id);
+    assert_eq!(mut_fb.meta.slug, "acme-svc");
+
+    let rec_glob = dispatch_tool_with_meta(
+        &ctx,
+        "record",
+        &json!({
+            "scope": "global",
+            "kind": "convention",
+            "title": "Global meta check",
+            "summary": "Verify global record populates __global__ metadata",
+            "why_context": "Prevents empty slug in global events rows",
+            "search_aliases": "global meta telemetry"
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(rec_glob.meta.project_id, "__global__");
+    assert_eq!(rec_glob.meta.slug, "__global__");
 }

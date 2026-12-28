@@ -161,7 +161,9 @@ pub fn collect_sidecar_ro_paths(
     let mut ro = BTreeSet::new();
     ro.insert(plugin_root_abs.join("bin").display().to_string());
     ro.insert(agentapi_dir.display().to_string());
-    if Path::new("/etc/localtime").exists() {
+    if Path::new("/private/var/db/timezone").is_dir() {
+        ro.insert("/private/var/db/timezone".to_string());
+    } else if Path::new("/etc/localtime").exists() {
         ro.insert("/etc/localtime".to_string());
     }
     if let Ok(Some(rt)) =

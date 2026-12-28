@@ -1,5 +1,6 @@
 use ag_mem_text::scrub_text;
 use ag_mem_types::HookPayload;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -839,14 +840,7 @@ fn extract_bg_completion(obj: &serde_json::Value, line_end_offset: i64) -> Optio
 
     if let Some(code) = find_exit_code_in_header(header_slice) {
         let error_tail = if code != 0 {
-            let trimmed = content.trim();
-            let char_len = trimmed.chars().count();
-            let tail: String = if char_len > 600 {
-                trimmed.chars().skip(char_len - 600).collect()
-            } else {
-                trimmed.to_string()
-            };
-            scrub_text(&tail, 400)
+            scrub_error_tail(content)
         } else {
             String::new()
         };
@@ -877,6 +871,57 @@ fn extract_bg_completion(obj: &serde_json::Value, line_end_offset: i64) -> Optio
     None
 }
 
+/// Replaces standalone ephemeral CAS reconcile tokens (`RT-<12 lowercase hex>`)
+/// with `[CAS_TOKEN]` so command failure tails never trip secret scanners.
+fn redact_ephemeral_cas_tokens(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut last_copy = 0usize;
+    let mut out: Option<String> = None;
+
+    while i + 15 <= bytes.len() {
+        if bytes[i] == b'R' && bytes[i + 1] == b'T' && bytes[i + 2] == b'-' {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + 15 == bytes.len() || !bytes[i + 15].is_ascii_alphanumeric();
+            let hex_ok = bytes[i + 3..i + 15]
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if left_ok && right_ok && hex_ok {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
+                buf.push_str(&s[last_copy..i]);
+                buf.push_str("[CAS_TOKEN]");
+                i += 15;
+                last_copy = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&s[last_copy..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(s),
+    }
+}
+
+fn scrub_error_tail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let char_len = trimmed.chars().count();
+    let tail: String = if char_len > 600 {
+        trimmed.chars().skip(char_len - 600).collect()
+    } else {
+        trimmed.to_string()
+    };
+    let normalized = redact_ephemeral_cas_tokens(&tail);
+    scrub_text(&normalized, 400)
+}
+
 fn extract_error_tail(obj: &serde_json::Value) -> String {
     let raw = obj
         .get("stderr")
@@ -888,17 +933,7 @@ fn extract_error_tail(obj: &serde_json::Value) -> String {
         .or_else(|| obj.pointer("/result/output"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let char_len = trimmed.chars().count();
-    let tail: String = if char_len > 600 {
-        trimmed.chars().skip(char_len - 600).collect()
-    } else {
-        trimmed.to_string()
-    };
-    scrub_text(&tail, 400)
+    scrub_error_tail(raw)
 }
 
 fn extract_cmd_exit(obj: &serde_json::Value) -> Option<(i64, i32, String)> {
@@ -994,4 +1029,49 @@ pub fn extract_tail_assistant_conclusion(transcript_path: &str, max_chars: usize
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_error_tail_redacts_ephemeral_cas_tokens_in_sync_and_bg() {
+        let rt_tok = concat!("RT-", "b0d8655741fa");
+        let sync_obj = serde_json::json!({
+            "stderr": format!("Traceback _token': '{rt_tok}', 'trust': 'data-only' failed")
+        });
+        let sync_tail = extract_error_tail(&sync_obj);
+        assert!(
+            !sync_tail.contains(rt_tok),
+            "sync error_tail leaked RT token: {sync_tail}"
+        );
+        assert!(
+            sync_tail.contains("[CAS_TOKEN]"),
+            "sync error_tail missing [CAS_TOKEN]: {sync_tail}"
+        );
+
+        let bg_obj = serde_json::json!({
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "content": format!(
+                "Task id \"conv1/task-9\" finished with result:\nCommand exited with code 1.\nCommand output:\n_token': '{rt_tok}'"
+            )
+        });
+        let bg = extract_bg_completion(&bg_obj, 128).expect("bg completion parsed");
+        assert!(
+            !bg.error_tail.contains(rt_tok),
+            "bg error_tail leaked RT token: {}",
+            bg.error_tail
+        );
+        assert!(
+            bg.error_tail.contains("[CAS_TOKEN]"),
+            "bg error_tail missing [CAS_TOKEN]: {}",
+            bg.error_tail
+        );
+
+        // Non-matching tokens (uppercase hex, wrong length, glued to alnum) stay intact.
+        let untouched = redact_ephemeral_cas_tokens("ART-b0d8655741fa RT-B0D8655741FA RT-1234");
+        assert_eq!(untouched, "ART-b0d8655741fa RT-B0D8655741FA RT-1234");
+    }
 }

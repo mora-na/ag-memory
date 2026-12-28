@@ -8,6 +8,7 @@ use ag_mem_store::{
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{now_ts, AppResult, DataLayout, CONFIG_VERSION, SCHEMA_VERSION};
 use rusqlite::{Connection, OpenFlags};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -839,10 +840,19 @@ pub fn cmd_doctor(
     }))
 }
 
-fn dump_vault_for_gitleaks(vp: &Path, out: &mut String) {
+fn dump_vault_for_gitleaks(
+    vp: &Path,
+    dump_dir: &Path,
+    line_maps: &mut HashMap<String, Vec<String>>,
+) {
+    let Some(fname) = vp.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
     let Ok(Some(v)) = VaultStore::open_with_profile_ro(vp, OpenProfile::AdminRo) else {
         return;
     };
+    let mut out = String::new();
+    let mut line_ids: Vec<String> = Vec::new();
     if let Ok(mut stmt) = v.conn().prepare(
         "SELECT id, title, summary, why_context, body, search_aliases FROM memories ORDER BY doc_id ASC",
     ) {
@@ -857,19 +867,56 @@ fn dump_vault_for_gitleaks(vp: &Path, out: &mut String) {
             ))
         }) {
             for (id, title, summary, why, body, aliases) in rows.flatten() {
-                out.push_str(&format!(
-                    "{id} | {title} | {summary} | {why} | {body} | {aliases}\n"
-                ));
+                let entry = format!("{id} | {title} | {summary} | {why} | {body} | {aliases}");
+                for _ in entry.split('\n') {
+                    line_ids.push(id.clone());
+                }
+                out.push_str(&entry);
+                out.push('\n');
             }
         }
     }
     if let Ok(mut stmt) = v.conn().prepare("SELECT id, payload_json FROM wal_events") {
         if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-            for row in rows.flatten() {
-                out.push_str(&format!("WAL-{} | {}\n", row.0, row.1));
+            for (wid, payload) in rows.flatten() {
+                let rec_id = format!("WAL-{wid}");
+                let entry = format!("{rec_id} | {payload}");
+                for _ in entry.split('\n') {
+                    line_ids.push(rec_id.clone());
+                }
+                out.push_str(&entry);
+                out.push('\n');
             }
         }
-    };
+    }
+    if !out.is_empty() {
+        let basename = format!("{fname}.txt");
+        if std::fs::write(dump_dir.join(&basename), out).is_ok() {
+            line_maps.insert(basename, line_ids);
+        }
+    }
+}
+
+const GITLEAKS_ALLOWLIST_TOML: &str = r#"[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Exempt ag-memory ephemeral CAS reconcile tokens"
+regexTarget = "secret"
+regexes = [
+  '''^RT-[0-9a-f]{12}$''',
+]
+"#;
+
+fn truncate_diag_err(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars).collect();
+        s.push_str("...");
+        s
+    }
 }
 
 fn run_offline_gitleaks_audit(layout: &DataLayout) -> AppResult<serde_json::Value> {
@@ -889,27 +936,124 @@ fn run_offline_gitleaks_audit(layout: &DataLayout) -> AppResult<serde_json::Valu
     }
 
     let tmp_dir = tempfile::tempdir()?;
-    let dump_path = tmp_dir.path().join("memories_dump.txt");
-    let mut text = String::new();
-    dump_vault_for_gitleaks(&layout.global_vault_db(), &mut text);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    let dump_dir = tmp_dir.path().join("dump");
+    std::fs::create_dir_all(&dump_dir)?;
+    let config_path = tmp_dir.path().join("gitleaks.toml");
+    let report_path = tmp_dir.path().join("report.json");
+    std::fs::write(&config_path, GITLEAKS_ALLOWLIST_TOML)?;
+
+    let mut line_maps: HashMap<String, Vec<String>> = HashMap::new();
+    dump_vault_for_gitleaks(&layout.global_vault_db(), &dump_dir, &mut line_maps);
     if let Ok(Some(rt)) =
         RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
     {
         for p in rt.list_projects()? {
-            dump_vault_for_gitleaks(&layout.vaults_dir().join(&p.vault_file), &mut text);
+            dump_vault_for_gitleaks(
+                &layout.vaults_dir().join(&p.vault_file),
+                &dump_dir,
+                &mut line_maps,
+            );
         }
     }
-    std::fs::write(&dump_path, text)?;
 
     let out = std::process::Command::new("gitleaks")
-        .args(["detect", "--no-git", "--redact", "--source"])
-        .arg(tmp_dir.path())
+        .args(["detect", "--no-git", "--redact", "--config"])
+        .arg(&config_path)
+        .arg("--source")
+        .arg(&dump_dir)
+        .args(["--report-format", "json", "--report-path"])
+        .arg(&report_path)
         .stdin(std::process::Stdio::null())
         .output()?;
 
-    Ok(serde_json::json!({
-        "check": "offline_gitleaks",
-        "ok": out.status.success(),
-        "exit_code": out.status.code().unwrap_or(-1),
-    }))
+    let exit_code = out.status.code().unwrap_or(-1);
+    match exit_code {
+        0 => Ok(serde_json::json!({
+            "check": "offline_gitleaks",
+            "ok": true,
+            "exit_code": 0,
+            "findings_count": 0,
+            "findings": [],
+        })),
+        1 => {
+            let report_raw = match std::fs::read_to_string(&report_path) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    return Ok(serde_json::json!({
+                        "check": "offline_gitleaks",
+                        "ok": false,
+                        "exit_code": 1,
+                        "error": truncate_diag_err(&format!("failed to read gitleaks report: {e}"), 300),
+                    }));
+                }
+            };
+            let parsed: Vec<serde_json::Value> = match serde_json::from_str(&report_raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(serde_json::json!({
+                        "check": "offline_gitleaks",
+                        "ok": false,
+                        "exit_code": 1,
+                        "error": truncate_diag_err(&format!("failed to parse gitleaks report: {e}"), 300),
+                    }));
+                }
+            };
+            let total = parsed.len();
+            let findings: Vec<serde_json::Value> = parsed
+                .iter()
+                .take(20)
+                .map(|item| {
+                    let file_basename = item
+                        .get("File")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Path::new(s).file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    let vault = file_basename
+                        .strip_suffix(".txt")
+                        .unwrap_or(file_basename);
+                    let line = item
+                        .get("StartLine")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let record_id = line_maps
+                        .get(file_basename)
+                        .and_then(|ids| line.checked_sub(1).and_then(|i| ids.get(i)))
+                        .map(String::as_str)
+                        .unwrap_or("unknown");
+                    let rule_id = item
+                        .get("RuleID")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    serde_json::json!({
+                        "vault": vault,
+                        "record_id": record_id,
+                        "rule_id": rule_id,
+                        "line": line,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "check": "offline_gitleaks",
+                "ok": false,
+                "exit_code": 1,
+                "findings_count": total,
+                "findings": findings,
+            }))
+        }
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Ok(serde_json::json!({
+                "check": "offline_gitleaks",
+                "ok": false,
+                "exit_code": exit_code,
+                "error": truncate_diag_err(&stderr, 300),
+            }))
+        }
+    }
 }

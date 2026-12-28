@@ -911,13 +911,31 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
     assert!(!mcp_cmd.contains("${PLUGIN_ROOT}"));
     assert!(mcp_cfg["mcpServers"]["store"]["env"]["AG_MEMORY_DIR"].is_string());
 
-    // Check sidecar.json has CRON_TZ or valid cron + /etc/localtime in read_only_paths
+    // Check sidecar.json has CRON_TZ or valid cron + stable timezone dir in read_only_paths
     let sc_j: Value = serde_json::from_str(
         &std::fs::read_to_string(sidecar_dir.join("sidecar.json")).unwrap(),
     )
     .unwrap();
     let cron_arg = sc_j["args"][0].as_str().unwrap();
     assert!(cron_arg.contains("0 */2 * * *"), "unexpected cron: {cron_arg}");
+    let ro_paths: Vec<&str> = sc_j["sandbox"]["read_only_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    if std::path::Path::new("/private/var/db/timezone").is_dir() {
+        assert!(
+            ro_paths.contains(&"/private/var/db/timezone"),
+            "sidecar read_only_paths should authorize stable /private/var/db/timezone parent dir: {ro_paths:?}"
+        );
+        assert!(
+            !ro_paths
+                .iter()
+                .any(|p| p.starts_with("/private/var/db/timezone/tz/")),
+            "sidecar read_only_paths must not pin versioned tzdata path: {ro_paths:?}"
+        );
+    }
 
     // Doctor passes on installed plugin AND catches extra untracked file!
     let doc_ok = Command::new(bin())

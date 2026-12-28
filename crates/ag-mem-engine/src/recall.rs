@@ -103,7 +103,7 @@ fn load_doc_freq_map(vault: &VaultStore, terms: &[String]) -> HashMap<String, i6
     map
 }
 
-/// Public v9 MCP search entrypoint (3-layer zero-ML FTS + `OovRun` DNF + `typo_3gram` fallback).
+/// Public MCP search entrypoint (3-layer zero-ML FTS + `OovRun` DNF + `typo_3gram` fallback).
 pub fn search_vault(
     vault: &VaultStore,
     project_id: &str,

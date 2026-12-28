@@ -1,20 +1,42 @@
-use super::{check_project_allowed, find_vault_for_lease, json_str_vec, McpContext};
+use super::{
+    check_project_allowed, find_vault_for_lease, json_str_vec, DispatchTelemetryMeta, McpContext,
+};
 use ag_mem_engine::{
     gc_commit_batch_with_opts, gc_prepare_batch_with_run_id, gc_prune_all, gc_release_lease,
     gc_renew_lease, op_archive, op_feedback, op_propose_pin, op_record, op_resolve_conflict,
     op_restore, op_update, pick_ready_project_for_dream, read_code_slice, resolve_target,
-    run_tier0_sweep, AliasPatch, CommitUpsertItem, LowRiskMerge, PreparedBatch, RecordRequest,
-    ResolutionFields, UpdatePatch, VerificationItem,
+    run_tier0_sweep, AliasPatch, CommitUpsertItem, LowRiskMerge, PreparedBatch, RecordOutcome,
+    RecordRequest, ResolutionFields, UpdatePatch, VerificationItem,
 };
 use ag_mem_store::{normalize_scope_branch, OpenProfile, RuntimeStore, VaultStore};
 use ag_mem_types::{
     is_valid_gc_model, now_ts, AppError, AppResult, Config, FeedbackVerdict, MemoryKind,
-    MemoryOrigin, MemoryStatus, ResolutionAction, Scope, ToolMetricRecord,
+    MemoryOrigin, MemoryStatus, ResolutionAction, Scope, ToolMetricRecord, GLOBAL_PROJECT_ID,
+    GLOBAL_SLUG,
 };
 use serde_json::{json, Value};
 use std::str::FromStr;
 
-pub(super) fn tool_record(ctx: &McpContext, args: &Value, cfg: &Config) -> AppResult<Value> {
+fn resolved_pid_slug_from_proj(proj: Option<&ag_mem_types::ProjectRecord>) -> (String, String) {
+    match proj {
+        Some(p) if !p.project_id.is_empty() => (
+            p.project_id.clone(),
+            if p.slug.is_empty() {
+                GLOBAL_SLUG.to_string()
+            } else {
+                p.slug.clone()
+            },
+        ),
+        _ => (GLOBAL_PROJECT_ID.to_string(), GLOBAL_SLUG.to_string()),
+    }
+}
+
+pub(super) fn tool_record(
+    ctx: &McpContext,
+    args: &Value,
+    cfg: &Config,
+    meta: &mut DispatchTelemetryMeta,
+) -> AppResult<Value> {
     let scope = Scope::from_str(
         args.get("scope")
             .and_then(Value::as_str)
@@ -117,7 +139,26 @@ pub(super) fn tool_record(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
     let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
     let root_path = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
     let out = op_record(&vault, &pid, root_path, def_branch, &req, cfg)?;
+    let resolved_slug = wctx
+        .as_ref()
+        .map(|c| c.slug.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GLOBAL_SLUG.to_string());
+    meta.project_id = pid.clone();
+    meta.slug = resolved_slug.clone();
     let now = now_ts();
+    emit_record_outcome_metrics(ctx, now, &pid, &resolved_slug, &req.title, &out);
+    Ok(serde_json::to_value(out)?)
+}
+
+fn emit_record_outcome_metrics(
+    ctx: &McpContext,
+    now: i64,
+    pid: &str,
+    slug: &str,
+    title: &str,
+    out: &RecordOutcome,
+) {
     if out
         .warnings
         .iter()
@@ -125,25 +166,31 @@ pub(super) fn tool_record(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
     {
         ctx.telemetry.log_tool_metric(&ToolMetricRecord {
             ts: now,
-            project_id: pid.clone(),
+            project_id: pid.to_string(),
+            slug: slug.to_string(),
             metric_type: "scope_mismatch".to_string(),
-            detail_json: json!({ "title": req.title }).to_string(),
+            detail_json: json!({ "title": title }).to_string(),
             ..ToolMetricRecord::default()
         });
     }
     if out.action == "rejected" {
         ctx.telemetry.log_tool_metric(&ToolMetricRecord {
             ts: now,
-            project_id: pid,
+            project_id: pid.to_string(),
+            slug: slug.to_string(),
             metric_type: "quality_gate_reject".to_string(),
             detail_json: json!({ "code": out.reject_code }).to_string(),
             ..ToolMetricRecord::default()
         });
     }
-    Ok(serde_json::to_value(out)?)
 }
 
-pub(super) fn tool_mutate(ctx: &McpContext, args: &Value, cfg: &Config) -> AppResult<Value> {
+pub(super) fn tool_mutate(
+    ctx: &McpContext,
+    args: &Value,
+    cfg: &Config,
+    meta: &mut DispatchTelemetryMeta,
+) -> AppResult<Value> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -158,6 +205,12 @@ pub(super) fn tool_mutate(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
     let pid_arg = args.get("project_id").and_then(Value::as_str);
     let (_, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, scope, false)?;
     check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
+    meta.project_id = pid.clone();
+    meta.slug = wctx
+        .as_ref()
+        .map(|c| c.slug.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GLOBAL_SLUG.to_string());
     let root_path = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
     let def_branch = wctx
         .as_ref()
@@ -265,7 +318,12 @@ pub(super) fn tool_mutate(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
     }
 }
 
-pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppResult<Value> {
+pub(super) fn tool_gc_ops(
+    ctx: &McpContext,
+    args: &Value,
+    cfg: &Config,
+    meta: &mut DispatchTelemetryMeta,
+) -> AppResult<Value> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -284,6 +342,12 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             let (res_sc, wctx, vp, pid) =
                 resolve_target(&ctx.layout, ws, pid_arg, sc, false)?;
             check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
+            meta.project_id = pid.clone();
+            meta.slug = wctx
+                .as_ref()
+                .map(|c| c.slug.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| GLOBAL_SLUG.to_string());
             let root_path = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
             let def_br = if res_sc == Scope::Global {
                 "*"
@@ -355,6 +419,12 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             if !vp.exists() {
                 return Ok(serde_json::to_value(PreparedBatch::empty(&pid, &slug, &root_path, 0))?);
             }
+            meta.project_id = pid.clone();
+            meta.slug = if slug.is_empty() {
+                GLOBAL_SLUG.to_string()
+            } else {
+                slug.clone()
+            };
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
             let rt =
                 RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
@@ -389,6 +459,7 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 .and_then(Value::as_u64)
                 .unwrap_or(40) as usize;
             let (vp, proj_opt) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
+            (meta.project_id, meta.slug) = resolved_pid_slug_from_proj(proj_opt.as_ref());
             let root_path = proj_opt
                 .as_ref()
                 .map(|p| p.root_path.as_str())
@@ -406,7 +477,8 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 .get("extend_sec")
                 .and_then(Value::as_i64)
                 .unwrap_or(600);
-            let (vp, _) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
+            let (vp, proj_opt) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
+            (meta.project_id, meta.slug) = resolved_pid_slug_from_proj(proj_opt.as_ref());
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
             let exp = gc_renew_lease(&vault, lid, extend_sec)?;
             Ok(json!({ "lease_id": lid, "expires_at": exp }))
@@ -416,7 +488,8 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 .get("lease_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AppError::invalid("lease_id is required"))?;
-            let (vp, _) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
+            let (vp, proj_opt) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
+            (meta.project_id, meta.slug) = resolved_pid_slug_from_proj(proj_opt.as_ref());
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
             let rt =
                 RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
@@ -458,10 +531,9 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 .as_ref()
                 .map(|p| p.default_branch.as_str())
                 .unwrap_or("*");
-            let pid_log = proj_opt
-                .as_ref()
-                .map(|p| p.project_id.clone())
-                .unwrap_or_default();
+            let (pid_log, slug_log) = resolved_pid_slug_from_proj(proj_opt.as_ref());
+            meta.project_id = pid_log.clone();
+            meta.slug = slug_log.clone();
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
             let rt =
                 RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
@@ -491,6 +563,7 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                     ctx.telemetry.log_tool_metric(&ToolMetricRecord {
                         ts: now_ts(),
                         project_id: pid_log.clone(),
+                        slug: slug_log.clone(),
                         metric_type: metric_type.to_string(),
                         detail_json: item.to_string(),
                         ..ToolMetricRecord::default()
@@ -501,11 +574,19 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
         }
         "gc_prune" => {
             let target_pid = if sc == Scope::Global {
-                Some(ag_mem_types::GLOBAL_PROJECT_ID.to_string())
+                meta.project_id = GLOBAL_PROJECT_ID.to_string();
+                meta.slug = GLOBAL_SLUG.to_string();
+                Some(GLOBAL_PROJECT_ID.to_string())
             } else if ws.is_some() || pid_arg.is_some() {
                 let (_, wctx, _, pid) =
                     resolve_target(&ctx.layout, ws, pid_arg, sc, false)?;
                 check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
+                meta.project_id = pid.clone();
+                meta.slug = wctx
+                    .as_ref()
+                    .map(|c| c.slug.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| GLOBAL_SLUG.to_string());
                 Some(pid)
             } else {
                 None
@@ -513,5 +594,84 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             gc_prune_all(&ctx.layout, cfg, target_pid.as_deref(), &ctx.policy)
         }
         other => Err(AppError::invalid(format!("unknown gc_ops action: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ag_mem_store::{ensure_data_layout, TelemetryStore};
+    use ag_mem_types::DataLayout;
+
+    #[test]
+    fn record_outcome_telemetry_emits_quality_gate_reject_with_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(dir.path().join("data"));
+        ensure_data_layout(&layout).unwrap();
+        let ctx = McpContext::new(layout.clone(), vec![]);
+
+        let normal = RecordOutcome {
+            action: "created".to_string(),
+            memory_id: "M-ok".to_string(),
+            warnings: Vec::new(),
+            reconcile_token: None,
+            candidates: Vec::new(),
+            reject_code: None,
+        };
+        emit_record_outcome_metrics(&ctx, now_ts(), "proj-123", "acme-svc", "Clean record", &normal);
+
+        let mismatch = RecordOutcome {
+            action: "created".to_string(),
+            memory_id: "M-sm".to_string(),
+            warnings: vec!["SCOPE_MISMATCH_SUGGEST_GLOBAL: host path".to_string()],
+            reconcile_token: None,
+            candidates: Vec::new(),
+            reject_code: None,
+        };
+        emit_record_outcome_metrics(&ctx, now_ts(), "proj-123", "acme-svc", "Host path note", &mismatch);
+
+        let rej = RecordOutcome {
+            action: "rejected".to_string(),
+            memory_id: String::new(),
+            warnings: vec!["REJECTED_TAUTOLOGICAL_WHY: test".to_string()],
+            reconcile_token: None,
+            candidates: Vec::new(),
+            reject_code: Some("REJECTED_TAUTOLOGICAL_WHY".to_string()),
+        };
+
+        emit_record_outcome_metrics(&ctx, now_ts(), "proj-123", "acme-svc", "Test reject", &rej);
+        emit_record_outcome_metrics(
+            &ctx,
+            now_ts(),
+            GLOBAL_PROJECT_ID,
+            GLOBAL_SLUG,
+            "Global reject",
+            &rej,
+        );
+
+        let tel = TelemetryStore::open_ro(&layout.telemetry_db())
+            .unwrap()
+            .expect("telemetry.db must exist");
+        let rows: Vec<(String, String, String, String)> = tel
+            .conn()
+            .prepare("SELECT metric_type, project_id, slug, detail_json FROM tool_metrics ORDER BY id ASC")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 3, "unexpected metric rows: {rows:?}");
+        assert_eq!(rows[0].0, "scope_mismatch");
+        assert_eq!(rows[0].1, "proj-123");
+        assert_eq!(rows[0].2, "acme-svc");
+        assert!(rows[0].3.contains("Host path note"));
+        assert_eq!(rows[1].0, "quality_gate_reject");
+        assert_eq!(rows[1].1, "proj-123");
+        assert_eq!(rows[1].2, "acme-svc");
+        assert!(rows[1].3.contains("REJECTED_TAUTOLOGICAL_WHY"));
+        assert_eq!(rows[2].0, "quality_gate_reject");
+        assert_eq!(rows[2].1, GLOBAL_PROJECT_ID);
+        assert_eq!(rows[2].2, GLOBAL_SLUG);
+        assert!(rows[2].3.contains("REJECTED_TAUTOLOGICAL_WHY"));
     }
 }

@@ -229,7 +229,7 @@ pub fn handle_session_start(
     handle_session_start_with_issue(payload, layout, cfg, cfg_issue.as_deref())
 }
 
-/// v9 `SessionStart`: emits 3-Zone `<ag-memory-index>` (<= 2400c, global-only for unqualified dirs)
+/// `SessionStart`: emits 3-Zone `<ag-memory-index>` (<= 2400c, global-only for unqualified dirs)
 /// with strict protojson dual-channel `injectSteps`.
 pub fn handle_session_start_with_issue(
     payload: &HookPayload,
@@ -341,7 +341,7 @@ pub fn handle_pre_invocation(
     handle_pre_invocation_with_issue(payload, layout, cfg, cfg_issue.as_deref())
 }
 
-/// v9 ZERO-SEARCH `PreInvocation`:
+/// ZERO-SEARCH `PreInvocation`:
 /// - `invocationNum > 0`: O(1) read-only fast path checking mid-turn `SYSTEM/CHECKPOINT` / rollback
 ///   and `critical_epoch`; flushes compact cursor only on compaction/rollback or >=128 KiB growth.
 /// - `invocationNum == 0`: bumps monotonic `session_turn_seq`, checks 4 `/compact` signals (S1–S4),

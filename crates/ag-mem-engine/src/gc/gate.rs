@@ -369,7 +369,7 @@ pub fn gc_prune_all(
 
     let pruned_telemetry = if layout.telemetry_db().exists() {
         TelemetryStore::open_rw(&layout.telemetry_db(), cfg.telemetry.busy_timeout_ms)?
-            .prune_v9(&cfg.retention, now)?
+            .prune_retention(&cfg.retention, now)?
     } else {
         0
     };

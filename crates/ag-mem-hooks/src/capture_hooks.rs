@@ -429,12 +429,34 @@ fn extract_mcp_prefetch_keys(tool_name: &str, args: &serde_json::Value) -> Vec<S
             keys.push(format!("q:{}", qt.to_ascii_lowercase().chars().take(48).collect::<String>()));
         }
     }
-    if let Some(ids) = eff_args.get("ids").and_then(|v| v.as_array()) {
-        for id in ids.iter().filter_map(|v| v.as_str()) {
+    match eff_args.get("ids") {
+        Some(serde_json::Value::Array(ids)) => {
+            for id in ids.iter().filter_map(|v| v.as_str()) {
+                let id = id.trim();
+                if id.starts_with("M-") {
+                    keys.push(format!("id:{id}"));
+                }
+            }
+        }
+        Some(serde_json::Value::String(id)) => {
+            let id = id.trim();
             if id.starts_with("M-") {
                 keys.push(format!("id:{id}"));
             }
         }
+        None => {
+            if let Some(id) = eff_args
+                .get("id")
+                .or_else(|| eff_args.get("memory_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+            {
+                if id.starts_with("M-") {
+                    keys.push(format!("id:{id}"));
+                }
+            }
+        }
+        _ => {}
     }
     keys
 }
@@ -515,6 +537,12 @@ fn check_zone3_edit_metric(
     cfg: &Config,
     now: i64,
 ) {
+    let Some(srow) = rt.get_session_seen(chash).ok().flatten() else {
+        return;
+    };
+    if srow.last_index_epoch <= 0 && srow.last_index_ts <= 0 {
+        return;
+    }
     let Some(mod_name) = derive_path_module(rel_path) else {
         return;
     };
@@ -535,12 +563,7 @@ fn check_zone3_edit_metric(
         return;
     }
 
-    let queried = rt
-        .get_session_seen(chash)
-        .ok()
-        .flatten()
-        .map(|s| s.queried_paths)
-        .unwrap_or_default();
+    let queried = srow.queried_paths;
 
     let mod_key = format!("mod:{mod_name}");
     let mod_low = mod_name.to_ascii_lowercase();
@@ -903,8 +926,11 @@ pub fn handle_post_tool_use(
                 OpenProfile::HookRw,
             )?;
 
-            // AC-12: Zone-3 prefetched vs blind edit observability
-            check_zone3_edit_metric(layout, &rt, &vault, &ctx, &chash, &rel_path, cfg, now);
+            // AC-12: Zone-3 prefetched vs blind edit observability (root sessions only;
+            // subagents are isolated from SessionStart/PreInvocation index tracking).
+            if !iso.is_subagent {
+                check_zone3_edit_metric(layout, &rt, &vault, &ctx, &chash, &rel_path, cfg, now);
+            }
 
             let flushed = flush_user_why_crash_ordered(
                 &rt,

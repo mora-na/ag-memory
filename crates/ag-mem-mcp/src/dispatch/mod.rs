@@ -103,7 +103,22 @@ pub(super) fn find_vault_for_lease(
         let (_, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
         check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
         let proj = RuntimeStore::open_ro(&ctx.layout.runtime_db())?
-            .and_then(|r| r.get_project_by_id(&pid).ok().flatten());
+            .and_then(|r| r.get_project_by_id(&pid).ok().flatten())
+            .or_else(|| {
+                wctx.as_ref().map(|c| ag_mem_types::ProjectRecord {
+                    project_id: c.project_id.clone(),
+                    slug: c.slug.clone(),
+                    root_path: c.root_path.clone(),
+                    remote_hash: c.remote_hash.clone(),
+                    canonical_remote_hash: c.canonical_remote_hash.clone(),
+                    default_branch: c.default_branch.clone(),
+                    vault_file: c.vault_file.clone(),
+                    pending_wal_count: 0,
+                    oldest_pending_ts: 0,
+                    last_seen_at: 0,
+                    created_at: 0,
+                })
+            });
         return Ok((vp, proj));
     }
     if let Some(rt) = RuntimeStore::open_ro(&ctx.layout.runtime_db())? {
@@ -215,19 +230,19 @@ pub fn dispatch_tool_with_meta(
         "get" => tools_read::tool_get(ctx, args, cancel, &mut meta),
         "inspect" => {
             let cfg = ctx.config_store.load();
-            tools_read::tool_inspect(ctx, args, &cfg, cancel)
+            tools_read::tool_inspect(ctx, args, &cfg, cancel, &mut meta)
         }
         "record" => {
             let cfg = ctx.layout.load_config_strict()?;
-            tools_write::tool_record(ctx, args, &cfg)
+            tools_write::tool_record(ctx, args, &cfg, &mut meta)
         }
         "mutate" => {
             let cfg = ctx.layout.load_config_strict()?;
-            tools_write::tool_mutate(ctx, args, &cfg)
+            tools_write::tool_mutate(ctx, args, &cfg, &mut meta)
         }
         "gc_ops" => {
             let cfg = ctx.layout.load_config_strict()?;
-            tools_write::tool_gc_ops(ctx, args, &cfg)
+            tools_write::tool_gc_ops(ctx, args, &cfg, &mut meta)
         }
         other => Err(AppError::invalid(format!("unknown tool: {other}"))),
     };

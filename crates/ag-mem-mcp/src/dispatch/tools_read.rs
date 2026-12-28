@@ -101,7 +101,7 @@ pub(super) fn tool_search(
         let slug = wctx
             .as_ref()
             .map(|c| c.slug.clone())
-            .unwrap_or_else(|| "project".to_string());
+            .unwrap_or_else(|| GLOBAL_SLUG.to_string());
         let branch = wctx
             .as_ref()
             .map(|c| c.branch.clone())
@@ -245,23 +245,52 @@ pub(super) fn tool_search(
     }))
 }
 
+fn extract_get_ids(args: &Value) -> AppResult<Vec<String>> {
+    const ERR_REQUIRED: &str = "ids array is required (e.g. {\"ids\": [\"M-...\"]})";
+    match args.get("ids") {
+        Some(Value::Array(arr)) => {
+            let ids: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if ids.is_empty() {
+                return Err(AppError::invalid("ids must contain at least 1 ID"));
+            }
+            Ok(ids)
+        }
+        Some(Value::String(s)) => {
+            let id = s.trim();
+            if id.is_empty() {
+                return Err(AppError::invalid("ids must contain at least 1 ID"));
+            }
+            Ok(vec![id.to_string()])
+        }
+        Some(_) => Err(AppError::invalid(ERR_REQUIRED)),
+        None => {
+            let fallback = args
+                .get("id")
+                .or_else(|| args.get("memory_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match fallback {
+                Some(id) => Ok(vec![id.to_string()]),
+                None => Err(AppError::invalid(ERR_REQUIRED)),
+            }
+        }
+    }
+}
+
 pub(super) fn tool_get(
     ctx: &McpContext,
     args: &Value,
     cancel: &CancelToken,
     meta: &mut DispatchTelemetryMeta,
 ) -> AppResult<Value> {
-    let ids: Vec<String> = args
-        .get("ids")
-        .and_then(Value::as_array)
-        .ok_or_else(|| AppError::invalid("ids array is required"))?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(ToString::to_string)
-        .collect();
-    if ids.is_empty() {
-        return Err(AppError::invalid("ids must contain at least 1 ID"));
-    }
+    let ids = extract_get_ids(args)?;
 
     let scope = Scope::from_str(
         args.get("scope")
@@ -269,7 +298,7 @@ pub(super) fn tool_get(
             .unwrap_or("project"),
     )
     .map_err(AppError::invalid)?;
-    let (mut pv_opt, root_path, resolved_pid) = if scope == Scope::Project
+    let (mut pv_opt, root_path, resolved_pid, resolved_slug) = if scope == Scope::Project
         && (args.get("workspace_path").is_some() || args.get("project_id").is_some())
     {
         let ws = args.get("workspace_path").and_then(Value::as_str);
@@ -279,6 +308,10 @@ pub(super) fn tool_get(
             .as_ref()
             .map(|c| c.root_path.clone())
             .unwrap_or_default();
+        let slug = wctx
+            .as_ref()
+            .map(|c| c.slug.clone())
+            .unwrap_or_else(|| GLOBAL_SLUG.to_string());
         check_project_allowed(ctx, Some(&rp))?;
         let pv = if vp.exists() {
             let v = ctx.ro_pool.checkout(&vp)?;
@@ -289,9 +322,14 @@ pub(super) fn tool_get(
         } else {
             None
         };
-        (pv, rp, pid)
+        (pv, rp, pid, slug)
     } else {
-        (None, String::new(), GLOBAL_PROJECT_ID.to_string())
+        (
+            None,
+            String::new(),
+            GLOBAL_PROJECT_ID.to_string(),
+            GLOBAL_SLUG.to_string(),
+        )
     };
 
     let mut gv_opt = if ctx.layout.global_vault_db().exists() {
@@ -322,6 +360,7 @@ pub(super) fn tool_get(
     let (mut val, hit_targets) = res?;
     let now = now_ts();
     meta.project_id = resolved_pid.clone();
+    meta.slug = resolved_slug.clone();
     meta.hit_count = hit_targets.len();
 
     if !hit_targets.is_empty() {
@@ -330,6 +369,7 @@ pub(super) fn tool_get(
         ctx.telemetry.log_tool_metric(&ToolMetricRecord {
             ts: now,
             project_id: resolved_pid,
+            slug: resolved_slug,
             metric_type: "mcp_get".to_string(),
             detail_json: json!({ "count": hit_targets.len() }).to_string(),
             ..ToolMetricRecord::default()
@@ -343,6 +383,7 @@ pub(super) fn tool_inspect(
     args: &Value,
     cfg: &Config,
     cancel: &CancelToken,
+    meta: &mut DispatchTelemetryMeta,
 ) -> AppResult<Value> {
     if cancel.is_cancelled() {
         return Err(AppError::coded(ErrorCode::Cancelled, "request cancelled"));
@@ -358,6 +399,21 @@ pub(super) fn tool_inspect(
         .and_then(Value::as_str)
         .map(|s| Scope::from_str(s).map_err(AppError::invalid))
         .transpose()?;
+    if scope == Some(Scope::Global) || pid == Some(GLOBAL_PROJECT_ID) {
+        meta.project_id = GLOBAL_PROJECT_ID.to_string();
+        meta.slug = GLOBAL_SLUG.to_string();
+    } else if ws.is_some() || pid.is_some() {
+        if let Ok((_, wctx, _, rpid)) =
+            resolve_target(&ctx.layout, ws, pid, Scope::Project, false)
+        {
+            meta.project_id = rpid;
+            meta.slug = wctx
+                .as_ref()
+                .map(|c| c.slug.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| GLOBAL_SLUG.to_string());
+        }
+    }
     let days = args.get("days").and_then(Value::as_i64).unwrap_or(7);
     let level = args.get("level").and_then(Value::as_str);
     let component = args.get("component").and_then(Value::as_str);

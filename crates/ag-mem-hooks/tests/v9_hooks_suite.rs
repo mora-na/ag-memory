@@ -381,7 +381,12 @@ fn ac10_compact_four_signals_and_debounce() {
 #[test]
 fn ac12_zone3_blind_vs_prefetched_edit_metrics() {
     let _env = RootSessionEnvGuard::acquire();
-    let (_dir, layout, repo, root) = setup_qualified_repo();
+    let (dir, layout, repo, root) = setup_qualified_repo();
+    let tp = dir.path().join("t-ac12.jsonl");
+    write_user_transcript(
+        &tp,
+        &[serde_json::json!({"source":"USER","type":"USER_INPUT","content":"fix billing rounding"})],
+    );
     let cfg = Config::default();
     let ctx = resolve_workspace(&root, None).unwrap();
     let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
@@ -438,7 +443,19 @@ fn ac12_zone3_blind_vs_prefetched_edit_metrics() {
         .unwrap();
     }
 
-    // Session 1: blind edit (no prior MCP search)
+    // Session 1: injected root session, blind edit (no prior MCP search)
+    let ss_blind = handle_session_start(
+        &HookPayload {
+            conversation_id: Some("c-blind".into()),
+            workspace_paths: Some(vec![repo.to_string_lossy().into_owned()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(ss_blind.outcome, "index_injected");
     handle_post_tool_use(
         &HookPayload {
             conversation_id: Some("c-blind".into()),
@@ -454,7 +471,19 @@ fn ac12_zone3_blind_vs_prefetched_edit_metrics() {
     )
     .unwrap();
 
-    // Session 2: MCP search prefetch via call_mcp_tool, then edit -> prefetched!
+    // Session 2: injected root session, MCP search prefetch via call_mcp_tool, then edit -> prefetched!
+    let ss_pref = handle_session_start(
+        &HookPayload {
+            conversation_id: Some("c-pref".into()),
+            workspace_paths: Some(vec![repo.to_string_lossy().into_owned()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(ss_pref.outcome, "index_injected");
     handle_post_tool_use(
         &HookPayload {
             conversation_id: Some("c-pref".into()),
@@ -476,6 +505,22 @@ fn ac12_zone3_blind_vs_prefetched_edit_metrics() {
     handle_post_tool_use(
         &HookPayload {
             conversation_id: Some("c-pref".into()),
+            workspace_paths: Some(vec![repo.to_string_lossy().into_owned()]),
+            tool_call: Some(HookToolCall {
+                name: "edit_file".into(),
+                args: serde_json::json!({ "Path": repo.join("src/legacy-billing/TaxCalc.rs").to_string_lossy() }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+
+    // Session 3: uninjected session (never saw <ag-memory-index> / [Z3 Atlas]) must NOT be counted
+    handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("c-uninjected".into()),
             workspace_paths: Some(vec![repo.to_string_lossy().into_owned()]),
             tool_call: Some(HookToolCall {
                 name: "edit_file".into(),
@@ -1005,4 +1050,216 @@ fn structured_compact_detection_mid_turn_s3_s1_gate_and_partial_ownership() {
     assert_eq!(final_s.transcript_offset, 123);
     assert_eq!(final_s.last_conclusion_hash, "hash-conc");
     assert_eq!(final_s.conclusion_emit_count, 1);
+}
+
+#[test]
+fn subagent_edits_skip_zone3_metric_and_get_fallbacks_track_prefetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let cfg = Config::default();
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src/pay-core")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"repo\"\n").unwrap();
+    std::fs::write(repo.join("src/pay-core/Settle.rs"), "pub fn settle() {}\n").unwrap();
+    let root = repo.to_string_lossy().into_owned();
+
+    let ctx = resolve_workspace(&root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    rt.upsert_project(&ctx, now_ts()).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&ctx.vault_file)).unwrap();
+    let rec = op_record(
+        &pv,
+        &ctx.project_id,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "Payment rounding trap".into(),
+            summary: "Always round half-even in settle".into(),
+            search_aliases: "payment rounding settle".into(),
+            paths: vec!["src/pay-core/Settle.rs".into()],
+            importance: 4,
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let mem_id = rec.memory_id;
+
+    // Fill Zone 2 with hotter items in another module so pay-core sits in Zone 3
+    for i in 0..12 {
+        op_record(
+            &pv,
+            &ctx.project_id,
+            &root,
+            "main",
+            &RecordRequest {
+                scope: Scope::Project,
+                kind: MemoryKind::Convention,
+                title: format!("Hot convention {i}"),
+                summary: format!("Hot rule {i}"),
+                search_aliases: format!("hot rule {i}"),
+                paths: vec![format!("src/hot-{}/F{i}.rs", i % 4)],
+                importance: 5,
+                ..RecordRequest::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+    }
+
+    // 1. Subagent editing Zone-3 gotcha module writes WAL but records NO zone3_blind_edit
+    handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("sub-z3".into()),
+            parent_conversation_id: Some("parent-root".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            tool_call: Some(HookToolCall {
+                name: "edit_file".into(),
+                args: serde_json::json!({ "Path": repo.join("src/pay-core/Settle.rs").to_string_lossy() }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    let wal_cnt: i64 = pv
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM wal_events WHERE conversation_id = 'sub-z3' AND event_type = 'file_edit'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wal_cnt, 1, "subagent edit must still append WAL");
+    let sub_seen = rt
+        .get_session_seen(&conv_hash("sub-z3"))
+        .unwrap()
+        .expect("subagent session_seen row must exist after file_edit");
+    assert!(
+        sub_seen.has_file_edits,
+        "subagent edit must still mark session_seen.has_file_edits == true"
+    );
+    // 1b. Read-only subagent (no file edits) is skipped on run_command and Stop
+    let ro_cmd = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("sub-ro".into()),
+            parent_conversation_id: Some("parent-root".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            tool_call: Some(HookToolCall {
+                name: "run_command".into(),
+                args: serde_json::json!({ "CommandLine": "cargo test" }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(ro_cmd.outcome, "subagent_readonly_skip");
+    let ro_stop = handle_stop(
+        &HookPayload {
+            conversation_id: Some("sub-ro".into()),
+            parent_conversation_id: Some("parent-root".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            termination_reason: Some("NO_TOOL_CALL".into()),
+            fully_idle: Some(true),
+            continuation_active: Some(false),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(ro_stop.outcome, "subagent_readonly_skip");
+    assert!(
+        rt.get_session_seen(&conv_hash("sub-ro")).unwrap().is_none(),
+        "read-only subagent must not record session_seen row"
+    );
+    // 1c. Editing subagent's subsequent run_command is captured (not skipped) and second Zone-3 write stays excluded
+    let edit_cmd = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("sub-z3".into()),
+            parent_conversation_id: Some("parent-root".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            step_idx: Some(2),
+            tool_call: Some(HookToolCall {
+                name: "run_command".into(),
+                args: serde_json::json!({ "CommandLine": "cargo test" }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(edit_cmd.outcome, "pending_cmd_recorded");
+    handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("sub-z3".into()),
+            parent_conversation_id: Some("parent-root".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            tool_call: Some(HookToolCall {
+                name: "write_file".into(),
+                args: serde_json::json!({ "Path": repo.join("src/pay-core/Settle.rs").to_string_lossy() }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    if let Ok(Some(tel)) = ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db()) {
+        let blind: i64 = tel
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM tool_metrics WHERE metric_type = 'zone3_blind_edit'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blind, 0, "subagent edit must NOT record zone3_blind_edit");
+    }
+
+    // 2. PostToolUse MCP prefetch parity for ids (string), id, and memory_id
+    for (idx, args_json) in [
+        serde_json::json!({ "ids": mem_id, "workspace_path": root }),
+        serde_json::json!({ "id": mem_id, "workspace_path": root }),
+        serde_json::json!({ "memory_id": mem_id, "workspace_path": root }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cid = format!("c-get-fallback-{idx}");
+        let res = handle_post_tool_use(
+            &HookPayload {
+                conversation_id: Some(cid.clone()),
+                workspace_paths: Some(vec![root.clone()]),
+                tool_call: Some(HookToolCall {
+                    name: "call_mcp_tool".into(),
+                    args: serde_json::json!({
+                        "ServerName": "ag-memory_store",
+                        "ToolName": "get",
+                        "Arguments": args_json
+                    }),
+                }),
+                ..Default::default()
+            },
+            &layout,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(res.outcome, "mcp_prefetch_tracked");
+        let ch = conv_hash(&cid);
+        let qp = rt.get_session_seen(&ch).unwrap().unwrap().queried_paths;
+        assert!(
+            qp.iter().any(|k| k == "mod:pay-core")
+                && qp.iter().any(|k| k == "src/pay-core/Settle.rs"),
+            "expected expanded prefetch keys for case {idx}, got {qp:?}"
+        );
+    }
 }
