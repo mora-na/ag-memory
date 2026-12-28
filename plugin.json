@@ -1,12 +1,12 @@
 {
   "name": "ag-memory",
-  "displayName": "Project & Temporal Memory (Rust v9.0 SQLite + MCP)",
-  "version": "9.0.0",
+  "displayName": "Project & Temporal Memory (Rust v10.0 SQLite + MCP)",
+  "version": "10.0.0",
   "logo": "assets/logo.svg",
   "author": "mora-na",
   "homepage": "https://github.com/mora-na/ag-memory",
   "repository": "https://github.com/mora-na/ag-memory",
-  "description": "Zero-ML, zero-network single native Rust binary providing dual-scope (project + global) canonical memory backed by 3-plane STRICT SQLite WAL/FTS5 v9, multi-language lexical code anchors, Map+Pull 3-Zone SessionStart index with zero-search PreInvocation, quality & scope admission gates, atomic CAS reconcile-on-write, P4 TTL freshness, and P11 conservative cold archival.",
+  "description": "Zero-ML, zero-network single native Rust binary providing dual-scope (project + global) canonical memory backed by 3-plane STRICT SQLite WAL/FTS5 v10, multi-language lexical + PathExists code anchors, Map+Pull 3-Zone SessionStart index with zero-search PreInvocation, priority-tiered run-keyed Dreaming convergence with independent governance cooldown, quality & scope admission gates, atomic CAS reconcile-on-write, P4 TTL freshness, and P11 conservative cold archival.",
   "suggestedPrompts": [
     "Search project memory for architectural decisions and pitfalls in this module",
     "Inspect project memory health, anchor drift queue, quality gates, and blind-edit metrics",

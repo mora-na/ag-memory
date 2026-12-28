@@ -902,7 +902,7 @@ fn migrate_v8_to_v9_12_step_safe_preserves_data_and_drops_legacy() {
     )
     .unwrap();
 
-    let rep = ag_mem_store::migrate_with_pre_backup_v8_to_v9(&layout).unwrap();
+    let rep = ag_mem_store::migrate_with_pre_backup(&layout).unwrap();
     assert!(rep.backup_dir.is_some());
     assert!(std::path::Path::new(rep.backup_dir.as_ref().unwrap()).join("telemetry.db").exists());
     assert!(rep.config_compacted);

@@ -12,7 +12,10 @@ pub use target::{
     check_alias_warnings, clean_paths, merge_alias_strings, resolve_target,
     resolve_target_with_mode, validate_no_secrets,
 };
-pub use update::{op_archive, op_feedback, op_propose_pin, op_restore, op_update, op_verify};
+pub use update::{
+    op_archive, op_feedback, op_propose_pin, op_restore, op_update, op_verify,
+    op_verify_or_reanchor_in_tx, VerifyReanchorOutcome,
+};
 pub use write::{op_record, op_record_with_options, seed_aliases_if_sparse};
 
 use ag_mem_types::{AppError, ErrorCode, MemoryKind, MemoryOrigin, MemoryStatus, Scope};

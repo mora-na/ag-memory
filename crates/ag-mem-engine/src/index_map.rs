@@ -29,7 +29,8 @@ pub struct RenderedIndexMap {
     pub project_active_count: usize,
     pub global_active_count: usize,
     pub conflict_count: usize,
-    pub drifted_count: usize,
+    pub actionable_drifted_count: usize,
+    pub file_modified_count: usize,
     pub pin_proposal_count: usize,
 }
 
@@ -206,10 +207,23 @@ pub fn render_index_map(
     let project_active_count = proj_active.len();
     let global_active_count = global_active.len();
     let conflict_count = proj_conflicts.len();
-    let drifted_count = proj_active
+    let actionable_drifted_count = proj_active
         .iter()
         .chain(global_active.iter())
-        .filter(|m| m.state.drift_status != DriftStatus::Ok)
+        .filter(|m| {
+            matches!(
+                m.state.drift_status,
+                DriftStatus::PathMissing
+                    | DriftStatus::SymbolMissing
+                    | DriftStatus::SymbolModified
+                    | DriftStatus::UnverifiedTtl
+            )
+        })
+        .count();
+    let file_modified_count = proj_active
+        .iter()
+        .chain(global_active.iter())
+        .filter(|m| m.state.drift_status == DriftStatus::FileModified)
         .count();
     let pin_proposal_count = proj_active
         .iter()
@@ -427,7 +441,8 @@ pub fn render_index_map(
         project_active_count,
         global_active_count,
         conflict_count,
-        drifted_count,
+        actionable_drifted_count,
+        file_modified_count,
         pin_proposal_count,
     })
 }

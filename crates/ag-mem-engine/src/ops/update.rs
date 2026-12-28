@@ -1,7 +1,8 @@
 use super::target::{clean_paths, merge_alias_strings, validate_no_secrets};
 use super::UpdatePatch;
 use ag_mem_store::{
-    build_memory_anchors, map_sqlite_err, verify_memory_anchors, VaultStore,
+    build_memory_anchors, map_sqlite_err, resolve_contained_path, verify_memory_anchors,
+    VaultStore,
 };
 use ag_mem_text::{assign_module_scopes, clip_utf8_safe, scrub_text};
 use ag_mem_types::{
@@ -9,6 +10,223 @@ use ag_mem_types::{
     MemoryStatus, Scope,
 };
 use rusqlite::{params, OptionalExtension};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct VerifyReanchorOutcome {
+    pub memory: MemoryFull,
+    pub prev_drift_status: DriftStatus,
+    pub reanchored: bool,
+}
+
+fn is_root_readable(root_path: &str) -> bool {
+    if root_path.is_empty() {
+        return false;
+    }
+    let p = Path::new(root_path);
+    p.is_dir() && std::fs::read_dir(p).is_ok()
+}
+
+/// Core strict anchor verification & re-anchoring inside an active Vault transaction.
+/// Refuses unreadable `root_path`, `PathMissing`, `SymbolMissing`, `!built.missing_paths.is_empty()`,
+/// or non-empty `paths` producing empty `built.anchors` (ZERO blind wash!).
+/// Recomputes and double-verifies anchors ONLY when live status is `SymbolModified`/`FileModified`
+/// (or when anchored paths have no stored anchors yet).
+fn verify_and_reanchor_anchors_in_tx(
+    vault: &VaultStore,
+    existing: &MemoryFull,
+    root_path: &str,
+    now: i64,
+) -> AppResult<bool> {
+    let memory_id = &existing.memory.id;
+    if existing.memory.scope == Scope::Global || existing.memory.paths.is_empty() {
+        vault
+            .conn()
+            .execute(
+                "UPDATE memory_state
+                 SET drift_status = 'ok', drifted_since = 0, verified_at = ?1, last_checked_at = ?1
+                 WHERE memory_id = ?2",
+                params![now, memory_id],
+            )
+            .map_err(|e| map_sqlite_err("verify_reanchor_anchorless", e))?;
+        return Ok(false);
+    }
+
+    if !is_root_readable(root_path) {
+        return Err(AppError::invalid(format!(
+            "refusing verify/reanchor for {memory_id}: workspace root '{root_path}' is unreadable"
+        )));
+    }
+
+    // Ensure every declared path exists inside root and is not a symlink
+    let root = Path::new(root_path);
+    for rel in &existing.memory.paths {
+        let Some(full) = resolve_contained_path(root, rel) else {
+            return Err(AppError::invalid(format!(
+                "refusing verify/reanchor for {memory_id}: path outside workspace '{rel}'"
+            )));
+        };
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if !meta.file_type().is_symlink() => {}
+            _ => {
+                return Err(AppError::invalid(format!(
+                    "refusing verify/reanchor for {memory_id}: path missing or symlink '{rel}'"
+                )));
+            }
+        }
+    }
+
+    let anchors = vault.list_memory_anchors(memory_id)?;
+    let mut reanchored = false;
+
+    if !anchors.is_empty() {
+        let vrep = verify_memory_anchors(root_path, &anchors);
+        match vrep.drift_status {
+            DriftStatus::PathMissing | DriftStatus::SymbolMissing => {
+                return Err(AppError::invalid(format!(
+                    "refusing verify/reanchor for {memory_id}: live anchor check reports '{}' ({})",
+                    vrep.drift_status.as_str(),
+                    vrep.details.join("; ")
+                )));
+            }
+            DriftStatus::SymbolModified | DriftStatus::FileModified => {
+                let built = build_memory_anchors(
+                    memory_id,
+                    root_path,
+                    &existing.memory.paths,
+                    &existing.memory.symbols,
+                );
+                if !built.missing_paths.is_empty() || built.anchors.is_empty() {
+                    return Err(AppError::invalid(format!(
+                        "refusing reanchor for {memory_id}: missing_paths={:?}, built_anchors={}",
+                        built.missing_paths,
+                        built.anchors.len()
+                    )));
+                }
+                let vrep2 = verify_memory_anchors(root_path, &built.anchors);
+                if vrep2.drift_status != DriftStatus::Ok {
+                    return Err(AppError::invalid(format!(
+                        "refusing reanchor for {memory_id}: secondary anchor check returned '{}' ({})",
+                        vrep2.drift_status.as_str(),
+                        vrep2.details.join("; ")
+                    )));
+                }
+                vault.replace_memory_anchors(memory_id, &built.anchors)?;
+                reanchored = true;
+            }
+            DriftStatus::Ok | DriftStatus::UnverifiedTtl => {}
+        }
+    } else {
+        let built = build_memory_anchors(
+            memory_id,
+            root_path,
+            &existing.memory.paths,
+            &existing.memory.symbols,
+        );
+        if !built.missing_paths.is_empty() || built.anchors.is_empty() {
+            return Err(AppError::invalid(format!(
+                "refusing verify/reanchor for {memory_id}: missing_paths={:?}, built_anchors={}",
+                built.missing_paths,
+                built.anchors.len()
+            )));
+        }
+        let vrep2 = verify_memory_anchors(root_path, &built.anchors);
+        if vrep2.drift_status != DriftStatus::Ok {
+            return Err(AppError::invalid(format!(
+                "refusing verify/reanchor for {memory_id}: secondary anchor check returned '{}' ({})",
+                vrep2.drift_status.as_str(),
+                vrep2.details.join("; ")
+            )));
+        }
+        vault.replace_memory_anchors(memory_id, &built.anchors)?;
+        reanchored = true;
+    }
+
+    vault
+        .conn()
+        .execute(
+            "UPDATE memory_state
+             SET drift_status = 'ok', drifted_since = 0, verified_at = ?1, last_checked_at = ?1
+             WHERE memory_id = ?2",
+            params![now, memory_id],
+        )
+        .map_err(|e| map_sqlite_err("verify_reanchor_state_ok", e))?;
+    Ok(reanchored)
+}
+
+/// Unified transactional verification / re-anchoring entrypoint shared by:
+/// - CLI `ag-memory verify`
+/// - MCP `mutate(update, verify_ok=true)`
+/// - MCP/CLI `resolve_conflict(DRIFT-M-*, dismiss)`
+/// - Dreaming `commit_dream(verifications=[...])`
+///
+/// Enforces ownership, pinned immutability, optional CAS `expected_revision`, zero blind wash,
+/// `revision += 1`, and `bump_index_epoch(false)`.
+pub fn op_verify_or_reanchor_in_tx(
+    vault: &VaultStore,
+    project_id: &str,
+    root_path: &str,
+    memory_id: &str,
+    expected_revision: Option<i64>,
+    now: i64,
+) -> AppResult<VerifyReanchorOutcome> {
+    let existing = load_owned_memory(vault, project_id, memory_id)?;
+    if existing.memory.pinned && !ag_mem_store::is_pin_admin_active() {
+        return Err(AppError::coded(
+            ErrorCode::PinnedImmutable,
+            format!("cannot verify/reanchor pinned memory {memory_id} outside human CLI"),
+        ));
+    }
+    if existing.memory.status != MemoryStatus::Active {
+        return Err(AppError::invalid(format!(
+            "only active memories can be verified; '{memory_id}' is '{}'",
+            existing.memory.status.as_str()
+        )));
+    }
+    if let Some(exp_rev) = expected_revision {
+        if existing.memory.revision != exp_rev {
+            return Err(AppError::coded(
+                ErrorCode::ConflictRevisionMismatch,
+                format!(
+                    "revision mismatch for {memory_id}: expected {exp_rev}, actual {}",
+                    existing.memory.revision
+                ),
+            ));
+        }
+    }
+
+    let prev_drift_status = existing.state.drift_status;
+    let reanchored = verify_and_reanchor_anchors_in_tx(vault, &existing, root_path, now)?;
+
+    let updated_rows = if let Some(exp_rev) = expected_revision {
+        vault.conn().execute(
+            "UPDATE memories SET revision = revision + 1, updated_at = ?1 WHERE id = ?2 AND revision = ?3",
+            params![now, memory_id, exp_rev],
+        )
+    } else {
+        vault.conn().execute(
+            "UPDATE memories SET revision = revision + 1, updated_at = ?1 WHERE id = ?2",
+            params![now, memory_id],
+        )
+    }
+    .map_err(|e| map_sqlite_err("op_verify_bump_rev", e))?;
+    if updated_rows == 0 {
+        return Err(AppError::coded(
+            ErrorCode::ConflictRevisionMismatch,
+            format!("CAS revision mismatch during verify/reanchor for {memory_id}"),
+        ));
+    }
+
+    vault.bump_index_epoch(false)?;
+    let memory = vault.get_memory(memory_id)?.ok_or_else(|| {
+        AppError::coded(ErrorCode::IndexIntegrityError, "verified memory vanished")
+    })?;
+    Ok(VerifyReanchorOutcome {
+        memory,
+        prev_drift_status,
+        reanchored,
+    })
+}
 
 pub(super) fn load_owned_memory(
     vault: &VaultStore,
@@ -226,71 +444,77 @@ pub(super) fn op_update_in_tx(
     }
 
     // Live anchor check — NEVER blindly wash drift to ok!
-    if patch.verify_ok || patch.paths.is_some() || patch.symbols.is_some() {
-        if existing.memory.scope == Scope::Project && !new_paths.is_empty() && !root_path.is_empty()
-        {
-            if patch.paths.is_some() || patch.symbols.is_some() {
+    if patch.paths.is_some() || patch.symbols.is_some() {
+        if existing.memory.scope == Scope::Project && !new_paths.is_empty() {
+            if !is_root_readable(root_path) {
+                if patch.verify_ok {
+                    return Err(AppError::invalid(format!(
+                        "refusing verify_ok for {memory_id}: workspace root '{root_path}' is unreadable"
+                    )));
+                }
+            } else {
                 let built = build_memory_anchors(memory_id, root_path, &new_paths, &new_syms);
+                let live_status = if !built.missing_paths.is_empty() || built.anchors.is_empty() {
+                    DriftStatus::PathMissing
+                } else {
+                    verify_memory_anchors(root_path, &built.anchors).drift_status
+                };
+                if patch.verify_ok && live_status != DriftStatus::Ok {
+                    return Err(AppError::invalid(format!(
+                        "refusing verify_ok for {memory_id}: updated paths/symbols report '{}' (missing_paths={:?})",
+                        live_status.as_str(),
+                        built.missing_paths
+                    )));
+                }
                 vault.replace_memory_anchors(memory_id, &built.anchors)?;
-                let report = verify_memory_anchors(root_path, &built.anchors);
-                let drifted_since = if report.drift_status == DriftStatus::Ok {
+                let drifted_since = if live_status == DriftStatus::Ok {
                     0
                 } else if existing.state.drifted_since > 0 {
                     existing.state.drifted_since
                 } else {
                     now
                 };
+                if live_status == DriftStatus::Ok {
+                    vault
+                        .conn()
+                        .execute(
+                            "UPDATE memory_state
+                             SET drift_status = 'ok', drifted_since = 0, verified_at = ?1, last_checked_at = ?1
+                             WHERE memory_id = ?2",
+                            params![now, memory_id],
+                        )
+                        .map_err(|e| map_sqlite_err("op_update_state_rebuilt_ok", e))?;
+                } else {
+                    vault
+                        .conn()
+                        .execute(
+                            "UPDATE memory_state
+                             SET drift_status = ?1, drifted_since = ?2, last_checked_at = ?3
+                             WHERE memory_id = ?4",
+                            params![live_status.as_str(), drifted_since, now, memory_id],
+                        )
+                        .map_err(|e| map_sqlite_err("op_update_state_rebuilt_drift", e))?;
+                }
+            }
+        } else {
+            if patch.paths.is_some() && new_paths.is_empty() {
+                vault.replace_memory_anchors(memory_id, &[])?;
+            }
+            if patch.verify_ok {
                 vault
                     .conn()
                     .execute(
-                        "UPDATE memory_state
-                         SET drift_status = ?1, drifted_since = ?2, verified_at = ?3
-                         WHERE memory_id = ?4",
-                        params![report.drift_status.as_str(), drifted_since, now, memory_id],
+                        "UPDATE memory_state SET drift_status = 'ok', drifted_since = 0, verified_at = ?1, last_checked_at = ?1 WHERE memory_id = ?2",
+                        params![now, memory_id],
                     )
-                    .map_err(|e| map_sqlite_err("op_update_state_rebuilt", e))?;
-            } else {
-                // verify_ok=true without changing paths/symbols: check existing anchors live!
-                let anchors = vault.list_memory_anchors(memory_id)?;
-                if anchors.is_empty() {
-                    let built = build_memory_anchors(memory_id, root_path, &new_paths, &new_syms);
-                    vault.replace_memory_anchors(memory_id, &built.anchors)?;
-                    let report = verify_memory_anchors(root_path, &built.anchors);
-                    let drifted_since = if report.drift_status == DriftStatus::Ok { 0 } else { now };
-                    vault.conn().execute(
-                        "UPDATE memory_state SET drift_status = ?1, drifted_since = ?2, verified_at = ?3 WHERE memory_id = ?4",
-                        params![report.drift_status.as_str(), drifted_since, now, memory_id],
-                    ).map_err(|e| map_sqlite_err("op_update_state_verify_new", e))?;
-                } else {
-                    let report = verify_memory_anchors(root_path, &anchors);
-                    if report.drift_status != DriftStatus::Ok {
-                        let drifted_since = if existing.state.drifted_since > 0 {
-                            existing.state.drifted_since
-                        } else {
-                            now
-                        };
-                        vault.conn().execute(
-                            "UPDATE memory_state SET drift_status = ?1, drifted_since = ?2, verified_at = ?3 WHERE memory_id = ?4",
-                            params![report.drift_status.as_str(), drifted_since, now, memory_id],
-                        ).map_err(|e| map_sqlite_err("op_update_state_verify_fail", e))?;
-                    } else {
-                        vault.conn().execute(
-                            "UPDATE memory_state SET drift_status = 'ok', drifted_since = 0, verified_at = ?1 WHERE memory_id = ?2",
-                            params![now, memory_id],
-                        ).map_err(|e| map_sqlite_err("op_update_state_verify_ok", e))?;
-                    }
-                }
+                    .map_err(|e| map_sqlite_err("op_update_state_global_ok", e))?;
             }
-        } else if patch.verify_ok {
-            // Global or pathless memory: explicit verification clears unverified_ttl
-            vault
-                .conn()
-                .execute(
-                    "UPDATE memory_state SET drift_status = 'ok', drifted_since = 0, verified_at = ?1 WHERE memory_id = ?2",
-                    params![now, memory_id],
-                )
-                .map_err(|e| map_sqlite_err("op_update_state_global_ok", e))?;
         }
+    } else if patch.verify_ok {
+        let refreshed = vault.get_memory(memory_id)?.ok_or_else(|| {
+            AppError::coded(ErrorCode::IndexIntegrityError, "updated memory vanished")
+        })?;
+        verify_and_reanchor_anchors_in_tx(vault, &refreshed, root_path, now)?;
     }
 
     if existing.memory.status == MemoryStatus::Active {
@@ -328,61 +552,17 @@ pub fn op_update(
     })
 }
 
-/// Verify a memory's anchors (or refresh `verified_at` for global/anchorless memories) without
-/// blindly washing broken anchors to `ok`.
+/// Verify a memory's anchors (or refresh `verified_at` for global/anchorless memories)
+/// using the unified strict `op_verify_or_reanchor_in_tx` path (zero blind wash).
 pub fn op_verify(
     vault: &VaultStore,
     project_id: &str,
     root_path: &str,
     memory_id: &str,
 ) -> AppResult<MemoryFull> {
+    let now = now_ts();
     vault.with_write_tx("op_verify", |v| {
-        let existing = load_owned_memory(v, project_id, memory_id)?;
-        let now = now_ts();
-        let (new_status, new_since) = if existing.memory.scope == Scope::Project
-            && !existing.memory.paths.is_empty()
-            && !root_path.is_empty()
-        {
-            let anchors = v.list_memory_anchors(memory_id)?;
-            let eff_anchors = if anchors.is_empty() {
-                let b = build_memory_anchors(
-                    memory_id,
-                    root_path,
-                    &existing.memory.paths,
-                    &existing.memory.symbols,
-                );
-                v.replace_memory_anchors(memory_id, &b.anchors)?;
-                b.anchors
-            } else {
-                anchors
-            };
-            let report = verify_memory_anchors(root_path, &eff_anchors);
-            let since = if report.drift_status == DriftStatus::Ok {
-                0
-            } else if existing.state.drifted_since > 0 {
-                existing.state.drifted_since
-            } else {
-                now
-            };
-            (report.drift_status, since)
-        } else {
-            (DriftStatus::Ok, 0)
-        };
-
-        v.conn()
-            .execute(
-                "UPDATE memory_state
-                 SET drift_status = ?1, drifted_since = ?2, verified_at = ?3
-                 WHERE memory_id = ?4",
-                params![new_status.as_str(), new_since, now, memory_id],
-            )
-            .map_err(|e| map_sqlite_err("op_verify_state", e))?;
-        if existing.memory.status == MemoryStatus::Active {
-            v.bump_index_epoch(false)?;
-        }
-        v.get_memory(memory_id)?.ok_or_else(|| {
-            AppError::coded(ErrorCode::IndexIntegrityError, "verified memory vanished")
-        })
+        Ok(op_verify_or_reanchor_in_tx(v, project_id, root_path, memory_id, None, now)?.memory)
     })
 }
 
@@ -416,31 +596,50 @@ pub fn op_restore(
 
         let (drift_status, drifted_since) = if existing.memory.scope == Scope::Project
             && !existing.memory.paths.is_empty()
-            && !root_path.is_empty()
         {
-            let built = build_memory_anchors(
-                memory_id,
-                root_path,
-                &existing.memory.paths,
-                &existing.memory.symbols,
-            );
-            v.replace_memory_anchors(memory_id, &built.anchors)?;
-            let rep = verify_memory_anchors(root_path, &built.anchors);
-            (
-                rep.drift_status,
-                if rep.drift_status == DriftStatus::Ok { 0 } else { now },
-            )
+            if !is_root_readable(root_path) {
+                (
+                    existing.state.drift_status,
+                    existing.state.drifted_since,
+                )
+            } else {
+                let built = build_memory_anchors(
+                    memory_id,
+                    root_path,
+                    &existing.memory.paths,
+                    &existing.memory.symbols,
+                );
+                v.replace_memory_anchors(memory_id, &built.anchors)?;
+                let ds = if !built.missing_paths.is_empty() || built.anchors.is_empty() {
+                    DriftStatus::PathMissing
+                } else {
+                    verify_memory_anchors(root_path, &built.anchors).drift_status
+                };
+                (ds, if ds == DriftStatus::Ok { 0 } else { now })
+            }
         } else {
             (DriftStatus::Ok, 0)
+        };
+
+        let new_verified_at = if drift_status == DriftStatus::Ok {
+            now
+        } else {
+            existing.state.verified_at
         };
 
         v.conn()
             .execute(
                 "UPDATE memory_state
-                 SET drift_status = ?1, drifted_since = ?2, verified_at = ?3,
+                 SET drift_status = ?1, drifted_since = ?2, verified_at = ?3, last_checked_at = ?4,
                      cold_archived_at = 0, cold_archive_reason = ''
-                 WHERE memory_id = ?4",
-                params![drift_status.as_str(), drifted_since, now, memory_id],
+                 WHERE memory_id = ?5",
+                params![
+                    drift_status.as_str(),
+                    drifted_since,
+                    new_verified_at,
+                    now,
+                    memory_id
+                ],
             )
             .map_err(|e| map_sqlite_err("op_restore_state", e))?;
 

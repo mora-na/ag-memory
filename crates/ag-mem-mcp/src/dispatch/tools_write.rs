@@ -1,9 +1,10 @@
 use super::{check_project_allowed, find_vault_for_lease, json_str_vec, McpContext};
 use ag_mem_engine::{
-    gc_commit_batch, gc_prepare_batch, gc_prune_all, gc_release_lease, gc_renew_lease, op_archive,
-    op_feedback, op_propose_pin, op_record, op_resolve_conflict, op_restore, op_update,
-    pick_due_project_for_gc, read_code_slice, resolve_target, run_tier0_sweep, AliasPatch,
-    CommitUpsertItem, LowRiskMerge, PreparedBatch, RecordRequest, ResolutionFields, UpdatePatch,
+    gc_commit_batch_with_opts, gc_prepare_batch_with_run_id, gc_prune_all, gc_release_lease,
+    gc_renew_lease, op_archive, op_feedback, op_propose_pin, op_record, op_resolve_conflict,
+    op_restore, op_update, pick_ready_project_for_dream, read_code_slice, resolve_target,
+    run_tier0_sweep, AliasPatch, CommitUpsertItem, LowRiskMerge, PreparedBatch, RecordRequest,
+    ResolutionFields, UpdatePatch, VerificationItem,
 };
 use ag_mem_store::{normalize_scope_branch, OpenProfile, RuntimeStore, VaultStore};
 use ag_mem_types::{
@@ -291,10 +292,6 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                     .map(|c| c.default_branch.as_str())
                     .unwrap_or("main")
             };
-            let mark_complete = args
-                .get("mark_gc_complete")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
             let rt_opt = if res_sc == Scope::Global {
                 None
@@ -312,7 +309,6 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 def_br,
                 cfg,
                 cfg.drift.gc_sweep_deadline_sec * 1000,
-                mark_complete,
             )?;
             Ok(serde_json::to_value(rep)?)
         }
@@ -332,6 +328,11 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(cfg.gc.batch_limit as u64) as usize;
+            let dispatch_run_id = args
+                .get("dispatch_run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let (pid, slug, root_path, vp) = if ws.is_some() || pid_arg.is_some() {
                 let (_, wctx, vp, pid) =
                     resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
@@ -344,7 +345,7 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 (pid, slug, rp, vp)
             } else {
                 let Some(picked) =
-                    pick_due_project_for_gc(&ctx.layout, cfg, now_ts(), false, &ctx.policy)?
+                    pick_ready_project_for_dream(&ctx.layout, cfg, now_ts(), &ctx.policy)?
                 else {
                     return Ok(serde_json::to_value(PreparedBatch::empty("", "", "", 0))?);
                 };
@@ -355,7 +356,19 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 return Ok(serde_json::to_value(PreparedBatch::empty(&pid, &slug, &root_path, 0))?);
             }
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
-            let batch = gc_prepare_batch(&vault, &pid, &slug, &root_path, model_tier, limit, cfg)?;
+            let rt =
+                RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
+            let batch = gc_prepare_batch_with_run_id(
+                &vault,
+                Some(&rt),
+                &pid,
+                &slug,
+                &root_path,
+                model_tier,
+                limit,
+                dispatch_run_id,
+                cfg,
+            )?;
             Ok(serde_json::to_value(batch)?)
         }
         "read_code_slice" => {
@@ -428,6 +441,14 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
                 _ => Vec::new(),
             };
+            let verifications: Vec<VerificationItem> = match args.get("verifications") {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
+                _ => Vec::new(),
+            };
+            let final_batch = args
+                .get("final_batch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let (vp, proj_opt) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
             let root_path = proj_opt
                 .as_ref()
@@ -444,7 +465,7 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
             let rt =
                 RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
-            let res = gc_commit_batch(
+            let res = gc_commit_batch_with_opts(
                 &vault,
                 Some(&rt),
                 lid,
@@ -454,6 +475,8 @@ pub(super) fn tool_gc_ops(ctx: &McpContext, args: &Value, cfg: &Config) -> AppRe
                 &archive_ids,
                 &alias_patches,
                 &low_risk_merges,
+                &verifications,
+                final_batch,
                 cfg,
             )?;
             if let Some(rej) = res.get("rejected_items").and_then(Value::as_array) {

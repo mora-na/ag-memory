@@ -11,12 +11,12 @@ pub mod telemetry;
 pub mod vault;
 
 pub use backup_v2::{
-    create_backup_v2, create_backup_v2_with_opts, migrate_with_pre_backup_v8_to_v9, BackupV2Report,
-    MigrationV9Report,
+    create_backup_v2, create_backup_v2_with_opts, migrate_with_pre_backup, BackupV2Report,
+    MigrationReport,
 };
 pub use code_anchor::{
     build_memory_anchors, token_fingerprint, verify_memory_anchors, AnchorVerifyReport,
-    BuiltAnchors, MAX_ANCHOR_FILE_BYTES,
+    BuiltAnchors, ModifiedAnchorInfo, MAX_ANCHOR_FILE_BYTES,
 };
 pub use config_store::ConfigStore;
 pub use fs_sec::{
@@ -41,8 +41,9 @@ pub use proc_info::{
 };
 pub use runtime::{CoordLeaseGuard, GcStateRecord, RuntimeStore};
 pub use schema::{
-    check_runtime_session_seen_columns, ensure_runtime_session_seen_columns, migrate_all_v8_to_v9,
-    migrate_runtime_v8_to_v9, migrate_telemetry_v8_to_v9, migrate_vault_v8_to_v9, OpenProfile,
+    migrate_all_to_v10, migrate_runtime_v8_to_v9, migrate_runtime_v9_to_v10,
+    migrate_telemetry_v8_to_v9, migrate_telemetry_v9_to_v10, migrate_vault_v8_to_v9,
+    migrate_vault_v9_to_v10, OpenProfile,
 };
 pub use telemetry::{TelemetryStore, TelemetryWriter};
 pub use vault::{

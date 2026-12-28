@@ -2,7 +2,21 @@ use ag_mem_engine::{op_record, RecordRequest};
 use ag_mem_store::{is_pin_admin_active, is_qualified_project_dir, move_to_trash, RuntimeStore, VaultStore};
 use ag_mem_types::{AppError, AppResult, Config, DataLayout, ErrorCode, MemoryStatus};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Move a SQLite database file together with its `-wal` and `-shm` sidecar files to Trash.
+pub fn trash_sqlite_db(db_path: &Path) -> AppResult<Vec<String>> {
+    let mut trashed = Vec::new();
+    let base = db_path.to_string_lossy().to_string();
+    for suffix in ["", "-wal", "-shm"] {
+        let p = PathBuf::from(format!("{base}{suffix}"));
+        if std::fs::symlink_metadata(&p).is_ok() {
+            let moved = move_to_trash(&p)?;
+            trashed.push(moved.display().to_string());
+        }
+    }
+    Ok(trashed)
+}
 
 /// Merge memories from `src_project_id` vault into `dst_project_id` vault in topological order,
 /// refusing to silently drop pinned memories and aborting trash/unregister if any row fails.
@@ -171,13 +185,14 @@ pub fn cmd_project_merge(
     drop(src_v);
 
     let aborted_trash = !failed.is_empty() || pending_wal > 0;
-    let trashed = if !aborted_trash && src_vp.exists() {
-        let p = Some(move_to_trash(&src_vp)?.display().to_string());
+    let trashed_files = if !aborted_trash && src_vp.exists() {
+        let moved = trash_sqlite_db(&src_vp)?;
         rt.delete_project(src_id)?;
-        p
+        moved
     } else {
-        None
+        Vec::new()
     };
+    let trashed = trashed_files.first().cloned();
 
     Ok(serde_json::json!({
         "src_project_id": src_id,
@@ -189,6 +204,7 @@ pub fn cmd_project_merge(
         "pending_wal_left": pending_wal,
         "aborted_trash": aborted_trash,
         "trashed_src_vault": trashed,
+        "trashed_files": trashed_files,
     }))
 }
 
@@ -217,17 +233,15 @@ pub fn cmd_project_prune_unqualified(
             }));
             continue;
         }
-        let trashed = if vp.exists() {
-            Some(move_to_trash(&vp)?.display().to_string())
-        } else {
-            None
-        };
+        let trashed_files = trash_sqlite_db(&vp)?;
+        let trashed = trashed_files.first().cloned();
         rt.delete_project(&p.project_id)?;
         pruned.push(serde_json::json!({
             "project_id": p.project_id,
             "slug": p.slug,
             "root_path": p.root_path,
             "trashed_vault": trashed,
+            "trashed_files": trashed_files,
         }));
     }
     Ok(serde_json::json!({

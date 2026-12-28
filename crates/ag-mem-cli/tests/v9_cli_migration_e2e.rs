@@ -145,17 +145,17 @@ min_score = 0.45
     assert_eq!(inst["migration"]["migrated"], true);
     assert_eq!(inst["migration"]["config_compacted"], true);
 
-    let bdir_str = inst["migration"]["pre_v9_backup"]
+    let bdir_str = inst["migration"]["pre_v10_backup"]
         .as_str()
-        .expect("expected pre_v9_backup path");
+        .expect("expected pre_v10_backup path");
     let bdir = std::path::Path::new(bdir_str);
-    assert!(bdir.join("runtime.db").exists(), "pre-v9 backup must include runtime.db");
-    assert!(bdir.join("telemetry.db").exists(), "pre-v9 backup must include telemetry.db");
-    assert!(bdir.join("config.toml").exists(), "pre-v9 backup must include config.toml");
+    assert!(bdir.join("runtime.db").exists(), "pre-v10 backup must include runtime.db");
+    assert!(bdir.join("telemetry.db").exists(), "pre-v10 backup must include telemetry.db");
+    assert!(bdir.join("config.toml").exists(), "pre-v10 backup must include config.toml");
     assert!(bdir.join("vaults/__global__.db").exists());
     assert!(bdir.join("backup_meta.json").exists());
 
-    // Live DBs must be Schema v9
+    // Live DBs must be Schema v10
     let rt2 = RuntimeStore::open_ro(&layout.runtime_db()).unwrap().unwrap();
     let rt_ver: String = rt2
         .conn()
@@ -178,9 +178,9 @@ min_score = 0.45
         .unwrap();
     assert_eq!(tel_ver, SCHEMA_VERSION.to_string());
 
-    // Config compacted to sparse v3: removed v8 keys pruned, user override preserved
+    // Config compacted to sparse v4: removed v8/v9 keys pruned, user override preserved
     let cfg_raw = std::fs::read_to_string(layout.config_path()).unwrap();
-    assert!(cfg_raw.contains("config_version = 3"), "cfg:\n{cfg_raw}");
+    assert!(cfg_raw.contains("config_version = 4"), "cfg:\n{cfg_raw}");
     assert!(cfg_raw.contains("sidecar_read_only_paths"), "cfg:\n{cfg_raw}");
     assert!(!cfg_raw.contains("optimizer"), "legacy optimizer must be pruned:\n{cfg_raw}");
     assert!(!cfg_raw.contains("min_score"), "legacy min_score must be pruned:\n{cfg_raw}");
@@ -199,7 +199,7 @@ min_score = 0.45
             sidecar_dir.to_str().unwrap(),
         ],
     );
-    assert_eq!(doc["ok"], true, "doctor failed after v8->v9 upgrade: {doc}");
+    assert_eq!(doc["ok"], true, "doctor failed after v8->v10 upgrade: {doc}");
     assert_eq!(doc["schema_version"], SCHEMA_VERSION);
 
     // Memory survived migration intact
@@ -785,16 +785,16 @@ fn ac18_ac20_unarchive_vs_restore_and_gitleaks_scans_cold_archived() {
     let dry = run_json(&data_dir, &["restore", bdir.to_str().unwrap(), "--dry-run"]);
     assert_eq!(dry["dry_run"], true);
 
-    // Sparse v3 config set / show --effective / unset / reset
-    let _ = run_json(&data_dir, &["config", "set", "drift.auto_archive_days", "45"]);
+    // Sparse v4 config set / show --effective / unset / reset
+    let _ = run_json(&data_dir, &["config", "set", "drift.stale_drift_task_days", "45"]);
     let show = run_json(&data_dir, &["config", "show", "--effective", "--workspace", ws]);
     assert_eq!(show["config_version"], CONFIG_VERSION);
-    let unset = run_json(&data_dir, &["config", "unset", "drift.auto_archive_days"]);
+    let unset = run_json(&data_dir, &["config", "unset", "drift.stale_drift_task_days"]);
     assert_eq!(unset["removed"], true);
     let reset = run_json(&data_dir, &["config", "reset"]);
     assert_eq!(reset["config_version"], CONFIG_VERSION);
     let reset_raw = std::fs::read_to_string(data_dir.join("config.toml")).unwrap();
-    assert_eq!(reset_raw, "config_version = 3\n");
+    assert_eq!(reset_raw, "config_version = 4\n");
 
     // Diagnose, gc-now --dry-run, gc-gate --trigger=manual
     let diag = run_json(&data_dir, &["diagnose", "--workspace", ws, "--days", "7"]);
@@ -1022,21 +1022,14 @@ fn doctor_repairs_orphan_wal_pid_legacy_compact_cur_and_template_drift() {
         .unwrap();
     assert!(inst.status.success(), "{}", String::from_utf8_lossy(&inst.stderr));
 
-    // Inject (1) orphan wal_events.project_id, (2) legacy compact_cur:* + stale needs_index_reinject, (3) prompt drift
+    // Inject (1) orphan wal_events.project_id, (2) orphan -wal/-shm sidecar files, (3) prompt drift
     let layout = DataLayout::new(data_dir.clone());
     let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
     let proj = rt.list_projects().unwrap().into_iter().next().unwrap();
     let vp = layout.vaults_dir().join(&proj.vault_file);
-    rt.conn()
-        .execute(
-            "INSERT INTO runtime_meta(key, value) VALUES ('compact_cur:deadbeef', '1:2')",
-            [],
-        )
-        .unwrap();
-    rt.conn()
-        .execute_batch("ALTER TABLE session_seen ADD COLUMN needs_index_reinject INTEGER NOT NULL DEFAULT 0;")
-        .unwrap();
     drop(rt);
+    std::fs::write(layout.vaults_dir().join("deleted-vault-12345678.db-wal"), b"orphan").unwrap();
+    std::fs::write(layout.vaults_dir().join("deleted-vault-12345678.db-shm"), b"orphan").unwrap();
     {
         let pv = VaultStore::open_rw(&vp).unwrap();
         pv.append_wal_idempotent(
@@ -1081,9 +1074,9 @@ fn doctor_repairs_orphan_wal_pid_legacy_compact_cur_and_template_drift() {
     let chks = j_bad["checks"].as_array().unwrap();
     let vchk = chks.iter().find(|c| c["check"] == "project_vaults").unwrap();
     assert_eq!(vchk["vaults"][0]["orphan_wal_project_id_count"], 1);
-    let rchk = chks.iter().find(|c| c["check"] == "v9_runtime_health").unwrap();
+    let rchk = chks.iter().find(|c| c["check"] == "v10_runtime_health").unwrap();
     assert_eq!(rchk["ok"], false);
-    assert_eq!(rchk["legacy_compact_cur_count"], 1);
+    assert_eq!(rchk["orphan_wal_shm_files"].as_array().unwrap().len(), 2);
     let schk = chks.iter().find(|c| c["check"] == "sidecar_config").unwrap();
     assert!(schk["issues"]
         .as_array()
@@ -1115,4 +1108,616 @@ fn doctor_repairs_orphan_wal_pid_legacy_compact_cur_and_template_drift() {
     let pv = VaultStore::open_ro(&vp).unwrap().unwrap();
     let (pend, _) = pv.pending_wal_stats(&proj.project_id).unwrap();
     assert_eq!(pend, 1);
+}
+
+#[test]
+fn v10_gc_now_dry_run_honors_governance_cooldown_and_force_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let layout = DataLayout::new(&data_dir);
+    ensure_data_layout(&layout).unwrap();
+
+    let repo = dir.path().join("repo_cd");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"repo_cd\"\n").unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\npub fn c() -> i32 { 3 }\n",
+    )
+    .unwrap();
+    let ws = repo.to_str().unwrap();
+
+    for (sym, title) in [("a", "Rule A"), ("b", "Rule B"), ("c", "Rule C")] {
+        let _ = run_json(
+            &data_dir,
+            &[
+                "record",
+                "--workspace",
+                ws,
+                "--kind",
+                "decision",
+                "--title",
+                title,
+                "--summary",
+                &format!("Contract for {sym}()"),
+                "--why",
+                &format!("Protects {sym}"),
+                "--aliases",
+                &format!("{sym} contract 契约"),
+                "--paths",
+                "src/lib.rs",
+                "--symbols",
+                sym,
+            ],
+        );
+    }
+
+    // Mutate all 3 symbols and sweep so drift_due is true
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn a() -> i32 { 10 }\npub fn b() -> i32 { 20 }\npub fn c() -> i32 { 30 }\n",
+    )
+    .unwrap();
+    let _ = run_json(&data_dir, &["sweep", "--workspace", ws]);
+
+    // First gc-now --dry-run (no cooldown) -> is_due == true, reason == "drift_due"
+    let dry1 = run_json(&data_dir, &["gc-now", "--workspace", ws, "--dry-run"]);
+    assert_eq!(dry1["readiness"]["is_due"], true, "dry1: {dry1}");
+    assert_eq!(dry1["readiness"]["reason"], "drift_due");
+    let digest = dry1["readiness"]["gov_work_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!digest.is_empty());
+
+    // Put project into active governance cooldown matching current digest
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let proj = rt.list_projects().unwrap().into_iter().next().unwrap();
+    let mut st = rt.get_gc_state(&proj.project_id).unwrap();
+    let now = ag_mem_types::now_ts();
+    st.gov_no_progress_count = 1;
+    st.gov_cooldown_until = now + 86_400;
+    st.last_gov_digest = digest;
+    st.updated_at = now;
+    rt.save_gc_state(&st).unwrap();
+    drop(rt);
+
+    // gc-now --dry-run (without --force) MUST accurately report governance_cooldown (A3)
+    let dry_cd = run_json(&data_dir, &["gc-now", "--workspace", ws, "--dry-run"]);
+    assert_eq!(dry_cd["readiness"]["is_due"], false, "dry_cd: {dry_cd}");
+    assert_eq!(dry_cd["readiness"]["in_governance_cooldown"], true);
+    assert_eq!(dry_cd["readiness"]["reason"], "governance_cooldown");
+
+    // gc-now --dry-run --force breaks cooldown (Manual mode)
+    let dry_force = run_json(
+        &data_dir,
+        &["gc-now", "--workspace", ws, "--dry-run", "--force"],
+    );
+    assert_eq!(dry_force["readiness"]["is_due"], true, "dry_force: {dry_force}");
+    assert_eq!(dry_force["readiness"]["in_governance_cooldown"], false);
+}
+
+#[test]
+fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join("home");
+    std::fs::create_dir_all(fake_home.join(".Trash")).unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(data_dir.join("vaults")).unwrap();
+    let plugin_dir = dir.path().join("plugin");
+    let sidecar_dir = dir.path().join("sidecar");
+    let ws_parent = dir.path().join("projects");
+    let proj_dir = ws_parent.join("sample-app");
+    std::fs::create_dir_all(proj_dir.join("src")).unwrap();
+    std::fs::write(proj_dir.join(".ag-memory-root"), "root\n").unwrap();
+    std::fs::write(proj_dir.join("src/lib.rs"), "pub fn hello() -> i32 { 42 }\n").unwrap();
+
+    // Create an explicit symlinked parent pointing to ws_parent to guard sidecar_sandbox canonical matching
+    let ws_link = dir.path().join("projects_link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&ws_parent, &ws_link).unwrap();
+    let proj_via_link = ws_link.join("sample-app");
+
+    let fake_bin = dir.path().join("fake_bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let fake_agentapi = fake_bin.join("agentapi");
+    std::fs::write(&fake_agentapi, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_agentapi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_with_fake = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Seed legacy v9 plugin dir with dreaming-and-v9.md
+    std::fs::create_dir_all(plugin_dir.join("skills/memory-ops/references")).unwrap();
+    std::fs::write(
+        plugin_dir.join("skills/memory-ops/references/dreaming-and-v9.md"),
+        "# old v9 ref\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        "{\"name\":\"ag-memory\",\"version\":\"9.0.0\"}\n",
+    )
+    .unwrap();
+
+    // 2. Seed legacy v9 sidecar.json with removed mark_gc_complete
+    std::fs::create_dir_all(&sidecar_dir).unwrap();
+    std::fs::write(
+        sidecar_dir.join("sidecar.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "builtin": "schedule",
+            "args": [
+                "0 */2 * * *",
+                "/old/ag-memory",
+                "gc-gate",
+                "--",
+                "agentapi",
+                "new-conversation",
+                "--model=gemini-helium-low",
+                "--",
+                "old prompt mark_gc_complete=true"
+            ],
+            "restart_policy": "always",
+            "agent_permissions": {
+                "access_grants": ["mcp(ag-memory_store/gc_ops)"],
+                "allows_user_interactions": false
+            },
+            "sandbox": {"read_write_paths": [], "read_only_paths": []}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 3. Seed real Schema v9 runtime.db (with legacy needs_index_reinject, compact_cur:*, v9 gc_state, orphan gc_state, and symlinked root_path)
+    let rt_db = data_dir.join("runtime.db");
+    {
+        let conn = rusqlite::Connection::open(&rt_db).unwrap();
+        let proj_str = proj_via_link.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE runtime_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+             INSERT INTO runtime_meta VALUES ('schema_version', '9');
+             INSERT INTO runtime_meta VALUES ('compact_cur:oldsession', '123:456');
+
+             CREATE TABLE projects (
+                 project_id TEXT PRIMARY KEY, slug TEXT NOT NULL, root_path TEXT NOT NULL,
+                 remote_hash TEXT NOT NULL DEFAULT '', canonical_remote_hash TEXT NOT NULL DEFAULT '',
+                 default_branch TEXT NOT NULL DEFAULT 'main', vault_file TEXT NOT NULL,
+                 pending_wal_count INTEGER NOT NULL DEFAULT 0, oldest_pending_ts INTEGER NOT NULL DEFAULT 0,
+                 last_seen_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO projects VALUES ('proj0001deadbeef', 'sample-app', '{proj_str}', '', '', 'main', 'sample-app-proj0001.db', 0, 0, 1700000000, 1700000000);
+
+             CREATE TABLE project_roots (
+                 root_path TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+                 is_worktree INTEGER NOT NULL DEFAULT 0 CHECK (is_worktree IN (0, 1)),
+                 last_seen_at INTEGER NOT NULL DEFAULT 0
+             ) STRICT;
+             INSERT INTO project_roots VALUES ('{proj_str}', 'proj0001deadbeef', 0, 1700000000);
+
+             CREATE TABLE session_seen (
+                 conv_hash TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '',
+                 is_isolated_gate INTEGER NOT NULL DEFAULT 0 CHECK (is_isolated_gate IN (0, 1)),
+                 isolation_state TEXT NOT NULL DEFAULT 'unknown',
+                 has_file_edits INTEGER NOT NULL DEFAULT 0 CHECK (has_file_edits IN (0, 1)),
+                 user_why TEXT NOT NULL DEFAULT '', user_why_seq INTEGER NOT NULL DEFAULT 0,
+                 flushed_why_seq INTEGER NOT NULL DEFAULT 0, last_failed_cats_json TEXT NOT NULL DEFAULT '[]',
+                 transcript_inode INTEGER NOT NULL DEFAULT 0, transcript_offset INTEGER NOT NULL DEFAULT 0,
+                 session_turn_seq INTEGER NOT NULL DEFAULT 0, last_user_input_hash TEXT NOT NULL DEFAULT '',
+                 last_index_epoch INTEGER NOT NULL DEFAULT 0, last_critical_epoch INTEGER NOT NULL DEFAULT 0,
+                 last_index_hash TEXT NOT NULL DEFAULT '', last_index_turn INTEGER NOT NULL DEFAULT 0,
+                 last_index_step INTEGER NOT NULL DEFAULT 0, last_index_ts INTEGER NOT NULL DEFAULT 0,
+                 last_initial_steps INTEGER NOT NULL DEFAULT 0,
+                 needs_index_reinject INTEGER NOT NULL DEFAULT 0 CHECK (needs_index_reinject IN (0, 1)),
+                 queried_paths_json TEXT NOT NULL DEFAULT '[]', last_conclusion_hash TEXT NOT NULL DEFAULT '',
+                 conclusion_emit_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO session_seen(conv_hash, project_id, updated_at) VALUES ('conv1', 'proj0001deadbeef', 1700000000);
+
+             CREATE TABLE pending_cmds (
+                 cmd_key TEXT PRIMARY KEY, conv_hash TEXT NOT NULL, conversation_id TEXT NOT NULL,
+                 project_id TEXT NOT NULL, scope_branch TEXT NOT NULL DEFAULT '*', step_idx INTEGER NOT NULL,
+                 cmd_cat TEXT NOT NULL, cmd_skeleton TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'backgrounded', 'acked', 'expired')),
+                 task_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, acked_at INTEGER NOT NULL DEFAULT 0
+             ) STRICT;
+             CREATE TABLE coord_leases (
+                 lease_name TEXT PRIMARY KEY, owner_pid INTEGER NOT NULL, proc_start_us INTEGER NOT NULL,
+                 acquired_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE gc_state (
+                 project_id TEXT PRIMARY KEY,
+                 last_gc_at INTEGER NOT NULL DEFAULT 0, last_sweep_at INTEGER NOT NULL DEFAULT 0,
+                 last_sweep_outcome TEXT NOT NULL DEFAULT '', fail_count INTEGER NOT NULL DEFAULT 0 CHECK (fail_count >= 0),
+                 next_retry_at INTEGER NOT NULL DEFAULT 0, last_outcome TEXT NOT NULL DEFAULT '',
+                 dispatch_state TEXT NOT NULL DEFAULT 'idle' CHECK (dispatch_state IN ('idle', 'dispatched', 'timeout_reclaimed', 'spawn_failed')),
+                 dispatch_conv_id TEXT NOT NULL DEFAULT '', dispatched_at INTEGER NOT NULL DEFAULT 0,
+                 dispatch_pending_before INTEGER NOT NULL DEFAULT 0, dispatch_committed_before INTEGER NOT NULL DEFAULT 0,
+                 dispatch_reason TEXT NOT NULL DEFAULT '', dispatch_work_digest TEXT NOT NULL DEFAULT '',
+                 updated_at INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO gc_state VALUES ('proj0001deadbeef', 1700000000, 1700000000, 'ok', 0, 0, 'idle', 'idle', '', 0, 0, 0, 'drift_due', 'abc123', 1700000000);
+             INSERT INTO gc_state VALUES ('orphan_dead_proj', 1700000000, 1700000000, 'ok', 0, 0, 'idle', 'idle', '', 0, 0, 0, '', '', 1700000000);"
+        ))
+        .unwrap();
+    }
+
+    // 4. Seed real Schema v9 vault DBs (__global__.db & project vault with pinned memory + anchor + v9 gc_leases)
+    let make_v9_vault = |db_path: &std::path::Path, pid: &str, scope: &str, add_mem: bool| {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+             INSERT INTO vault_meta VALUES ('schema_version', '9');
+             INSERT INTO vault_meta VALUES ('index_epoch', '1');
+             INSERT INTO vault_meta VALUES ('critical_epoch', '1');
+             INSERT INTO vault_meta VALUES ('index_hash', '');
+             CREATE TABLE memories (
+                 doc_id INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL,
+                 scope TEXT NOT NULL CHECK (scope IN ('project', 'global')), scope_branch TEXT NOT NULL DEFAULT '*',
+                 kind TEXT NOT NULL CHECK (kind IN ('decision', 'gotcha', 'architecture', 'convention', 'runbook')),
+                 status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cold_archived', 'archived', 'superseded', 'conflict')),
+                 pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+                 origin TEXT NOT NULL DEFAULT 'mcp_agent' CHECK (origin IN ('cli_human', 'mcp_agent', 'gc_flash', 'gc_pro', 'import')),
+                 module_scope TEXT NOT NULL DEFAULT '_project', revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+                 title TEXT NOT NULL, summary TEXT NOT NULL, why_context TEXT NOT NULL DEFAULT '',
+                 body TEXT NOT NULL DEFAULT '', search_aliases TEXT NOT NULL DEFAULT '',
+                 paths_json TEXT NOT NULL DEFAULT '[]', symbols_json TEXT NOT NULL DEFAULT '[]',
+                 tags_json TEXT NOT NULL DEFAULT '[]', importance INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
+                 confidence REAL NOT NULL DEFAULT 0.8,
+                 supersedes_id TEXT REFERENCES memories(id) ON DELETE RESTRICT,
+                 superseded_by TEXT REFERENCES memories(id) ON DELETE SET NULL,
+                 distinct_reason TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL,
+                 valid_from INTEGER NOT NULL DEFAULT 0, valid_until INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE memory_state (
+                 memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                 drift_status TEXT NOT NULL DEFAULT 'ok' CHECK (drift_status IN ('ok', 'symbol_modified', 'file_modified', 'path_missing', 'symbol_missing', 'unverified_ttl')),
+                 drifted_since INTEGER NOT NULL DEFAULT 0, verified_at INTEGER NOT NULL DEFAULT 0,
+                 hit_count INTEGER NOT NULL DEFAULT 0, useful_count INTEGER NOT NULL DEFAULT 0,
+                 dismissed_count INTEGER NOT NULL DEFAULT 0, last_hit_at INTEGER NOT NULL DEFAULT 0,
+                 last_feedback_at INTEGER NOT NULL DEFAULT 0, cold_archived_at INTEGER NOT NULL DEFAULT 0,
+                 cold_archive_reason TEXT NOT NULL DEFAULT '', pin_proposed_at INTEGER NOT NULL DEFAULT 0,
+                 pin_proposal_reason TEXT NOT NULL DEFAULT ''
+             ) STRICT;
+             CREATE TABLE memory_anchors (
+                 anchor_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                 rel_path TEXT NOT NULL, symbol_name TEXT NOT NULL DEFAULT '',
+                 anchor_kind TEXT NOT NULL CHECK (anchor_kind IN ('symbol_block', 'config_key', 'file_stripped', 'dir_listing')),
+                 block_hash TEXT NOT NULL, line_hint INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+                 UNIQUE(memory_id, rel_path, symbol_name, anchor_kind)
+             ) STRICT;
+             CREATE TABLE memory_scopes (
+                 memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                 module_scope TEXT NOT NULL, is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+                 PRIMARY KEY(memory_id, module_scope)
+             ) STRICT;
+             CREATE TABLE reconcile_tickets (
+                 token TEXT PRIMARY KEY, project_id TEXT NOT NULL, content_hash TEXT NOT NULL,
+                 candidate_ids_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE memory_search_index (
+                 doc_id INTEGER PRIMARY KEY REFERENCES memories(doc_id) ON DELETE CASCADE,
+                 memory_id TEXT NOT NULL UNIQUE REFERENCES memories(id) ON DELETE CASCADE,
+                 idx_core TEXT NOT NULL, idx_alias TEXT NOT NULL, idx_detail TEXT NOT NULL,
+                 term_sig_blob BLOB NOT NULL, dedup_sig_blob BLOB NOT NULL
+             ) STRICT;
+             CREATE VIRTUAL TABLE memories_fts USING fts5(
+                 idx_core, idx_alias, idx_detail, content='memory_search_index', content_rowid='doc_id',
+                 tokenize='unicode61 tokenchars ''_'''
+             );
+             CREATE VIRTUAL TABLE memories_fts_vocab USING fts5vocab(memories_fts, row);
+             CREATE TRIGGER trg_msi_ai AFTER INSERT ON memory_search_index BEGIN
+                 INSERT INTO memories_fts(rowid, idx_core, idx_alias, idx_detail) VALUES (NEW.doc_id, NEW.idx_core, NEW.idx_alias, NEW.idx_detail);
+             END;
+             CREATE TABLE gc_leases (
+                 lease_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, owner_pid INTEGER NOT NULL,
+                 proc_start_us INTEGER NOT NULL DEFAULT 0, model_tier TEXT NOT NULL DEFAULT 'gemini-helium-low',
+                 event_ids_json TEXT NOT NULL DEFAULT '[]',
+                 status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'committed', 'released', 'expired')),
+                 created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE wal_events (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+                 scope_branch TEXT NOT NULL DEFAULT '*', event_type TEXT NOT NULL, tool_name TEXT NOT NULL DEFAULT '',
+                 target_paths_json TEXT NOT NULL DEFAULT '[]', payload_json TEXT NOT NULL DEFAULT '{}',
+                 processed_state TEXT NOT NULL DEFAULT 'pending' CHECK (processed_state IN ('pending', 'leased', 'distilled', 'pruned')),
+                 lease_id TEXT REFERENCES gc_leases(lease_id) ON DELETE SET NULL, created_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE wal_episodes (
+                 episode_id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+                 scope_branch TEXT NOT NULL DEFAULT '*', title TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
+                 idx_text TEXT NOT NULL DEFAULT '', paths_json TEXT NOT NULL DEFAULT '[]', event_count INTEGER NOT NULL DEFAULT 0,
+                 edit_seq INTEGER NOT NULL DEFAULT 0, last_stop_edit_seq INTEGER NOT NULL DEFAULT 0,
+                 has_meaningful INTEGER NOT NULL DEFAULT 0 CHECK (has_meaningful IN (0, 1)), updated_at INTEGER NOT NULL,
+                 UNIQUE(project_id, conversation_id)
+             ) STRICT;
+             CREATE VIRTUAL TABLE wal_staging_fts USING fts5(
+                 title, summary, idx_text, content='wal_episodes', content_rowid='episode_id',
+                 tokenize='unicode61 tokenchars ''_'''
+             );
+             CREATE TABLE wal_idempotency (
+                 idempotency_key TEXT PRIMARY KEY, event_type TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+             ) STRICT;",
+        )
+        .unwrap();
+        if add_mem {
+            conn.execute(
+                "INSERT INTO memories(doc_id, id, project_id, scope, kind, status, pinned, title, summary, why_context, search_aliases, paths_json, symbols_json, content_hash, created_at, updated_at)
+                 VALUES (1, 'M-v9pin001', ?1, ?2, 'decision', 'active', 1, 'Pinned v9 invariant', 'Keep anchor across v9->v10', 'Guard v9->v10 migration', 'v9 migration pinned', '[\"src/lib.rs\"]', '[\"hello\"]', 'hash1', 1700000000, 1700000000)",
+                rusqlite::params![pid, scope],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_state(memory_id, verified_at) VALUES ('M-v9pin001', 1700001234)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_anchors(memory_id, rel_path, symbol_name, anchor_kind, block_hash, line_hint, updated_at)
+                 VALUES ('M-v9pin001', 'src/lib.rs', 'hello', 'symbol_block', 'deadbeef', 1, 1700001234)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_search_index(doc_id, memory_id, idx_core, idx_alias, idx_detail, term_sig_blob, dedup_sig_blob)
+                 VALUES (1, 'M-v9pin001', 'pinned v9 invariant', 'v9 migration', 'guard', X'00', X'00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gc_leases(lease_id, project_id, owner_pid, status, created_at, expires_at)
+                 VALUES ('L-oldv9lease', ?1, 12345, 'committed', 1700000000, 1700000600)",
+                [pid],
+            )
+            .unwrap();
+        }
+    };
+    make_v9_vault(
+        &data_dir.join("vaults/__global__.db"),
+        "__global__",
+        "global",
+        false,
+    );
+    make_v9_vault(
+        &data_dir.join("vaults/sample-app-proj0001.db"),
+        "proj0001deadbeef",
+        "project",
+        true,
+    );
+
+    // 5. Seed real Schema v9 telemetry.db
+    let tel_db = data_dir.join("telemetry.db");
+    {
+        let conn = rusqlite::Connection::open(&tel_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE telemetry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+             INSERT INTO telemetry_meta VALUES ('schema_version', '9');
+             CREATE TABLE events (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, component TEXT NOT NULL, action TEXT NOT NULL,
+                 level TEXT NOT NULL DEFAULT 'info', project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '',
+                 conv_hash TEXT NOT NULL DEFAULT '', duration_ms REAL NOT NULL DEFAULT 0.0, outcome TEXT NOT NULL DEFAULT '',
+                 error TEXT NOT NULL DEFAULT '', details_json TEXT NOT NULL DEFAULT '{}'
+             ) STRICT;
+             CREATE TABLE tool_metrics (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, project_id TEXT NOT NULL DEFAULT '',
+                 slug TEXT NOT NULL DEFAULT '', conv_hash TEXT NOT NULL DEFAULT '', metric_type TEXT NOT NULL,
+                 detail_json TEXT NOT NULL DEFAULT '{}'
+             ) STRICT;
+             CREATE TABLE gc_runs (
+                 run_id TEXT PRIMARY KEY, ts INTEGER NOT NULL, trigger_mode TEXT NOT NULL CHECK (trigger_mode IN ('cron', 'manual')),
+                 decision TEXT NOT NULL CHECK (decision IN ('dispatched', 'idle', 'quiescent_deferred', 'backoff_deferred', 'already_dispatched', 'busy_lease_held', 'spawn_failed', 'work_due_no_spawn')),
+                 skip_reason_code TEXT NOT NULL DEFAULT '', due_project_id TEXT NOT NULL DEFAULT '', due_slug TEXT NOT NULL DEFAULT '',
+                 pending_before INTEGER NOT NULL DEFAULT 0 CHECK (pending_before >= 0), signal_score REAL NOT NULL DEFAULT 0.0 CHECK (signal_score >= 0.0),
+                 completed_sessions INTEGER NOT NULL DEFAULT 0 CHECK (completed_sessions >= 0), settled_dispatches INTEGER NOT NULL DEFAULT 0 CHECK (settled_dispatches >= 0),
+                 swept_projects INTEGER NOT NULL DEFAULT 0 CHECK (swept_projects >= 0), did_prune INTEGER NOT NULL DEFAULT 0 CHECK (did_prune IN (0, 1)),
+                 did_backup INTEGER NOT NULL DEFAULT 0 CHECK (did_backup IN (0, 1)), spawned INTEGER NOT NULL DEFAULT 0 CHECK (spawned IN (0, 1)),
+                 conversation_id TEXT NOT NULL DEFAULT '', duration_ms REAL NOT NULL DEFAULT 0.0 CHECK (duration_ms >= 0.0),
+                 readiness_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT ''
+             ) STRICT;
+             INSERT INTO gc_runs(run_id, ts, trigger_mode, decision) VALUES ('run-v9-1', 1700000000, 'cron', 'idle');",
+        )
+        .unwrap();
+    }
+
+    // 6. Seed real Config v3 config.toml
+    std::fs::write(
+        data_dir.join("config.toml"),
+        format!(
+            "config_version = 3\n\n[gc]\nspawn_guard_sec = 400\nmodel = \"gemini-helium-low\"\nsidecar_read_only_paths = [\"{}\"]\n\n[drift]\nauto_archive_days = 45\npathless_review_days = 15\n",
+            ws_parent.display()
+        ),
+    )
+    .unwrap();
+
+    let source_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    // Run real v9 -> v10 install!
+    let inst_out = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "install",
+            "--source",
+            source_dir.to_str().unwrap(),
+            "--target",
+            plugin_dir.to_str().unwrap(),
+            "--binary",
+            bin(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inst_out.status.success(),
+        "v9->v10 install failed: {}",
+        String::from_utf8_lossy(&inst_out.stderr)
+    );
+    let inst: Value = serde_json::from_slice(&inst_out.stdout).unwrap();
+    assert_eq!(inst["manifest_verified"], true);
+    assert_eq!(inst["migration"]["migrated"], true);
+    assert_eq!(inst["migration"]["config_compacted"], true);
+    assert!(
+        inst["trashed_legacy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("skills/memory-ops/references/dreaming-and-v9.md")),
+        "expected dreaming-and-v9.md trashed: {inst}"
+    );
+    assert!(!plugin_dir.join("skills/memory-ops/references/dreaming-and-v9.md").exists());
+    assert!(plugin_dir.join("skills/memory-ops/references/dreaming-and-v10.md").exists());
+    let installed_plugin: Value =
+        serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("plugin.json")).unwrap())
+            .unwrap();
+    assert_eq!(installed_plugin["version"], "10.0.0");
+
+    // Verify compacted config v4
+    let cfg_raw = std::fs::read_to_string(data_dir.join("config.toml")).unwrap();
+    assert!(cfg_raw.contains("config_version = 4"), "cfg:\n{cfg_raw}");
+    assert!(cfg_raw.contains("stale_drift_task_days = 45"), "cfg:\n{cfg_raw}");
+    assert!(!cfg_raw.contains("spawn_guard_sec"), "cfg:\n{cfg_raw}");
+    assert!(!cfg_raw.contains("pathless_review_days"), "cfg:\n{cfg_raw}");
+    assert!(!cfg_raw.contains("auto_archive_days"), "cfg:\n{cfg_raw}");
+    assert!(!cfg_raw.contains("gemini-helium-low"), "cfg:\n{cfg_raw}");
+
+    // Verify vault v9->v10 details: last_checked_at backfilled, dispatch_run_id added, anchor pin triggers installed
+    let vc = rusqlite::Connection::open(data_dir.join("vaults/sample-app-proj0001.db")).unwrap();
+    let last_chk: i64 = vc
+        .query_row(
+            "SELECT last_checked_at FROM memory_state WHERE memory_id = 'M-v9pin001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(last_chk, 1700001234);
+    let run_id_col: String = vc
+        .query_row(
+            "SELECT dispatch_run_id FROM gc_leases WHERE lease_id = 'L-oldv9lease'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(run_id_col, "");
+    let anchor_trg_cnt: i64 = vc
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('trg_anchor_pin_bi', 'trg_anchor_pin_bu', 'trg_anchor_pin_bd')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(anchor_trg_cnt, 3);
+    drop(vc);
+
+    // Doctor MUST pass with symlinked project_roots covered by canonical sidecar sandbox!
+    let doc_out = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "doctor",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--source-dir",
+            source_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc["ok"], true, "doctor must pass after v9->v10 upgrade (including symlinked project root): {doc}");
+    assert_eq!(doc["version"], "10.0.0");
+    assert_eq!(doc["schema_version"], SCHEMA_VERSION);
+
+    // Pre-v10 backup restore MUST fail closed with SCHEMA_MISMATCH
+    let bdir_str = inst["migration"]["pre_v10_backup"].as_str().unwrap();
+    let mismatch = Command::new(bin())
+        .env("HOME", &fake_home)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["restore", bdir_str, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("SCHEMA_MISMATCH"),
+        "stderr: {}",
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
+
+    // Regression: inject an orphan gc_state row on v10 runtime.db -> doctor reports it -> doctor --fix prunes it!
+    {
+        let conn = rusqlite::Connection::open(&rt_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO gc_state(project_id, updated_at) VALUES ('orphan_v10_proj', 1700000000);",
+        )
+        .unwrap();
+    }
+    let doc_orph = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "doctor",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--source-dir",
+            source_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let j_orph: Value = serde_json::from_slice(&doc_orph.stdout).unwrap();
+    assert_eq!(j_orph["ok"], false, "expected orphan gc_state failure: {j_orph}");
+
+    let doc_fix = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("PATH", &path_with_fake)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "doctor",
+            "--fix",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--source-dir",
+            source_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            sidecar_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let j_fix: Value = serde_json::from_slice(&doc_fix.stdout).unwrap();
+    assert_eq!(j_fix["ok"], true, "doctor --fix must prune orphan gc_state: {j_fix}");
+    assert!(
+        j_fix["fixed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("pruned_gc_state_orphans=1")),
+        "expected pruned_gc_state_orphans=1 in fixed: {j_fix}"
+    );
 }

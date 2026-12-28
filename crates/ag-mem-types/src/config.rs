@@ -3,8 +3,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-pub const CONFIG_VERSION: u32 = 3;
-pub const SCHEMA_VERSION: u32 = 9;
+pub const CONFIG_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 10;
 pub const GLOBAL_PROJECT_ID: &str = "__global__";
 pub const GLOBAL_SLUG: &str = "__global__";
 
@@ -65,9 +65,9 @@ impl Default for LoadedConfig {
 impl Config {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
-        if !matches!(self.config_version, 1 | 2 | CONFIG_VERSION) {
+        if !matches!(self.config_version, 1 | 2 | 3 | CONFIG_VERSION) {
             errs.push(format!(
-                "config_version must be {CONFIG_VERSION} (or legacy 1/2), got {}",
+                "config_version must be {CONFIG_VERSION} (or legacy 1/2/3), got {}",
                 self.config_version
             ));
         }
@@ -142,10 +142,22 @@ impl Config {
                 self.gc.lease_ttl_sec
             ));
         }
-        if !(30..=3600).contains(&self.gc.spawn_guard_sec) {
+        if !(1..=720).contains(&self.gc.governance_cooldown_hours) {
             errs.push(format!(
-                "gc.spawn_guard_sec must be in 30..=3600, got {}",
-                self.gc.spawn_guard_sec
+                "gc.governance_cooldown_hours must be in 1..=720, got {}",
+                self.gc.governance_cooldown_hours
+            ));
+        }
+        if !(1..=100).contains(&self.gc.symbol_modified_trigger_count) {
+            errs.push(format!(
+                "gc.symbol_modified_trigger_count must be in 1..=100, got {}",
+                self.gc.symbol_modified_trigger_count
+            ));
+        }
+        if !(1..=365).contains(&self.gc.periodic_audit_interval_days) {
+            errs.push(format!(
+                "gc.periodic_audit_interval_days must be in 1..=365, got {}",
+                self.gc.periodic_audit_interval_days
             ));
         }
         if !(60..=3600).contains(&self.gc.spawn_timeout_sec) {
@@ -196,12 +208,11 @@ impl Config {
                 self.index_map.max_index_chars
             ));
         }
-        if self.drift.auto_archive_days < 1
+        if self.drift.stale_drift_task_days < 1
             || self.drift.stale_drift_auto_archive_days < 1
             || self.drift.review_ttl_days < 7
             || self.drift.bg_sweep_interval_sec < 1
             || self.drift.gc_sweep_deadline_sec < 1
-            || self.drift.pathless_review_days < 1
         {
             errs.push("drift.* thresholds must all be valid (>= 1; review_ttl_days >= 7)".to_string());
         }
@@ -288,12 +299,14 @@ pub struct GcConfig {
     pub max_batches_per_run: usize,
     pub batch_limit: usize,
     pub lease_ttl_sec: i64,
-    pub spawn_guard_sec: i64,
     pub spawn_timeout_sec: i64,
     pub dispatch_timeout_sec: i64,
     pub quiescence_sec: i64,
     pub max_raw_events_per_lease: usize,
     pub backoff_minutes: Vec<i64>,
+    pub governance_cooldown_hours: i64,
+    pub symbol_modified_trigger_count: usize,
+    pub periodic_audit_interval_days: i64,
     pub backup_interval_hours: i64,
     pub backup_retain_count: usize,
     pub backup_hard_cap: usize,
@@ -313,12 +326,14 @@ impl Default for GcConfig {
             max_batches_per_run: 4,
             batch_limit: 200,
             lease_ttl_sec: 600,
-            spawn_guard_sec: 300,
             spawn_timeout_sec: 600,
             dispatch_timeout_sec: 900,
             quiescence_sec: 900,
             max_raw_events_per_lease: 250,
             backoff_minutes: vec![30, 120, 360],
+            governance_cooldown_hours: 24,
+            symbol_modified_trigger_count: 3,
+            periodic_audit_interval_days: 7,
             backup_interval_hours: 72,
             backup_retain_count: 5,
             backup_hard_cap: 8,
@@ -349,23 +364,21 @@ impl Default for IndexMapConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DriftConfig {
-    pub auto_archive_days: i64,
+    pub stale_drift_task_days: i64,
     pub stale_drift_auto_archive_days: i64,
     pub review_ttl_days: i64,
     pub bg_sweep_interval_sec: i64,
     pub gc_sweep_deadline_sec: u64,
-    pub pathless_review_days: i64,
 }
 
 impl Default for DriftConfig {
     fn default() -> Self {
         Self {
-            auto_archive_days: 30,
+            stale_drift_task_days: 30,
             stale_drift_auto_archive_days: 60,
             review_ttl_days: 90,
             bg_sweep_interval_sec: 21_600,
             gc_sweep_deadline_sec: 15,
-            pathless_review_days: 30,
         }
     }
 }
@@ -580,10 +593,13 @@ impl DataLayout {
         format!("config_version = {CONFIG_VERSION}\n")
     }
 
-    /// Compact a v1/v2 (or bloated v3) `config.toml` into minimal sparse v3,
+    /// Compact a legacy v1/v2/v3 (or bloated v4) `config.toml` into minimal sparse v4,
     /// dropping legacy removed keys (`[optimizer]`, `[vocab]`, legacy `[recall]` gate knobs,
-    /// `retention.l1_archive_days`, `retention.recall_traces_*`) while preserving user locks.
-    pub fn compact_to_v3_toml(raw: &str) -> crate::AppResult<(String, Vec<String>)> {
+    /// `gc.spawn_guard_sec`, `drift.pathless_review_days`, `retention.l1_archive_days`,
+    /// `retention.recall_traces_*`) and migrating renamed keys (`drift.auto_archive_days` ->
+    /// `drift.stale_drift_task_days`, `drift.stale_l2_auto_archive_days` ->
+    /// `drift.stale_drift_auto_archive_days`) while preserving user locks.
+    pub fn compact_to_v4_toml(raw: &str) -> crate::AppResult<(String, Vec<String>)> {
         let mut tbl: toml::Table = toml::from_str(raw).map_err(|e| {
             crate::AppError::coded(
                 crate::ErrorCode::InvalidArgument,
@@ -591,7 +607,7 @@ impl DataLayout {
             )
         })?;
         let mut pruned = Vec::new();
-        strip_legacy_v2_keys(&mut tbl, &mut pruned);
+        strip_legacy_config_keys(&mut tbl, &mut pruned);
         let stripped_raw = toml::to_string(&tbl).map_err(|e| {
             crate::AppError::coded(
                 crate::ErrorCode::InvalidArgument,
@@ -627,10 +643,18 @@ impl DataLayout {
     }
 }
 
-fn strip_legacy_v2_keys(tbl: &mut toml::Table, pruned: &mut Vec<String>) {
+fn strip_legacy_config_keys(tbl: &mut toml::Table, pruned: &mut Vec<String>) {
     for section in ["optimizer", "vocab"] {
         if tbl.remove(section).is_some() {
             pruned.push(section.to_string());
+        }
+    }
+    if let Some(toml::Value::Table(gc)) = tbl.get_mut("gc") {
+        if gc.remove("spawn_guard_sec").is_some() {
+            pruned.push("gc.spawn_guard_sec".to_string());
+        }
+        if gc.is_empty() {
+            tbl.remove("gc");
         }
     }
     if let Some(toml::Value::Table(recall)) = tbl.get_mut("recall") {
@@ -654,6 +678,18 @@ fn strip_legacy_v2_keys(tbl: &mut toml::Table, pruned: &mut Vec<String>) {
             drift
                 .entry("stale_drift_auto_archive_days".to_string())
                 .or_insert(val);
+        }
+        if let Some(val) = drift.remove("auto_archive_days") {
+            pruned.push("drift.auto_archive_days".to_string());
+            drift
+                .entry("stale_drift_task_days".to_string())
+                .or_insert(val);
+        }
+        if drift.remove("pathless_review_days").is_some() {
+            pruned.push("drift.pathless_review_days".to_string());
+        }
+        if drift.is_empty() {
+            tbl.remove("drift");
         }
     }
     if let Some(toml::Value::Table(ret)) = tbl.get_mut("retention") {
@@ -734,9 +770,9 @@ fn parse_config_with_meta(raw: &str) -> Result<LoadedConfig, String> {
         .map(|i| i as u32)
         .unwrap_or(CONFIG_VERSION);
 
-    if version == 1 || version == 2 {
+    if version < CONFIG_VERSION {
         let mut ignored = Vec::new();
-        strip_legacy_v2_keys(&mut tbl, &mut ignored);
+        strip_legacy_config_keys(&mut tbl, &mut ignored);
     }
 
     let cfg: Config = tbl
@@ -752,7 +788,7 @@ fn parse_config_with_meta(raw: &str) -> Result<LoadedConfig, String> {
     leaves.remove("config_version");
 
     let mut explicit_keys = BTreeSet::new();
-    let issue = if version == 1 || version == 2 {
+    let issue = if version < CONFIG_VERSION {
         let def_cfg = Config {
             config_version: version,
             ..Config::default()
@@ -845,32 +881,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_is_sparse_toml_v3() {
+    fn default_config_is_sparse_toml_v4() {
         let cfg = Config::default();
         assert_eq!(cfg.config_version, CONFIG_VERSION);
-        assert_eq!(CONFIG_VERSION, 3);
-        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(CONFIG_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 10);
+        assert_eq!(cfg.gc.governance_cooldown_hours, 24);
+        assert_eq!(cfg.gc.symbol_modified_trigger_count, 3);
+        assert_eq!(cfg.gc.periodic_audit_interval_days, 7);
+        assert_eq!(cfg.drift.stale_drift_task_days, 30);
         assert!(cfg.validate().is_ok());
 
         let toml_str = DataLayout::render_default_config_toml();
-        assert_eq!(toml_str, "config_version = 3\n");
+        assert_eq!(toml_str, "config_version = 4\n");
         let parsed = parse_config_with_meta(&toml_str).expect("valid sparse config.toml");
         assert!(parsed.explicit_keys.is_empty());
         assert!(parsed.issue.is_none());
     }
 
     #[test]
-    fn config_v2_dual_read_and_compact_strips_legacy() {
+    fn config_v2_and_v3_dual_read_and_compact_strips_legacy() {
         let raw_v2 = r#"
 config_version = 2
 [gc]
 sidecar_read_only_paths = ["/Users/panpan/work/projects"]
+spawn_guard_sec = 300
 [optimizer]
 enabled = true
 mode = "auto"
 [recall]
 min_score = 0.40
 extra_stop_words = ["foo"]
+[drift]
+auto_archive_days = 45
+pathless_review_days = 20
 [retention]
 l1_archive_days = 14
 cold_archive_days = 150
@@ -879,17 +923,38 @@ cold_archive_days = 150
         assert_eq!(loaded.config_version, 2);
         assert_eq!(loaded.issue.as_deref(), Some("config_v2_upgrade_recommended"));
         assert_eq!(loaded.config.retention.cold_archive_days, 150);
+        assert_eq!(loaded.config.drift.stale_drift_task_days, 45);
         assert_eq!(loaded.config.recall.extra_stop_words, vec!["foo".to_string()]);
 
-        let (compacted, pruned) = DataLayout::compact_to_v3_toml(raw_v2).expect("compact v2->v3");
-        assert!(compacted.contains("config_version = 3"));
+        let (compacted, pruned) = DataLayout::compact_to_v4_toml(raw_v2).expect("compact v2->v4");
+        assert!(compacted.contains("config_version = 4"));
         assert!(compacted.contains("sidecar_read_only_paths"));
         assert!(compacted.contains("cold_archive_days = 150"));
+        assert!(compacted.contains("stale_drift_task_days = 45"));
         assert!(!compacted.contains("[optimizer]"));
         assert!(!compacted.contains("min_score"));
+        assert!(!compacted.contains("spawn_guard_sec"));
+        assert!(!compacted.contains("pathless_review_days"));
+        assert!(!compacted.contains("auto_archive_days"));
         assert!(pruned.contains(&"optimizer".to_string()));
+        assert!(pruned.contains(&"gc.spawn_guard_sec".to_string()));
+        assert!(pruned.contains(&"drift.pathless_review_days".to_string()));
+        assert!(pruned.contains(&"drift.auto_archive_days".to_string()));
         assert!(pruned.contains(&"recall.min_score".to_string()));
         assert!(pruned.contains(&"retention.l1_archive_days".to_string()));
+
+        // v3 -> v4 compaction strips removed keys and migrates auto_archive_days
+        let raw_v3 = "config_version = 3\n[gc]\nspawn_guard_sec = 400\nmodel = \"gemini-helium-medium\"\n[drift]\nauto_archive_days = 30\npathless_review_days = 15\n";
+        let loaded_v3 = parse_config_with_meta(raw_v3).expect("v3 dual read");
+        assert_eq!(loaded_v3.issue.as_deref(), Some("config_v3_upgrade_recommended"));
+        let (compacted_v3, pruned_v3) = DataLayout::compact_to_v4_toml(raw_v3).expect("compact v3->v4");
+        assert!(compacted_v3.contains("config_version = 4"));
+        assert!(compacted_v3.contains("model = \"gemini-helium-medium\""));
+        assert!(!compacted_v3.contains("spawn_guard_sec"));
+        assert!(!compacted_v3.contains("pathless_review_days"));
+        assert!(!compacted_v3.contains("stale_drift_task_days"));
+        assert!(pruned_v3.contains(&"gc.spawn_guard_sec".to_string()));
+        assert!(pruned_v3.contains(&"drift.pathless_review_days".to_string()));
     }
 
     #[test]
@@ -948,16 +1013,16 @@ cold_archive_days = 150
             );
         }
 
-        // v2->v3 compaction strips unchanged default gc.model; v3 preserves explicit override
+        // v2->v4 compaction strips unchanged default gc.model; v4 preserves explicit override
         let raw_v2_default = "config_version = 2\n[gc]\nmodel = \"gemini-helium-low\"\n";
         let (compact_def, pruned) =
-            DataLayout::compact_to_v3_toml(raw_v2_default).expect("compact v2 default");
+            DataLayout::compact_to_v4_toml(raw_v2_default).expect("compact v2 default");
         assert!(!compact_def.contains("gemini-helium-low"));
         assert!(pruned.contains(&"gc.model".to_string()));
 
-        let raw_custom = "config_version = 3\n[gc]\nmodel = \"gemini-helium-medium\"\n";
+        let raw_custom = "config_version = 4\n[gc]\nmodel = \"gemini-helium-medium\"\n";
         let (compact_custom, _) =
-            DataLayout::compact_to_v3_toml(raw_custom).expect("compact v3 custom");
+            DataLayout::compact_to_v4_toml(raw_custom).expect("compact v4 custom");
         assert!(compact_custom.contains("model = \"gemini-helium-medium\""));
     }
 

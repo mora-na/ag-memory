@@ -1,6 +1,6 @@
 use super::verify_manifest;
 use ag_mem_store::{
-    ensure_data_layout, ensure_dir_secure, migrate_with_pre_backup_v8_to_v9, move_to_trash,
+    ensure_data_layout, ensure_dir_secure, migrate_with_pre_backup, move_to_trash,
     write_file_atomic_secure, OpenProfile, RuntimeStore,
 };
 use ag_mem_text::SynonymsStore;
@@ -288,9 +288,9 @@ pub fn cmd_install_plugin(
         || layout.global_vault_db().exists()
         || layout.config_path().exists()
     {
-        migrate_with_pre_backup_v8_to_v9(layout)?
+        migrate_with_pre_backup(layout)?
     } else {
-        ag_mem_store::MigrationV9Report {
+        ag_mem_store::MigrationReport {
             backup_dir: None,
             migrated_dbs: Vec::new(),
             config_compacted: false,
@@ -300,7 +300,7 @@ pub fn cmd_install_plugin(
     let migration_info = serde_json::json!({
         "migrated": !mig_report.migrated_dbs.is_empty() || mig_report.config_compacted,
         "files": mig_report.migrated_dbs,
-        "pre_v9_backup": mig_report.backup_dir,
+        "pre_v10_backup": mig_report.backup_dir,
         "config_compacted": mig_report.config_compacted,
         "config_pruned_keys_count": mig_report.config_pruned_defaults.len(),
     });
@@ -312,7 +312,7 @@ pub fn cmd_install_plugin(
         "hooks.json",
         "rules/AGENTS.md",
         "skills/memory-ops/SKILL.md",
-        "skills/memory-ops/references/dreaming-and-v9.md",
+        "skills/memory-ops/references/dreaming-and-v10.md",
         "templates/sidecar.json.tmpl",
         "assets/logo.svg",
         "README.md",

@@ -1,5 +1,6 @@
 use crate::git_ctx::resolve_contained_path;
 use ag_mem_types::{now_ts, sha256_hex, AnchorKind, DriftStatus, MemoryAnchorRecord};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
@@ -8,8 +9,19 @@ pub const MAX_ANCHOR_FILE_BYTES: usize = 1024 * 1024; // 1 MiB cap
 #[derive(Debug, Clone)]
 pub struct BuiltAnchors {
     pub anchors: Vec<MemoryAnchorRecord>,
+    pub missing_paths: Vec<String>,
     pub unresolved_symbols: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifiedAnchorInfo {
+    pub rel_path: String,
+    pub symbol_name: String,
+    pub anchor_kind: AnchorKind,
+    pub stored_hash: String,
+    pub live_hash: String,
+    pub live_line: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +32,7 @@ pub struct AnchorVerifyReport {
     pub missing_symbols: Vec<String>,
     pub modified_symbols: Vec<String>,
     pub modified_files: Vec<String>,
+    pub modified_entries: Vec<ModifiedAnchorInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1693,6 +1706,9 @@ pub fn file_stripped_hash(src: &str, lang: Lang) -> String {
 }
 
 /// Build M paths × N symbols cross-bound `MemoryAnchorRecord`s for a memory.
+/// When `symbols` is non-empty and at least one `SymbolBlock` or `ConfigKey` binds,
+/// auxiliary files that do not define any declared symbol bind `AnchorKind::PathExists`
+/// instead of noisy `FileStripped`. Pure symbol-less memories preserve `FileStripped`.
 pub fn build_memory_anchors(
     memory_id: &str,
     root_path: &str,
@@ -1703,6 +1719,7 @@ pub fn build_memory_anchors(
     if root_path.is_empty() || paths.is_empty() {
         return BuiltAnchors {
             anchors: Vec::new(),
+            missing_paths: Vec::new(),
             unresolved_symbols: symbols.to_vec(),
             warnings: Vec::new(),
         };
@@ -1710,6 +1727,8 @@ pub fn build_memory_anchors(
 
     let root = Path::new(root_path);
     let mut anchors = Vec::new();
+    let mut missing_paths = Vec::new();
+    let mut unmatched_files: Vec<(String, String, Lang)> = Vec::new();
     let mut matched_symbols: HashSet<String> = HashSet::new();
     let mut warnings = Vec::new();
     let mut unique_paths: BTreeSet<String> = BTreeSet::new();
@@ -1724,19 +1743,24 @@ pub fn build_memory_anchors(
         if let Some(norm) = crate::git_ctx::normalize_rel_path(&rel, None) {
             if let Ok(raw_meta) = std::fs::symlink_metadata(root.join(&norm)) {
                 if raw_meta.file_type().is_symlink() {
+                    missing_paths.push(rel.clone());
                     warnings.push(format!("ANCHOR_SYMLINK_REJECTED:{rel}"));
                     continue;
                 }
             }
         }
         let Some(full) = resolve_contained_path(root, &rel) else {
+            missing_paths.push(rel.clone());
             warnings.push(format!("ANCHOR_PATH_OUTSIDE:{rel}"));
             continue;
         };
         let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            missing_paths.push(rel.clone());
+            warnings.push(format!("ANCHOR_PATH_MISSING:{rel}"));
             continue;
         };
         if meta.file_type().is_symlink() {
+            missing_paths.push(rel.clone());
             warnings.push(format!("ANCHOR_SYMLINK_REJECTED:{rel}"));
             continue;
         }
@@ -1754,11 +1778,15 @@ pub fn build_memory_anchors(
             continue;
         }
         if !meta.is_file() {
+            missing_paths.push(rel.clone());
             continue;
         }
         let src = match read_file_safe_utf8(root, &rel) {
             Ok(s) => s,
             Err(reason) => {
+                if matches!(reason.as_str(), "missing" | "outside_or_escape" | "symlink_rejected") {
+                    missing_paths.push(rel.clone());
+                }
                 warnings.push(format!("ANCHOR_SKIPPED:{rel}:{reason}"));
                 continue;
             }
@@ -1789,6 +1817,28 @@ pub fn build_memory_anchors(
             }
         }
         if !file_matched_any_sym {
+            unmatched_files.push((rel, src, lang));
+        }
+    }
+
+    let has_precise_symbol_anchor = !symbols.is_empty()
+        && anchors
+            .iter()
+            .any(|a| matches!(a.anchor_kind, AnchorKind::SymbolBlock | AnchorKind::ConfigKey));
+
+    for (rel, src, lang) in unmatched_files {
+        if has_precise_symbol_anchor {
+            anchors.push(MemoryAnchorRecord {
+                anchor_id: 0,
+                memory_id: memory_id.to_string(),
+                rel_path: rel,
+                symbol_name: String::new(),
+                anchor_kind: AnchorKind::PathExists,
+                block_hash: "exists".to_string(),
+                line_hint: 1,
+                updated_at: now,
+            });
+        } else {
             anchors.push(MemoryAnchorRecord {
                 anchor_id: 0,
                 memory_id: memory_id.to_string(),
@@ -1812,6 +1862,7 @@ pub fn build_memory_anchors(
 
     BuiltAnchors {
         anchors,
+        missing_paths,
         unresolved_symbols,
         warnings,
     }
@@ -1824,6 +1875,7 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
     let mut missing_symbols = Vec::new();
     let mut modified_symbols = Vec::new();
     let mut modified_files = Vec::new();
+    let mut modified_entries = Vec::new();
     let mut details = Vec::new();
 
     if root_path.is_empty() || anchors.is_empty() {
@@ -1834,13 +1886,16 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
             missing_symbols,
             modified_symbols,
             modified_files,
+            modified_entries,
         };
     }
 
     let root = Path::new(root_path);
     for a in anchors {
         let Some(full) = resolve_contained_path(root, &a.rel_path) else {
-            missing_paths.push(a.rel_path.clone());
+            if !missing_paths.contains(&a.rel_path) {
+                missing_paths.push(a.rel_path.clone());
+            }
             details.push(format!("path_outside:{}", a.rel_path));
             continue;
         };
@@ -1852,18 +1907,41 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
             continue;
         };
         if meta.file_type().is_symlink() {
-            missing_paths.push(a.rel_path.clone());
+            if !missing_paths.contains(&a.rel_path) {
+                missing_paths.push(a.rel_path.clone());
+            }
             details.push(format!("symlink_rejected:{}", a.rel_path));
             continue;
         }
         match a.anchor_kind {
+            AnchorKind::PathExists => {
+                if !meta.is_file() && !meta.is_dir() {
+                    if !missing_paths.contains(&a.rel_path) {
+                        missing_paths.push(a.rel_path.clone());
+                    }
+                    details.push(format!("path_invalid:{}", a.rel_path));
+                }
+            }
             AnchorKind::DirListing => {
                 if !meta.is_dir() {
-                    missing_paths.push(a.rel_path.clone());
+                    if !missing_paths.contains(&a.rel_path) {
+                        missing_paths.push(a.rel_path.clone());
+                    }
                     details.push(format!("not_dir:{}", a.rel_path));
-                } else if dir_listing_hash(&full) != a.block_hash {
-                    modified_files.push(a.rel_path.clone());
-                    details.push(format!("dir_modified:{}", a.rel_path));
+                } else {
+                    let cur_hash = dir_listing_hash(&full);
+                    if cur_hash != a.block_hash {
+                        modified_files.push(a.rel_path.clone());
+                        modified_entries.push(ModifiedAnchorInfo {
+                            rel_path: a.rel_path.clone(),
+                            symbol_name: String::new(),
+                            anchor_kind: AnchorKind::DirListing,
+                            stored_hash: a.block_hash.clone(),
+                            live_hash: cur_hash,
+                            live_line: 0,
+                        });
+                        details.push(format!("dir_modified:{}", a.rel_path));
+                    }
                 }
             }
             AnchorKind::FileStripped => {
@@ -1872,8 +1950,17 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
                     continue;
                 };
                 let lang = Lang::from_path(&a.rel_path);
-                if file_stripped_hash(&src, lang) != a.block_hash {
+                let cur_hash = file_stripped_hash(&src, lang);
+                if cur_hash != a.block_hash {
                     modified_files.push(a.rel_path.clone());
+                    modified_entries.push(ModifiedAnchorInfo {
+                        rel_path: a.rel_path.clone(),
+                        symbol_name: String::new(),
+                        anchor_kind: AnchorKind::FileStripped,
+                        stored_hash: a.block_hash.clone(),
+                        live_hash: cur_hash,
+                        live_line: 1,
+                    });
                     details.push(format!("file_modified:{}", a.rel_path));
                 }
             }
@@ -1888,9 +1975,17 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
                         missing_symbols.push(format!("{}:{}", a.rel_path, a.symbol_name));
                         details.push(format!("symbol_missing:{}:{}", a.rel_path, a.symbol_name));
                     }
-                    Some((cur_hash, _)) => {
+                    Some((cur_hash, live_line)) => {
                         if cur_hash != a.block_hash {
                             modified_symbols.push(format!("{}:{}", a.rel_path, a.symbol_name));
+                            modified_entries.push(ModifiedAnchorInfo {
+                                rel_path: a.rel_path.clone(),
+                                symbol_name: a.symbol_name.clone(),
+                                anchor_kind: a.anchor_kind,
+                                stored_hash: a.block_hash.clone(),
+                                live_hash: cur_hash,
+                                live_line,
+                            });
                             details.push(format!("symbol_modified:{}:{}", a.rel_path, a.symbol_name));
                         }
                     }
@@ -1918,5 +2013,6 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
         missing_symbols,
         modified_symbols,
         modified_files,
+        modified_entries,
     }
 }

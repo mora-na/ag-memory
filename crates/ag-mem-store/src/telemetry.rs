@@ -244,49 +244,64 @@ impl TelemetryStore {
 
     pub fn append_gc_run(&self, rec: &GcRunRecord) -> bool {
         let (safe_err, _) = ag_mem_text::redact_secrets(&rec.error, 500);
-        self.conn
-            .execute(
-                "INSERT INTO gc_runs(
-                    run_id, ts, trigger_mode, decision, skip_reason_code,
-                    due_project_id, due_slug, pending_before, signal_score,
-                    completed_sessions, settled_dispatches, swept_projects,
-                    did_prune, did_backup, spawned,
-                    conversation_id, duration_ms, readiness_json, error
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9,
-                    ?10, ?11, ?12,
-                    ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19
-                ) ON CONFLICT(run_id) DO NOTHING",
-                params![
-                    rec.run_id,
-                    rec.ts,
-                    rec.trigger_mode,
-                    rec.decision,
-                    rec.skip_reason_code,
-                    rec.due_project_id,
-                    rec.due_slug,
-                    rec.pending_before.max(0),
-                    rec.signal_score.max(0.0),
-                    rec.completed_sessions.max(0),
-                    rec.settled_dispatches.max(0),
-                    rec.swept_projects.max(0),
-                    i64::from(rec.did_prune),
-                    i64::from(rec.did_backup),
-                    i64::from(rec.spawned),
-                    rec.conversation_id,
-                    rec.duration_ms.max(0.0),
-                    rec.readiness_json,
-                    safe_err,
-                ],
-            )
-            .is_ok()
+        match self.conn.execute(
+            "INSERT INTO gc_runs(
+                run_id, ts, trigger_mode, decision, skip_reason_code,
+                due_project_id, due_slug, pending_before, signal_score,
+                completed_sessions, settled_dispatches, swept_projects,
+                did_prune, did_backup, spawned,
+                conversation_id, duration_ms, readiness_json, error
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12,
+                ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19
+            ) ON CONFLICT(run_id) DO NOTHING",
+            params![
+                rec.run_id,
+                rec.ts,
+                rec.trigger_mode,
+                rec.decision,
+                rec.skip_reason_code,
+                rec.due_project_id,
+                rec.due_slug,
+                rec.pending_before.max(0),
+                rec.signal_score.max(0.0),
+                rec.completed_sessions.max(0),
+                rec.settled_dispatches.max(0),
+                rec.swept_projects.max(0),
+                i64::from(rec.did_prune),
+                i64::from(rec.did_backup),
+                i64::from(rec.spawned),
+                rec.conversation_id,
+                rec.duration_ms.max(0.0),
+                rec.readiness_json,
+                safe_err,
+            ],
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!(
+                    "[ag-memory][telemetry] append_gc_run failed (run_id={}, decision={}): {e}",
+                    rec.run_id, rec.decision
+                );
+                false
+            }
+        }
     }
 
     pub fn log_gc_run_best_effort(path: &Path, tel_cfg: &TelemetryConfig, rec: &GcRunRecord) {
-        if let Ok(store) = Self::open_rw(path, tel_cfg.busy_timeout_ms) {
-            let _ = store.append_gc_run(rec);
+        match Self::open_rw(path, tel_cfg.busy_timeout_ms) {
+            Ok(store) => {
+                let _ = store.append_gc_run(rec);
+            }
+            Err(e) => {
+                eprintln!(
+                    "[ag-memory][telemetry] open telemetry.db failed for gc_run {}: {e}",
+                    rec.run_id
+                );
+            }
         }
     }
 

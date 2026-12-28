@@ -2,7 +2,7 @@ use crate::fs_sec::{
     assert_not_symlink, enforce_file_mode_0600, ensure_dir_secure, move_to_trash,
     write_file_atomic_secure,
 };
-use crate::schema::migrate_all_v8_to_v9;
+use crate::schema::migrate_all_to_v10;
 use ag_mem_types::{
     now_ts, AppError, AppResult, DataLayout, ErrorCode, CONFIG_VERSION, SCHEMA_VERSION,
 };
@@ -22,7 +22,7 @@ pub struct BackupV2Report {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigrationV9Report {
+pub struct MigrationReport {
     pub backup_dir: Option<String>,
     pub migrated_dbs: Vec<String>,
     pub config_compacted: bool,
@@ -54,7 +54,7 @@ pub fn create_backup_v2(layout: &DataLayout, target_dir: &Path) -> AppResult<Bac
     create_backup_v2_with_opts(layout, target_dir, false)
 }
 
-/// Online SQLite Backup v2 with optional `telemetry.db` inclusion (mandatory for `pre-v9-*` migrations).
+/// Online SQLite Backup v2 with optional `telemetry.db` inclusion (mandatory for `pre-v10-*` migrations).
 pub fn create_backup_v2_with_opts(
     layout: &DataLayout,
     target_dir: &Path,
@@ -195,11 +195,12 @@ fn read_schema_version_ro(path: &Path, meta_table: &str) -> Option<u32> {
 }
 
 /// Shared `install` and `doctor --fix` migration entrypoint:
-/// 1. Detects if any DB is `< SCHEMA_VERSION` (9) or `config.toml` is legacy v1/v2.
-/// 2. Takes full `backups/pre-v9-<ts>/` online backup (including `telemetry.db`) FIRST.
+/// 1. Detects if any DB is `< SCHEMA_VERSION` (10) or `config.toml` is legacy v1/v2/v3.
+/// 2. Takes full `backups/pre-v10-<ts>/` online backup (including `telemetry.db`) FIRST.
 /// 3. Aborts cleanly if backup fails.
-/// 4. Migrates all DBs `v8 -> v9` using the 12-step safe SQLite rebuild and compacts `config.toml` to v3.
-pub fn migrate_with_pre_backup_v8_to_v9(layout: &DataLayout) -> AppResult<MigrationV9Report> {
+/// 4. Migrates all DBs (`v8 -> v9 -> v10` or `v9 -> v10`) using 12-step safe SQLite rebuilds
+///    and compacts `config.toml` to sparse v4.
+pub fn migrate_with_pre_backup(layout: &DataLayout) -> AppResult<MigrationReport> {
     let mut needs_db_mig = false;
     for (p, tbl) in [
         (layout.runtime_db(), "runtime_meta"),
@@ -240,7 +241,7 @@ pub fn migrate_with_pre_backup_v8_to_v9(layout: &DataLayout) -> AppResult<Migrat
         .is_some_and(|v| (v as u32) < CONFIG_VERSION);
 
     if !needs_db_mig && !needs_cfg_mig {
-        return Ok(MigrationV9Report {
+        return Ok(MigrationReport {
             backup_dir: None,
             migrated_dbs: Vec::new(),
             config_compacted: false,
@@ -248,11 +249,11 @@ pub fn migrate_with_pre_backup_v8_to_v9(layout: &DataLayout) -> AppResult<Migrat
         });
     }
 
-    let backup_dir_path = layout.backups_dir().join(format!("pre-v9-{}", now_ts()));
+    let backup_dir_path = layout.backups_dir().join(format!("pre-v10-{}", now_ts()));
     let backup = create_backup_v2_with_opts(layout, &backup_dir_path, true)?;
 
     let migrated_dbs = if needs_db_mig {
-        migrate_all_v8_to_v9(layout)?
+        migrate_all_to_v10(layout)?
     } else {
         Vec::new()
     };
@@ -261,14 +262,14 @@ pub fn migrate_with_pre_backup_v8_to_v9(layout: &DataLayout) -> AppResult<Migrat
     let mut config_pruned_defaults = Vec::new();
     if needs_cfg_mig {
         if let Some(raw) = config_raw {
-            let (compact, pruned) = DataLayout::compact_to_v3_toml(&raw)?;
+            let (compact, pruned) = DataLayout::compact_to_v4_toml(&raw)?;
             write_file_atomic_secure(&layout.config_path(), compact.as_bytes(), 0o600)?;
             config_compacted = true;
             config_pruned_defaults = pruned;
         }
     }
 
-    Ok(MigrationV9Report {
+    Ok(MigrationReport {
         backup_dir: Some(backup.backup_dir),
         migrated_dbs,
         config_compacted,

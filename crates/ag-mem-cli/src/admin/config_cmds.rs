@@ -124,7 +124,7 @@ pub fn cmd_config(layout: &DataLayout, action: ConfigAction) -> AppResult<serde_
         ConfigAction::Set { key, value } => {
             let base_raw = if layout.config_path().exists() {
                 let raw = std::fs::read_to_string(layout.config_path())?;
-                let (compact, _) = DataLayout::compact_to_v3_toml(&raw)?;
+                let (compact, _) = DataLayout::compact_to_v4_toml(&raw)?;
                 compact
             } else {
                 DataLayout::render_default_config_toml()
@@ -182,7 +182,7 @@ pub fn cmd_config(layout: &DataLayout, action: ConfigAction) -> AppResult<serde_
                 }));
             }
             let raw = std::fs::read_to_string(layout.config_path())?;
-            let (compact, _) = DataLayout::compact_to_v3_toml(&raw)?;
+            let (compact, _) = DataLayout::compact_to_v4_toml(&raw)?;
             let mut tbl: toml::Table = toml::from_str(&compact).map_err(|e| {
                 AppError::invalid(format!("existing config.toml is invalid TOML: {e}"))
             })?;

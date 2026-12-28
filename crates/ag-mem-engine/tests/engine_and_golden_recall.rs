@@ -509,7 +509,7 @@ fn dedup_guards_drift_gc_lease_and_staging_recall() {
     .unwrap();
 
     std::fs::write(ws.join("src/auth.rs"), "pub fn renamed_fn() {}\n").unwrap();
-    let rep = run_tier0_sweep(&pv, None, "p_repo", root, "main", &cfg, 5000, false).unwrap();
+    let rep = run_tier0_sweep(&pv, None, "p_repo", root, "main", &cfg, 5000).unwrap();
     assert_eq!(rep.newly_drifted, 1);
     assert_eq!(
         pv.get_memory(&pm.memory_id).unwrap().unwrap().state.drift_status,
@@ -560,7 +560,7 @@ fn dedup_guards_drift_gc_lease_and_staging_recall() {
     cfg_gc.gc.quiescence_sec = 0;
     let batch = gc_prepare_batch(&pv, "p_repo", "repo", root, "flash", 20, &cfg_gc).unwrap();
     let lid = batch.lease_id.clone().unwrap();
-    assert_eq!(batch.envelope_version, 3);
+    assert_eq!(batch.envelope_version, ag_mem_engine::ENVELOPE_VERSION);
     assert!(gc_renew_lease(&pv, &lid, 600).is_ok());
 
     let bad_arch = gc_commit_batch(

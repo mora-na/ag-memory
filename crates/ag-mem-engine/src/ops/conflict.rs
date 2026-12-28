@@ -1,12 +1,10 @@
-use super::update::{op_archive, op_update};
+use super::update::{op_archive, op_update, op_verify_or_reanchor_in_tx};
 use super::write::op_record;
 use super::{RecordRequest, ResolutionFields, UpdatePatch};
-use ag_mem_store::{build_memory_anchors, map_sqlite_err, verify_memory_anchors, VaultStore};
+use ag_mem_store::VaultStore;
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, DriftStatus, ErrorCode, MemoryStatus, ResolutionAction,
-    Scope,
+    now_ts, AppError, AppResult, Config, ErrorCode, MemoryStatus, ResolutionAction,
 };
-use rusqlite::params;
 
 fn ensure_owned(project_id: &str, mem_project_id: &str, id: &str) -> AppResult<()> {
     if !project_id.is_empty() && mem_project_id != project_id {
@@ -18,8 +16,8 @@ fn ensure_owned(project_id: &str, mem_project_id: &str, id: &str) -> AppResult<(
     Ok(())
 }
 
-/// Resolve drift (`DRIFT-M-*`), aged pathless review (`REVIEW-M-*`), or explicit conflict (`M-*`).
-/// On `DRIFT-M-*` Dismiss, live `verify_memory_anchors()` MUST run first — never blindly wash drift to `ok`!
+/// Resolve drift (`DRIFT-M-*`) or explicit conflict (`M-*`).
+/// On `DRIFT-M-*` Dismiss, delegates to unified `op_verify_or_reanchor_in_tx` (zero blind wash).
 #[allow(clippy::too_many_arguments)]
 pub fn op_resolve_conflict(
     vault: &VaultStore,
@@ -52,64 +50,20 @@ pub fn op_resolve_conflict(
             ensure_owned(project_id, &target.memory.project_id, mid)?;
             return match action {
                 ResolutionAction::Dismiss => {
-                    if target.memory.scope == Scope::Project
-                        && !target.memory.paths.is_empty()
-                        && !root_path.is_empty()
-                    {
-                        let anchors = v.list_memory_anchors(mid)?;
-                        let eff_anchors = if anchors.is_empty() {
-                            let b = build_memory_anchors(
-                                mid,
-                                root_path,
-                                &target.memory.paths,
-                                &target.memory.symbols,
-                            );
-                            b.anchors
-                        } else {
-                            anchors
-                        };
-                        let rep = verify_memory_anchors(root_path, &eff_anchors);
-                        if matches!(
-                            rep.drift_status,
-                            DriftStatus::PathMissing | DriftStatus::SymbolMissing
-                        ) {
-                            return Err(AppError::invalid(format!(
-                                "refusing blind dismiss for {mid}: live anchor check reports '{}' ({})",
-                                rep.drift_status.as_str(),
-                                rep.details.join("; ")
-                            )));
-                        }
-                        if rep.drift_status != DriftStatus::Ok {
-                            // Keep honest live status instead of falsely blessing it as ok
-                            v.conn()
-                                .execute(
-                                    "UPDATE memory_state SET drift_status = ?1, verified_at = ?2 WHERE memory_id = ?3",
-                                    params![rep.drift_status.as_str(), now, mid],
-                                )
-                                .map_err(|e| map_sqlite_err("drift_dismiss_honest", e))?;
-                            return Ok(serde_json::json!({
-                                "resolved": conflict_id,
-                                "action": "dismiss_reverified",
-                                "memory_id": mid,
-                                "drift_status": rep.drift_status.as_str(),
-                                "details": rep.details,
-                            }));
-                        }
-                    }
-                    v.conn()
-                        .execute(
-                            "UPDATE memory_state
-                             SET drift_status = 'ok', drifted_since = 0, verified_at = ?1
-                             WHERE memory_id = ?2",
-                            params![now, mid],
-                        )
-                        .map_err(|e| map_sqlite_err("drift_dismiss", e))?;
-                    v.bump_index_epoch(false)?;
+                    let res = op_verify_or_reanchor_in_tx(
+                        v,
+                        project_id,
+                        root_path,
+                        mid,
+                        resolution.and_then(|r| r.expected_revision),
+                        now,
+                    )?;
                     Ok(serde_json::json!({
                         "resolved": conflict_id,
-                        "action": "dismiss",
+                        "action": if res.reanchored { "dismiss_reanchored" } else { "dismiss" },
                         "memory_id": mid,
-                        "drift_status": "ok",
+                        "revision": res.memory.memory.revision,
+                        "drift_status": res.memory.state.drift_status.as_str(),
                     }))
                 }
                 ResolutionAction::RelocateScope => {
@@ -188,69 +142,7 @@ pub fn op_resolve_conflict(
             };
         }
 
-        // Case 2: REVIEW-M-* (aged anchorless/unverified_ttl review)
-        if let Some(mid) = conflict_id.strip_prefix("REVIEW-") {
-            let target = v.get_memory(mid)?.ok_or_else(|| {
-                AppError::coded(
-                    ErrorCode::ConflictNotFound,
-                    format!("review memory not found: {mid}"),
-                )
-            })?;
-            ensure_owned(project_id, &target.memory.project_id, mid)?;
-            return match action {
-                ResolutionAction::Dismiss => {
-                    v.conn()
-                        .execute(
-                            "UPDATE memory_state
-                             SET drift_status = CASE WHEN drift_status = 'unverified_ttl' THEN 'ok' ELSE drift_status END,
-                                 drifted_since = CASE WHEN drift_status = 'unverified_ttl' THEN 0 ELSE drifted_since END,
-                                 verified_at = ?1
-                             WHERE memory_id = ?2",
-                            params![now, mid],
-                        )
-                        .map_err(|e| map_sqlite_err("review_dismiss", e))?;
-                    Ok(serde_json::json!({
-                        "resolved": conflict_id,
-                        "action": "dismiss",
-                        "memory_id": mid,
-                    }))
-                }
-                ResolutionAction::RelocateScope => {
-                    let res = resolution.ok_or_else(|| {
-                        AppError::invalid("relocate_scope requires resolution.paths")
-                    })?;
-                    op_update(
-                        v,
-                        project_id,
-                        root_path,
-                        mid,
-                        &UpdatePatch {
-                            paths: res.paths.clone(),
-                            symbols: res.symbols.clone(),
-                            verify_ok: true,
-                            expected_revision: res.expected_revision,
-                            ..UpdatePatch::default()
-                        },
-                        cfg,
-                    )?;
-                    Ok(serde_json::json!({
-                        "resolved": conflict_id,
-                        "action": "relocate_scope",
-                        "memory_id": mid,
-                    }))
-                }
-                ResolutionAction::Supersede => {
-                    op_archive(v, project_id, mid)?;
-                    Ok(serde_json::json!({
-                        "resolved": conflict_id,
-                        "action": "archived",
-                        "memory_id": mid,
-                    }))
-                }
-            };
-        }
-
-        // Case 3: Explicit conflict M-*
+        // Case 2: Explicit conflict M-*
         let cf = v.get_memory(conflict_id)?.ok_or_else(|| {
             AppError::coded(
                 ErrorCode::ConflictNotFound,

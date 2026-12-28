@@ -1,7 +1,7 @@
 mod admin;
 
 use ag_mem_engine::{
-    evaluate_project_readiness, gc_prune_all, op_archive, op_diagnose, op_get_ro,
+    evaluate_project_readiness_with_state, gc_prune_all, op_archive, op_diagnose, op_get_ro,
     op_inspect_filtered, op_record, op_resolve_conflict, op_restore, op_verify, resolve_target,
     run_gc_gate_with_opts, run_tier0_sweep, search_vault, RecordRequest, ResolutionFields,
     SearchOptions,
@@ -10,7 +10,7 @@ use ag_mem_hooks::run_hook_cli;
 use ag_mem_mcp::run_mcp_stdio;
 use ag_mem_store::{
     ensure_data_layout, normalize_scope_branch, write_file_atomic_secure, OpenProfile,
-    RuntimeStore, VaultStore,
+    RuntimeStore, VaultStore, WorkspacePolicy,
 };
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{
@@ -25,7 +25,7 @@ use std::str::FromStr;
 #[command(
     name = "ag-memory",
     version,
-    about = "ag-memory v9.0.0 (Schema v9) — offline, zero-ML, 3-Zone Index Map SQLite project & global memory engine with lexical code anchors, quality/scope gates, and Dreaming"
+    about = "ag-memory (Schema v10 / Config v4) — offline, zero-ML, 3-Zone Index Map SQLite project & global memory engine with lexical + PathExists code anchors, quality/scope gates, and run-keyed Dreaming"
 )]
 struct Cli {
     /// Override data directory (precedence: --data-dir > AG_MEMORY_DIR > $XDG_DATA_HOME/ag-memory > ~/.local/share/ag-memory)
@@ -58,7 +58,7 @@ enum SynonymsCmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Show parsed config.toml, explicit v3 sparse overrides, and optional effective merged config
+    /// Show parsed config.toml, explicit v4 sparse overrides, and optional effective merged config
     Show {
         #[arg(long)]
         effective: bool,
@@ -71,11 +71,11 @@ enum ConfigCmd {
     Path,
     /// Strictly validate config.toml syntax, version, and bounds
     Validate,
-    /// Reset config.toml to sparse default v3 template (`config_version = 3`)
+    /// Reset config.toml to sparse default v4 template (`config_version = 4`)
     Reset,
-    /// Update a dotted key in sparse v3 config.toml (automatically compacts v1/v2 without writing defaults)
+    /// Update a dotted key in sparse v4 config.toml (automatically compacts v1/v2/v3 without writing defaults)
     Set { key: String, value: String },
-    /// Remove a dotted override key from sparse v3 config.toml
+    /// Remove a dotted override key from sparse v4 config.toml
     Unset { key: String },
 }
 
@@ -96,7 +96,7 @@ enum Commands {
     Hook { mode: String },
     /// Run pure-std cancellable MCP stdio server
     Mcp,
-    /// Periodic GC gate check (coord_leases, 3-way Dreaming readiness, __global__ sweep, prune, backup, optional spawn)
+    /// Periodic GC gate check (coord_leases, priority-tiered Dreaming readiness, __global__ sweep, prune, backup, optional spawn)
     GcGate {
         #[arg(long, default_value = "cron")]
         trigger: String,
@@ -107,7 +107,7 @@ enum Commands {
         #[arg(last = true)]
         spawn_cmd: Vec<String>,
     },
-    /// Manually evaluate readiness or trigger GC for a project
+    /// Lightweight local sweep & readiness evaluation (use `gc-gate --trigger=manual -- ...` for manual spawn dispatch)
     GcNow {
         #[arg(long)]
         workspace: Option<String>,
@@ -120,7 +120,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Show v9 diagnostics (zone3_blind_edit_rate, quality_gate_rejects, cold_archived_count, unverified_ttl_count, gc_runs)
+    /// Show v10 diagnostics (zone3_blind_edit_rate, quality_gate_rejects, cold_archived_count, unverified_ttl_count, gc_runs)
     Diagnose {
         #[arg(long)]
         workspace: Option<String>,
@@ -131,7 +131,7 @@ enum Commands {
         #[arg(long, default_value_t = 14)]
         days: i64,
     },
-    /// Initialize fresh 3-plane SQLite v9 data layout
+    /// Initialize fresh 3-plane SQLite v10 data layout
     Init,
     /// Mark a directory as a qualified ag-memory project root (.ag-memory-root)
     InitProject { dir: Option<PathBuf> },
@@ -160,7 +160,7 @@ enum Commands {
         #[command(subcommand)]
         sub: ProjectCmd,
     },
-    /// Verify storage integrity, Schema v9, FTS parity, sidecar_sandbox, config v3, synonyms, MANIFEST, mcp_config, and optional gitleaks
+    /// Verify storage integrity, Schema v10, FTS parity, sidecar_sandbox, config v4, synonyms, MANIFEST, mcp_config, and optional gitleaks
     Doctor {
         #[arg(long)]
         fix: bool,
@@ -184,7 +184,7 @@ enum Commands {
         #[arg(long)]
         scope: Option<String>,
     },
-    /// Audit drift, pathless review, sparse aliases, and near-duplicates
+    /// Audit drift, unverified_ttl review, sparse aliases, and near-duplicates
     Audit {
         #[arg(long)]
         workspace: Option<String>,
@@ -280,7 +280,7 @@ enum Commands {
         #[arg(long, default_value = "project")]
         scope: String,
     },
-    /// List open conflicts, stale drift alerts, and optional pathless review candidates
+    /// List open conflicts and drift alerts
     Conflicts {
         #[arg(long)]
         workspace: Option<String>,
@@ -288,10 +288,8 @@ enum Commands {
         project_id: Option<String>,
         #[arg(long)]
         scope: Option<String>,
-        #[arg(long)]
-        include_review: bool,
     },
-    /// Resolve a conflict, DRIFT-M-*, or REVIEW-M-* item
+    /// Resolve an explicit conflict (M-*) or drift alert (DRIFT-M-*)
     ResolveConflict {
         conflict_id: String,
         #[arg(long)]
@@ -325,8 +323,6 @@ enum Commands {
         project_id: Option<String>,
         #[arg(long, default_value = "project")]
         scope: String,
-        #[arg(long)]
-        mark_gc_complete: bool,
     },
     /// Manage hot-reloaded synonyms.toml
     Synonyms {
@@ -563,7 +559,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                     "*",
                     &cfg,
                     cfg.drift.gc_sweep_deadline_sec * 1000,
-                    false,
                 )?;
                 return Ok(serde_json::json!({
                     "scope": "global",
@@ -571,14 +566,19 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                     "sweep": rep,
                 }));
             }
+            let policy = WorkspacePolicy::from_env();
+            let now = now_ts();
             let target_pid = if workspace.is_some() || project_id.is_some() {
-                let (_, _, vp, pid) = resolve_target(
+                let (_, wctx, vp, pid) = resolve_target(
                     layout,
                     workspace.as_deref(),
                     project_id.as_deref(),
                     Scope::Project,
                     false,
                 )?;
+                if let Some(ref c) = wctx {
+                    policy.check_path(&c.root_path)?;
+                }
                 if dry_run {
                     let Some(v) = VaultStore::open_ro(&vp)? else {
                         return Ok(serde_json::json!({
@@ -588,18 +588,43 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                             "skip_reason_code": "vault_missing",
                         }));
                     };
-                    let slug = RuntimeStore::open_ro(&layout.runtime_db())?
-                        .and_then(|r| r.get_project_by_id(&pid).ok().flatten())
-                        .map(|p| p.slug)
+                    let rt_ro = RuntimeStore::open_ro(&layout.runtime_db())?;
+                    let proj_opt = rt_ro
+                        .as_ref()
+                        .and_then(|r| r.get_project_by_id(&pid).ok().flatten());
+                    let slug = proj_opt
+                        .as_ref()
+                        .map(|p| p.slug.clone())
+                        .or_else(|| wctx.as_ref().map(|c| c.slug.clone()))
                         .unwrap_or_default();
-                    let (rdy, _) = evaluate_project_readiness(
+                    let root_path = proj_opt
+                        .as_ref()
+                        .map(|p| p.root_path.clone())
+                        .or_else(|| wctx.as_ref().map(|c| c.root_path.clone()))
+                        .unwrap_or_default();
+                    let gc_state = rt_ro
+                        .as_ref()
+                        .and_then(|r| r.get_gc_state(&pid).ok())
+                        .unwrap_or_else(|| ag_mem_types::GcStateRecord {
+                            project_id: pid.clone(),
+                            dispatch_state: "idle".to_string(),
+                            ..ag_mem_types::GcStateRecord::default()
+                        });
+                    let dry_trigger = if force {
+                        GcTriggerMode::Manual
+                    } else {
+                        GcTriggerMode::Cron
+                    };
+                    let (rdy, _) = evaluate_project_readiness_with_state(
                         &v,
                         &pid,
                         &slug,
+                        &root_path,
                         &cfg,
-                        GcTriggerMode::Manual,
+                        dry_trigger,
                         force,
-                        now_ts(),
+                        now,
+                        &gc_state,
                     )?;
                     return Ok(serde_json::json!({
                         "dry_run": true,
@@ -612,16 +637,27 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                     let mut rows = Vec::new();
                     if let Some(rt) = RuntimeStore::open_ro(&layout.runtime_db())? {
                         for p in rt.list_projects()? {
+                            if !policy.allows_path(&p.root_path) {
+                                continue;
+                            }
                             let vp = layout.vaults_dir().join(&p.vault_file);
                             if let Some(v) = VaultStore::open_ro(&vp)? {
-                                let (rdy, _) = evaluate_project_readiness(
+                                let gc_state = rt.get_gc_state(&p.project_id)?;
+                                let dry_trigger = if force {
+                                    GcTriggerMode::Manual
+                                } else {
+                                    GcTriggerMode::Cron
+                                };
+                                let (rdy, _) = evaluate_project_readiness_with_state(
                                     &v,
                                     &p.project_id,
                                     &p.slug,
+                                    &p.root_path,
                                     &cfg,
-                                    GcTriggerMode::Manual,
+                                    dry_trigger,
                                     force,
-                                    now_ts(),
+                                    now,
+                                    &gc_state,
                                 )?;
                                 rows.push(rdy);
                             }
@@ -704,6 +740,14 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
             )?;
             let root = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
             let vault = VaultStore::open_rw(&vp)?;
+            let _pin_guard = if vault
+                .get_memory(&memory_id)?
+                .is_some_and(|m| m.memory.pinned)
+            {
+                Some(ag_mem_store::HumanPinGuard::acquire_verified_human()?)
+            } else {
+                None
+            };
             let mem = op_verify(&vault, &pid, root, &memory_id)?;
             Ok(serde_json::json!({
                 "action": "verified",
@@ -777,7 +821,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 sc,
                 &ag_mem_store::WorkspacePolicy::Unrestricted,
                 None,
-                false,
                 7,
                 None,
                 None,
@@ -801,7 +844,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 sc,
                 &ag_mem_store::WorkspacePolicy::Unrestricted,
                 None,
-                true,
                 7,
                 None,
                 None,
@@ -826,7 +868,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 sc,
                 &ag_mem_store::WorkspacePolicy::Unrestricted,
                 None,
-                false,
                 days,
                 None,
                 None,
@@ -854,7 +895,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 sc,
                 &ag_mem_store::WorkspacePolicy::Unrestricted,
                 None,
-                false,
                 days,
                 level.as_deref(),
                 component.as_deref(),
@@ -866,7 +906,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
             workspace,
             project_id,
             scope,
-            include_review,
         } => {
             let cfg = layout.load_config_checked().0;
             let sc = parse_opt_scope(scope.as_deref())?;
@@ -879,7 +918,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 sc,
                 &ag_mem_store::WorkspacePolicy::Unrestricted,
                 None,
-                include_review,
                 7,
                 None,
                 None,
@@ -1141,7 +1179,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
             workspace,
             project_id,
             scope,
-            mark_gc_complete,
         } => {
             let cfg = layout.load_config_strict()?;
             let sc = Scope::from_str(&scope).map_err(AppError::invalid)?;
@@ -1177,7 +1214,6 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 def_br,
                 &cfg,
                 cfg.drift.gc_sweep_deadline_sec * 1000,
-                mark_gc_complete,
             )?;
             Ok(serde_json::to_value(rep)?)
         }

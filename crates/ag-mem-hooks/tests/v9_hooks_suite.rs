@@ -488,7 +488,7 @@ fn ac12_zone3_blind_vs_prefetched_edit_metrics() {
     )
     .unwrap();
 
-    let diag = op_inspect(&layout, &cfg, "diagnose", None, None, false, 7, None, None, 10).unwrap();
+    let diag = op_inspect(&layout, &cfg, "diagnose", None, None, 7, None, None, 10).unwrap();
     assert_eq!(diag["zone3_blind_edit_rate"], 0.5);
     assert_eq!(diag["metrics"]["zone3_blind_edits"], 1);
     assert_eq!(diag["metrics"]["zone3_prefetched_edits"], 1);
@@ -731,7 +731,7 @@ fn regression_compact_cursor_isolated_legacy_pid_synced_and_scoped_prefetch() {
         &cfg,
     )
     .unwrap();
-    let diag = op_inspect(&layout, &cfg, "diagnose", None, None, false, 7, None, None, 10).unwrap();
+    let diag = op_inspect(&layout, &cfg, "diagnose", None, None, 7, None, None, 10).unwrap();
     assert_eq!(diag["metrics"]["zone3_blind_edits"], 1);
     assert_eq!(diag["metrics"]["zone3_prefetched_edits"], 0);
 }

@@ -176,8 +176,8 @@ fn build_index_and_notice(
             if rendered.conflict_count > 0 {
                 maint.push(format!("conflicts={}", rendered.conflict_count));
             }
-            if rendered.drifted_count > 0 {
-                maint.push(format!("drifted={}", rendered.drifted_count));
+            if rendered.actionable_drifted_count > 0 {
+                maint.push(format!("drifted={}", rendered.actionable_drifted_count));
             }
             if rendered.pin_proposal_count > 0 {
                 maint.push(format!("pin_proposals={}", rendered.pin_proposal_count));
@@ -185,7 +185,7 @@ fn build_index_and_notice(
             if !maint.is_empty() {
                 let hint = if rendered.pin_proposal_count > 0
                     && rendered.conflict_count == 0
-                    && rendered.drifted_count == 0
+                    && rendered.actionable_drifted_count == 0
                 {
                     "run `ag-memory review-pins` in terminal"
                 } else {

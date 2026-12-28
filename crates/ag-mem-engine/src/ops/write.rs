@@ -510,6 +510,29 @@ pub fn op_record_with_options(
                     Some(_) => {}
                 }
             } else if !near_dups.is_empty() && strict_dream {
+                for d in &near_dups {
+                    let sim = d.all_sim.max(d.title_sim);
+                    if sim >= 0.90 {
+                        if let Some(target) = v.get_memory(&d.memory_id)? {
+                            if target.memory.kind == req.kind && !target.memory.pinned {
+                                return Ok(RecordOutcome {
+                                    action: "rejected".to_string(),
+                                    memory_id: String::new(),
+                                    warnings: vec![format!(
+                                        "REJECTED_DREAM_NEAR_DUP: target={} (sim={:.2})",
+                                        d.memory_id, sim
+                                    )],
+                                    reconcile_token: None,
+                                    candidates: vec![serde_json::json!({
+                                        "memory_id": d.memory_id,
+                                        "similarity": (sim * 1000.0).round() / 1000.0,
+                                    })],
+                                    reject_code: Some("REJECTED_DREAM_NEAR_DUP".to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
                 warnings.push(format!(
                     "DREAM_NEAR_DUP_CANDIDATE:{}",
                     near_dups[0].memory_id

@@ -330,8 +330,11 @@ fn g23_mxn_cross_binding_and_unresolved_symbol_warning() {
         &["alpha".into(), "ghost".into()],
     );
     assert!(built.anchors.iter().any(|a| a.rel_path == "a.rs" && a.anchor_kind == AnchorKind::SymbolBlock));
-    assert!(built.anchors.iter().any(|a| a.rel_path == "b.rs" && a.anchor_kind == AnchorKind::FileStripped));
+    assert!(built.anchors.iter().any(|a| a.rel_path == "b.rs" && a.anchor_kind == AnchorKind::PathExists));
     assert_eq!(built.unresolved_symbols, vec!["ghost".to_string()]);
+    // Symbol-less memory still binds FileStripped
+    let sym_less = build_memory_anchors("M-23b", d.path().to_str().unwrap(), &["b.rs".into()], &[]);
+    assert!(sym_less.anchors.iter().any(|a| a.rel_path == "b.rs" && a.anchor_kind == AnchorKind::FileStripped));
 }
 
 #[test]

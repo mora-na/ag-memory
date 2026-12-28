@@ -761,7 +761,6 @@ fn cancel_token_multi_handle_and_telemetry_stats_interrupt() {
             None,
             &ag_mem_store::WorkspacePolicy::Unrestricted,
             None,
-            false,
             7,
             None,
             None,

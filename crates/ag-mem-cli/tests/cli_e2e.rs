@@ -710,6 +710,8 @@ fn cli_full_matrix_install_config_synonyms_lifecycle_closure_and_restore() {
     let sc_txt = std::fs::read_to_string(sidecar_dir.join("sidecar.json")).unwrap();
     assert!(!sc_txt.contains("{{"), "unresolved placeholder in sidecar.json: {sc_txt}");
     assert!(sc_txt.contains("{DUE_PROJECT_ID}"), "missing DUE_PROJECT_ID hook in sidecar prompt");
+    assert!(sc_txt.contains("{DISPATCH_RUN_ID}"), "missing DISPATCH_RUN_ID hook in sidecar prompt");
+    assert!(!sc_txt.contains("mark_gc_complete"), "removed mark_gc_complete must not appear in sidecar prompt");
     let sc_json: Value = serde_json::from_str(&sc_txt).unwrap();
     assert!(sc_json["sandbox"]["read_write_paths"]
         .as_array()
@@ -778,7 +780,7 @@ fn cli_full_matrix_install_config_synonyms_lifecycle_closure_and_restore() {
     let mid = rec["memory_id"].as_str().unwrap().to_string();
 
     let _ = run_ok(&["sweep", "--workspace", repo_dir.to_str().unwrap()]);
-    let _ = run_ok(&["conflicts", "--workspace", repo_dir.to_str().unwrap(), "--include-review"]);
+    let _ = run_ok(&["conflicts", "--workspace", repo_dir.to_str().unwrap()]);
     let _ = run_ok(&["stats", "--days", "7"]);
     let _ = run_ok(&["logs", "--limit", "10"]);
     let rp = run_ok(&["review-pins", "--scope", "global"]);
@@ -999,7 +1001,7 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
         .collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "ag-memory_store");
-    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "9.0.0");
+    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "10.0.0");
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
 
     // Backup v2 -> Record -> Atomic staging restore -> verify reverted

@@ -160,6 +160,7 @@ pub enum AnchorKind {
     ConfigKey,
     FileStripped,
     DirListing,
+    PathExists,
 }
 
 impl AnchorKind {
@@ -169,6 +170,7 @@ impl AnchorKind {
             Self::ConfigKey => "config_key",
             Self::FileStripped => "file_stripped",
             Self::DirListing => "dir_listing",
+            Self::PathExists => "path_exists",
         }
     }
 }
@@ -181,6 +183,7 @@ impl FromStr for AnchorKind {
             "config_key" => Ok(Self::ConfigKey),
             "file_stripped" => Ok(Self::FileStripped),
             "dir_listing" => Ok(Self::DirListing),
+            "path_exists" => Ok(Self::PathExists),
             other => Err(format!("invalid anchor_kind: {other}")),
         }
     }
@@ -359,6 +362,8 @@ pub struct MemoryStateRecord {
     pub drift_status: DriftStatus,
     pub drifted_since: i64,
     pub verified_at: i64,
+    #[serde(default)]
+    pub last_checked_at: i64,
     pub hit_count: i64,
     pub useful_count: i64,
     pub dismissed_count: i64,
@@ -496,6 +501,8 @@ pub struct GcLeaseRecord {
     pub proc_start_us: i64,
     pub model_tier: String,
     pub event_ids: Vec<i64>,
+    #[serde(default)]
+    pub dispatch_run_id: String,
     pub status: String,
     pub created_at: i64,
     pub expires_at: i64,
@@ -575,12 +582,16 @@ pub struct ToolMetricRecord {
 pub struct GcStateRecord {
     pub project_id: String,
     pub last_gc_at: i64,
+    #[serde(default)]
+    pub last_audit_at: i64,
     pub last_sweep_at: i64,
     pub last_sweep_outcome: String,
     pub fail_count: i64,
     pub next_retry_at: i64,
     pub last_outcome: String,
     pub dispatch_state: String,
+    #[serde(default)]
+    pub dispatch_run_id: String,
     pub dispatch_conv_id: String,
     pub dispatched_at: i64,
     pub dispatch_pending_before: i64,
@@ -588,7 +599,15 @@ pub struct GcStateRecord {
     #[serde(default)]
     pub dispatch_reason: String,
     #[serde(default)]
-    pub dispatch_work_digest: String,
+    pub dispatch_pre_gov_digest: String,
+    #[serde(default)]
+    pub last_gov_digest: String,
+    #[serde(default)]
+    pub last_gov_settled_at: i64,
+    #[serde(default)]
+    pub gov_no_progress_count: i64,
+    #[serde(default)]
+    pub gov_cooldown_until: i64,
     pub updated_at: i64,
 }
 

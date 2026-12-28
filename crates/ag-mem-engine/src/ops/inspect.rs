@@ -17,7 +17,6 @@ pub fn op_inspect(
     action: &str,
     workspace_path: Option<&str>,
     project_id: Option<&str>,
-    include_review: bool,
     days: i64,
     level: Option<&str>,
     component: Option<&str>,
@@ -32,7 +31,6 @@ pub fn op_inspect(
         None,
         &WorkspacePolicy::Unrestricted,
         None,
-        include_review,
         days,
         level,
         component,
@@ -74,7 +72,6 @@ pub fn op_inspect_filtered(
     scope: Option<Scope>,
     policy: &WorkspacePolicy,
     synonyms: Option<&SynonymsStore>,
-    include_review: bool,
     days: i64,
     level: Option<&str>,
     component: Option<&str>,
@@ -222,8 +219,7 @@ pub fn op_inspect_filtered(
                 ));
             }
 
-            let stale_cut = now - cfg.drift.auto_archive_days.max(1) * 86_400;
-            let pathless_cut = now - cfg.drift.pathless_review_days.max(1) * 86_400;
+            let stale_cut = now - cfg.drift.stale_drift_task_days.max(1) * 86_400;
             let mut project_reports = Vec::new();
 
             for (pid, slug, vp) in targets {
@@ -247,7 +243,6 @@ pub fn op_inspect_filtered(
                 let mut drifted_memories = Vec::new();
                 let mut stale_drift = Vec::new();
                 let mut unverified_ttl_count = 0usize;
-                let mut pathless_review = Vec::new();
                 let mut pin_proposals = Vec::new();
 
                 for (idx, m) in active.iter().enumerate() {
@@ -284,18 +279,6 @@ pub fn op_inspect_filtered(
                             stale_drift.push(format!("DRIFT-{}", m.memory.id));
                         }
                     }
-                    if m.memory.scope == Scope::Project
-                        && !m.memory.pinned
-                        && m.memory.paths.is_empty()
-                        && m.state.verified_at.max(m.memory.updated_at) < pathless_cut
-                    {
-                        pathless_review.push(serde_json::json!({
-                            "conflict_id": format!("REVIEW-{}", m.memory.id),
-                            "memory_id": m.memory.id,
-                            "title": m.memory.title,
-                            "updated_at": m.memory.updated_at,
-                        }));
-                    }
                     if m.state.pin_proposed_at > 0 && !m.memory.pinned {
                         pin_proposals.push(serde_json::json!({
                             "memory_id": m.memory.id,
@@ -320,9 +303,6 @@ pub fn op_inspect_filtered(
                         })
                         .collect();
                     items.extend(drifted_memories.clone());
-                    if include_review {
-                        items.extend(pathless_review.clone());
-                    }
                     project_reports.push(serde_json::json!({
                         "project_id": pid,
                         "slug": slug,
@@ -352,8 +332,6 @@ pub fn op_inspect_filtered(
                         "unverified_ttl_count": unverified_ttl_count,
                         "drifted_memories": drifted_memories,
                         "stale_drift_count": stale_drift.len(),
-                        "pathless_review_count": pathless_review.len(),
-                        "pathless_review": pathless_review,
                         "pin_proposals": pin_proposals,
                         "near_duplicates": near_dups,
                         "near_duplicates_scanned": dup_scanned,

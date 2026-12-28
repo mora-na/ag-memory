@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ag-mem-cli"
-version = "9.0.0"
+version = "10.0.0"
 dependencies = [
  "ag-mem-engine",
  "ag-mem-hooks",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "ag-mem-engine"
-version = "9.0.0"
+version = "10.0.0"
 dependencies = [
  "ag-mem-store",
  "ag-mem-text",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "ag-mem-hooks"
-version = "9.0.0"
+version = "10.0.0"
 dependencies = [
  "ag-mem-engine",
  "ag-mem-store",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "ag-mem-mcp"
-version = "9.0.0"
+version = "10.0.0"
 dependencies = [
  "ag-mem-engine",
  "ag-mem-store",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "ag-mem-store"
-version = "9.0.0"
+version = "10.0.0"
 dependencies = [
  "ag-mem-store",
  "ag-mem-text",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "ag-mem-text"
-version = "9.0.0"
+version = "10.0.0"
 dependencies = [
  "ag-mem-types",
  "arc-swap",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "ag-mem-types"
-version = "9.0.0"
+version = "10.0.0"
 dependencies = [
  "chrono",
  "dirs",

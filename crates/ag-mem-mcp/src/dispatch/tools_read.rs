@@ -358,10 +358,6 @@ pub(super) fn tool_inspect(
         .and_then(Value::as_str)
         .map(|s| Scope::from_str(s).map_err(AppError::invalid))
         .transpose()?;
-    let include_review = args
-        .get("include_review")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let days = args.get("days").and_then(Value::as_i64).unwrap_or(7);
     let level = args.get("level").and_then(Value::as_str);
     let component = args.get("component").and_then(Value::as_str);
@@ -375,7 +371,6 @@ pub(super) fn tool_inspect(
         scope,
         &ctx.policy,
         Some(&ctx.synonyms),
-        include_review,
         days,
         level,
         component,

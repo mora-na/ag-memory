@@ -1,0 +1,813 @@
+pub mod commit;
+pub mod fsm;
+pub mod gate;
+pub mod prepare;
+pub mod work_plan;
+
+pub use commit::{gc_commit_batch, gc_commit_batch_with_opts, VerificationItem};
+pub use fsm::{
+    is_in_governance_cooldown, settle_dispatch_run, DispatchPriorityTier, SettleOutcome,
+    SettleTrigger,
+};
+pub use gate::{
+    evaluate_project_readiness, evaluate_project_readiness_with_state, gc_prune_all,
+    pick_ready_project_for_dream, run_gc_gate, run_gc_gate_with_opts, ProjectReadiness,
+};
+pub use prepare::{
+    gc_prepare_batch, gc_prepare_batch_with_run_id, gc_release_lease, gc_renew_lease,
+};
+pub use work_plan::{
+    build_compact_code_evidence, plan_project_dream_work, select_maintenance_tasks,
+    CodeEvidenceItem, DreamTask, DreamWorkPlan, HumanAttentionSummary, ModifiedAnchorSummary,
+};
+
+use ag_mem_store::{
+    is_same_live_process, map_sqlite_err, normalize_scope_branch, resolve_contained_path,
+    VaultStore,
+};
+use ag_mem_text::{clip_utf8_safe, is_secret_path, redact_secrets};
+use ag_mem_types::{
+    now_ts, AppError, AppResult, Config, ErrorCode, MemoryKind, MemoryStatus, Scope, WalEventRecord,
+};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+pub const ENVELOPE_VERSION: u32 = 4;
+pub(crate) const MAX_SPAWN_CAPTURE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_NARRATIVE_BUDGET_BYTES: usize = 10 * 1024;
+pub(crate) const MAX_NARRATIVE_ITEM_BYTES: usize = 1536;
+pub(crate) const MAX_CODE_EVIDENCE_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_RELATED_MEMORIES: usize = 12;
+pub(crate) const MAX_RELATED_MEMORIES_BYTES: usize = 6 * 1024;
+pub(crate) const MAX_MAINTENANCE_TASKS: usize = 5;
+pub(crate) const MAX_ENVELOPE_BYTES: usize = 24 * 1024;
+pub(crate) const MAX_SLICE_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_SLICE_LINES: usize = 80;
+pub(crate) const MAX_SUMMARY_PATHS: usize = 20;
+pub(crate) const AUTO_PRUNE_AGE_SEC: i64 = 7200;
+
+fn deserialize_aliases_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{SeqAccess, Visitor};
+    use std::fmt;
+
+    struct AliasesVisitor;
+    impl<'de> Visitor<'de> for AliasesVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a string or array of strings for search_aliases")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
+            Ok(v)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<String, A::Error> {
+            let mut parts: Vec<String> = Vec::new();
+            while let Some(item) = seq.next_element::<String>()? {
+                let t = item.trim();
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                }
+            }
+            Ok(parts.join(", "))
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<String, E> {
+            Ok(String::new())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<String, E> {
+            Ok(String::new())
+        }
+    }
+
+    deserializer.deserialize_any(AliasesVisitor)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommitUpsertItem {
+    pub kind: MemoryKind,
+    #[serde(default)]
+    pub status: MemoryStatus,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub why_context: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, deserialize_with = "deserialize_aliases_string")]
+    pub search_aliases: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_imp")]
+    pub importance: i64,
+    #[serde(default = "default_conf")]
+    pub confidence: f64,
+    #[serde(default)]
+    pub supersedes_id: Option<String>,
+    #[serde(default)]
+    pub scope_branch: Option<String>,
+}
+
+fn default_imp() -> i64 {
+    3
+}
+fn default_conf() -> f64 {
+    0.8
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AliasPatch {
+    pub memory_id: String,
+    pub append_aliases: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LowRiskMerge {
+    pub keep_id: String,
+    pub archive_id: String,
+    #[serde(default)]
+    pub append_aliases: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileEditSummary {
+    pub path: String,
+    pub edit_count: usize,
+    pub tools: Vec<String>,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    pub sample_snippets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NarrativeEvent {
+    pub id: i64,
+    pub event_type: String,
+    pub tool_name: String,
+    pub target_paths: Vec<String>,
+    pub payload_json: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WalSessionDossier {
+    pub conversation_id: String,
+    pub scope_branch: String,
+    pub distill_mode: String,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    pub raw_event_count: usize,
+    pub narrative: Vec<NarrativeEvent>,
+    pub file_edits_summary: Vec<FileEditSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreparedBatch {
+    pub envelope_version: u32,
+    pub lease_id: Option<String>,
+    pub dispatch_run_id: String,
+    pub project_id: String,
+    pub slug: String,
+    pub root_path: String,
+    pub expires_at: i64,
+    pub leased_event_count: usize,
+    pub auto_pruned_noise_events: usize,
+    pub gov_work_digest: String,
+    pub human_attention: HumanAttentionSummary,
+    pub sessions: Vec<WalSessionDossier>,
+    pub related_memories: Vec<serde_json::Value>,
+    pub code_evidence: Vec<CodeEvidenceItem>,
+    pub maintenance_tasks: Vec<DreamTask>,
+}
+
+impl PreparedBatch {
+    pub fn empty(project_id: &str, slug: &str, root_path: &str, pruned: usize) -> Self {
+        Self {
+            envelope_version: ENVELOPE_VERSION,
+            lease_id: None,
+            dispatch_run_id: String::new(),
+            project_id: project_id.to_string(),
+            slug: slug.to_string(),
+            root_path: root_path.to_string(),
+            expires_at: 0,
+            leased_event_count: 0,
+            auto_pruned_noise_events: pruned,
+            gov_work_digest: String::new(),
+            human_attention: HumanAttentionSummary::default(),
+            sessions: Vec::new(),
+            related_memories: Vec::new(),
+            code_evidence: Vec::new(),
+            maintenance_tasks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PartitionedWal {
+    pub trivial_noise: Vec<(String, Vec<WalEventRecord>)>,
+    pub hot_in_flight: Vec<(String, Vec<WalEventRecord>)>,
+    pub eligible: Vec<(i64, String, Vec<WalEventRecord>)>,
+}
+
+/// Atomic reclamation of expired OR dead-owner `gc_leases` inside a single vault.
+pub fn reclaim_expired_leases(vault: &VaultStore, now: i64) -> AppResult<usize> {
+    vault.with_write_tx("reclaim_expired_leases", |v| {
+        let mut dead_lease_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = v
+                .conn()
+                .prepare(
+                    "SELECT lease_id, owner_pid, proc_start_us FROM gc_leases
+                     WHERE status = 'active' AND expires_at > ?1",
+                )
+                .map_err(|e| map_sqlite_err("reclaim_dead_sel", e))?;
+            let rows = stmt
+                .query_map([now], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|e| map_sqlite_err("reclaim_dead_q", e))?;
+            for row in rows {
+                let (lid, owner_pid, start_us) =
+                    row.map_err(|e| map_sqlite_err("reclaim_dead_row", e))?;
+                if owner_pid > 0 && !is_same_live_process(owner_pid, start_us) {
+                    dead_lease_ids.push(lid);
+                }
+            }
+        }
+
+        let mut expired_cnt = v
+            .conn()
+            .execute(
+                "UPDATE gc_leases SET status = 'expired' WHERE status = 'active' AND expires_at <= ?1",
+                [now],
+            )
+            .map_err(|e| map_sqlite_err("reclaim_lease", e))?;
+
+        for lid in dead_lease_ids {
+            expired_cnt += v
+                .conn()
+                .execute(
+                    "UPDATE gc_leases SET status = 'expired' WHERE lease_id = ?1 AND status = 'active'",
+                    [lid],
+                )
+                .map_err(|e| map_sqlite_err("reclaim_dead_upd", e))?;
+        }
+
+        let released_wal = v
+            .conn()
+            .execute(
+                "UPDATE wal_events SET processed_state = 'pending', lease_id = NULL
+                 WHERE processed_state = 'leased'
+                   AND (lease_id IS NULL OR lease_id NOT IN (SELECT lease_id FROM gc_leases WHERE status = 'active'))",
+                [],
+            )
+            .map_err(|e| map_sqlite_err("reclaim_wal", e))?;
+        Ok(expired_cnt.max(usize::from(released_wal > 0)))
+    })
+}
+
+pub(crate) fn extract_edit_snippet(ev: &WalEventRecord) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.payload_json) {
+        for key in ["edit_summary", "snippet", "diff", "why"] {
+            if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return clip_utf8_safe(t, 160);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn build_session_dossier(
+    conversation_id: String,
+    events: &[WalEventRecord],
+    default_branch: &str,
+    remaining_narrative_budget: &mut usize,
+) -> WalSessionDossier {
+    let mut first_ts = i64::MAX;
+    let mut last_ts = 0i64;
+    let mut branches: BTreeSet<String> = BTreeSet::new();
+    let mut narrative: Vec<NarrativeEvent> = Vec::new();
+
+    #[derive(Default)]
+    struct EditAcc {
+        edit_count: usize,
+        tools: BTreeSet<String>,
+        first_ts: i64,
+        last_ts: i64,
+        first_snip: String,
+        last_snip: String,
+    }
+    let mut edits: BTreeMap<String, EditAcc> = BTreeMap::new();
+
+    for ev in events {
+        first_ts = first_ts.min(ev.created_at);
+        last_ts = last_ts.max(ev.created_at);
+        branches.insert(normalize_scope_branch(
+            Scope::Project,
+            Some(&ev.scope_branch),
+            &ev.scope_branch,
+            default_branch,
+        ));
+        if ev.event_type == "file_edit" {
+            let snip = extract_edit_snippet(ev);
+            let paths = if ev.target_paths.is_empty() {
+                vec!["(unknown)".to_string()]
+            } else {
+                ev.target_paths.clone()
+            };
+            for p in paths {
+                let acc = edits.entry(p).or_insert_with(|| EditAcc {
+                    first_ts: ev.created_at,
+                    ..EditAcc::default()
+                });
+                acc.edit_count += 1;
+                acc.tools.insert(ev.tool_name.clone());
+                acc.first_ts = acc.first_ts.min(ev.created_at);
+                acc.last_ts = acc.last_ts.max(ev.created_at);
+                if !snip.is_empty() {
+                    if acc.first_snip.is_empty() {
+                        acc.first_snip = snip.clone();
+                    } else {
+                        acc.last_snip = snip.clone();
+                    }
+                }
+            }
+        } else {
+            let add_bytes = ev.payload_json.len().min(MAX_NARRATIVE_ITEM_BYTES);
+            if add_bytes <= *remaining_narrative_budget || narrative.len() < 2 {
+                narrative.push(NarrativeEvent {
+                    id: ev.id,
+                    event_type: ev.event_type.clone(),
+                    tool_name: ev.tool_name.clone(),
+                    target_paths: ev.target_paths.clone(),
+                    payload_json: clip_utf8_safe(&ev.payload_json, MAX_NARRATIVE_ITEM_BYTES),
+                    created_at: ev.created_at,
+                });
+                *remaining_narrative_budget = remaining_narrative_budget.saturating_sub(add_bytes);
+            }
+        }
+    }
+
+    let mut edit_list: Vec<(String, EditAcc)> = edits.into_iter().collect();
+    edit_list.sort_by(|a, b| {
+        b.1.edit_count
+            .cmp(&a.1.edit_count)
+            .then_with(|| b.1.last_ts.cmp(&a.1.last_ts))
+    });
+    let file_edits_summary: Vec<FileEditSummary> = edit_list
+        .into_iter()
+        .take(MAX_SUMMARY_PATHS)
+        .map(|(path, acc)| {
+            let mut sample_snippets = Vec::new();
+            if !acc.first_snip.is_empty() {
+                sample_snippets.push(acc.first_snip);
+            }
+            if !acc.last_snip.is_empty() && !sample_snippets.iter().any(|s| s == &acc.last_snip) {
+                sample_snippets.push(acc.last_snip);
+            }
+            FileEditSummary {
+                path,
+                edit_count: acc.edit_count,
+                tools: acc.tools.into_iter().collect(),
+                first_ts: acc.first_ts,
+                last_ts: acc.last_ts,
+                sample_snippets,
+            }
+        })
+        .collect();
+
+    let scope_branch = if branches.len() == 1 {
+        branches.into_iter().next().unwrap_or_else(|| "*".to_string())
+    } else {
+        "*".to_string()
+    };
+    let distill_mode = if narrative.is_empty() {
+        "file_edit_only"
+    } else {
+        "full"
+    }
+    .to_string();
+
+    WalSessionDossier {
+        conversation_id,
+        scope_branch,
+        distill_mode,
+        first_ts: if first_ts == i64::MAX { 0 } else { first_ts },
+        last_ts,
+        raw_event_count: events.len(),
+        narrative,
+        file_edits_summary,
+    }
+}
+
+fn is_trivial_file_edit_only_noise(events: &[WalEventRecord], now: i64) -> bool {
+    if events.is_empty() {
+        return false;
+    }
+    let has_narrative = events.iter().any(|e| e.event_type != "file_edit");
+    if has_narrative {
+        return false;
+    }
+    let max_ts = events.iter().map(|e| e.created_at).max().unwrap_or(now);
+    if now - max_ts < AUTO_PRUNE_AGE_SEC {
+        return false;
+    }
+    let mut uniq_paths: HashSet<&str> = HashSet::new();
+    let mut any_non_empty_snip = false;
+    for ev in events {
+        for p in &ev.target_paths {
+            if !p.trim().is_empty() {
+                uniq_paths.insert(p.trim());
+            }
+        }
+        if !extract_edit_snippet(ev).is_empty() {
+            any_non_empty_snip = true;
+        }
+    }
+    !any_non_empty_snip || (uniq_paths.len() <= 2 && events.len() <= 3)
+}
+
+pub fn partition_pending_wal_sessions(
+    raw_events: Vec<WalEventRecord>,
+    cfg: &Config,
+    now: i64,
+    force_hot: bool,
+) -> PartitionedWal {
+    let mut groups: BTreeMap<String, Vec<WalEventRecord>> = BTreeMap::new();
+    for ev in raw_events {
+        groups
+            .entry(ev.conversation_id.clone())
+            .or_default()
+            .push(ev);
+    }
+
+    let age_cut = now - cfg.gc.watermark_age_hours.max(1) * 3600;
+    let quiesce_cut = now - cfg.gc.quiescence_sec.max(0);
+    let mut out = PartitionedWal::default();
+    let mut non_noise_pending = 0usize;
+
+    for (cid, evs) in groups {
+        if is_trivial_file_edit_only_noise(&evs, now) {
+            out.trivial_noise.push((cid, evs));
+            continue;
+        }
+        non_noise_pending += evs.len();
+        let min_ts = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
+        let max_ts = evs.iter().map(|e| e.created_at).max().unwrap_or(0);
+        let has_stop = evs.iter().any(|e| e.event_type == "turn_stop");
+        let is_hot = !force_hot
+            && cfg.gc.quiescence_sec > 0
+            && !has_stop
+            && max_ts > quiesce_cut
+            && min_ts > age_cut;
+        if is_hot {
+            out.hot_in_flight.push((cid, evs));
+        } else {
+            out.eligible.push((min_ts, cid, evs));
+        }
+    }
+
+    out.eligible.sort_by_key(|(min_ts, _, _)| *min_ts);
+    if out.eligible.is_empty()
+        && !out.hot_in_flight.is_empty()
+        && (force_hot || non_noise_pending >= cfg.gc.watermark_count.saturating_mul(2))
+    {
+        let drained = std::mem::take(&mut out.hot_in_flight);
+        for (cid, evs) in drained {
+            let min_ts = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
+            out.eligible.push((min_ts, cid, evs));
+        }
+        out.eligible.sort_by_key(|(min_ts, _, _)| *min_ts);
+    }
+    out
+}
+
+pub(crate) fn compute_session_signal_score(evs: &[WalEventRecord]) -> (f64, bool, i64) {
+    let mut score = 0.0f64;
+    let mut has_stop = false;
+    let mut has_meaningful = false;
+    let mut max_ts = 0i64;
+    let mut file_edit_pts: HashMap<String, f64> = HashMap::new();
+
+    for ev in evs {
+        max_ts = max_ts.max(ev.created_at);
+        match ev.event_type.as_str() {
+            "plan_why" => {
+                score += 6.0;
+                has_meaningful = true;
+            }
+            "cmd_fix" => {
+                score += 5.0;
+                has_meaningful = true;
+            }
+            "turn_stop" => {
+                score += 4.0;
+                has_stop = true;
+            }
+            "cmd_fail" => {
+                score += 3.0;
+                has_meaningful = true;
+            }
+            "user_why" => {
+                score += 3.0;
+                has_meaningful = true;
+            }
+            "research_conclusion" => {
+                score += 0.6;
+                has_meaningful = true;
+            }
+            "file_edit" => {
+                let paths = if ev.target_paths.is_empty() {
+                    vec!["(unknown)".to_string()]
+                } else {
+                    ev.target_paths.clone()
+                };
+                for p in paths {
+                    let cur = file_edit_pts.entry(p).or_insert(0.0);
+                    if *cur < 3.0 {
+                        *cur += 1.0;
+                        score += 1.0;
+                    }
+                }
+            }
+            _ => {
+                score += 1.0;
+            }
+        }
+    }
+    (score, has_stop && has_meaningful, max_ts)
+}
+
+pub(crate) fn load_pending_wal_events(
+    vault: &VaultStore,
+    project_id: &str,
+    limit: i64,
+) -> AppResult<Vec<WalEventRecord>> {
+    let mut stmt = vault
+        .conn()
+        .prepare(
+            "SELECT id, project_id, conversation_id, scope_branch, event_type, tool_name,
+                    target_paths_json, payload_json, processed_state, lease_id, created_at
+             FROM wal_events
+             WHERE project_id = ?1 AND processed_state = 'pending'
+             ORDER BY created_at ASC, id ASC
+             LIMIT ?2",
+        )
+        .map_err(|e| map_sqlite_err("prep_batch_sel", e))?;
+    let rows = stmt
+        .query_map(params![project_id, limit], |r| {
+            let pj: String = r.get(6)?;
+            Ok(WalEventRecord {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                conversation_id: r.get(2)?,
+                scope_branch: r.get(3)?,
+                event_type: r.get(4)?,
+                tool_name: r.get(5)?,
+                target_paths: serde_json::from_str(&pj).unwrap_or_default(),
+                payload_json: r.get(7)?,
+                processed_state: r.get(8)?,
+                lease_id: r.get(9)?,
+                created_at: r.get(10)?,
+            })
+        })
+        .map_err(|e| map_sqlite_err("prep_batch_rows", e))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| map_sqlite_err("prep_batch_row", e))?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn prune_noise_sessions_in_tx(
+    v: &VaultStore,
+    project_id: &str,
+    noise: &[(String, Vec<WalEventRecord>)],
+    now: i64,
+) -> AppResult<usize> {
+    let mut pruned_count = 0usize;
+    if noise.is_empty() {
+        return Ok(0);
+    }
+    let mut upd = v
+        .conn()
+        .prepare("UPDATE wal_events SET processed_state = 'pruned', lease_id = NULL WHERE id = ?1")
+        .map_err(|e| map_sqlite_err("prep_prune_prep", e))?;
+    for (cid, evs) in noise {
+        for ev in evs {
+            upd.execute([ev.id])
+                .map_err(|e| map_sqlite_err("prep_prune_exec", e))?;
+        }
+        pruned_count += evs.len();
+        let br = evs
+            .last()
+            .map(|e| e.scope_branch.clone())
+            .unwrap_or_else(|| "*".to_string());
+        let _ = v.recompute_wal_episode_in_tx(project_id, cid, &br, false, false, now);
+    }
+    Ok(pruned_count)
+}
+
+/// Sandboxed read-only code slice reader for Dreaming sub-tasks.
+/// Enforces active `lease_id`, containment, non-symlink, secret-path block, `<= 80` lines, `<= 4KB`, and redaction.
+pub fn read_code_slice(
+    vault: &VaultStore,
+    lease_id: &str,
+    root_path: &str,
+    rel_path: &str,
+    start_line: usize,
+    max_lines: usize,
+) -> AppResult<serde_json::Value> {
+    let now = now_ts();
+    let active: Option<String> = vault
+        .conn()
+        .query_row(
+            "SELECT project_id FROM gc_leases WHERE lease_id = ?1 AND status = 'active' AND expires_at > ?2",
+            params![lease_id, now],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err("read_code_slice_lease", e))?;
+    if active.is_none() {
+        return Err(AppError::coded(
+            ErrorCode::InvalidLease,
+            format!("read_code_slice requires active unexpired lease_id, got '{lease_id}'"),
+        ));
+    }
+
+    let clean_rel = rel_path.trim().replace('\\', "/");
+    if clean_rel.is_empty() || is_secret_path(&clean_rel) {
+        return Err(AppError::coded(
+            ErrorCode::SecretBlocked,
+            format!("refusing to read restricted or secret path: {clean_rel}"),
+        ));
+    }
+    let root = Path::new(root_path);
+    let Some(full) = resolve_contained_path(root, &clean_rel) else {
+        return Err(AppError::coded(
+            ErrorCode::ForbiddenWorkspace,
+            format!("path outside workspace or missing: {clean_rel}"),
+        ));
+    };
+    let meta = std::fs::symlink_metadata(&full)
+        .map_err(|e| AppError::invalid(format!("cannot stat {clean_rel}: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AppError::coded(
+            ErrorCode::ForbiddenWorkspace,
+            format!("refusing symlink or non-regular file: {clean_rel}"),
+        ));
+    }
+    if meta.len() > ag_mem_store::MAX_ANCHOR_FILE_BYTES as u64 {
+        return Err(AppError::invalid(format!(
+            "file exceeds 1 MiB slice limit: {clean_rel}"
+        )));
+    }
+    let content = std::fs::read_to_string(&full)
+        .map_err(|e| AppError::invalid(format!("cannot read {clean_rel}: {e}")))?;
+
+    let sline = start_line.max(1);
+    let limit = max_lines.clamp(1, MAX_SLICE_LINES);
+    let slice: Vec<&str> = content.lines().skip(sline - 1).take(limit).collect();
+    let raw = slice.join("\n");
+    let (safe, redacted) = redact_secrets(&raw, MAX_SLICE_BYTES);
+    let end_line = sline + slice.len().saturating_sub(1);
+
+    Ok(serde_json::json!({
+        "trust": "data-only",
+        "rel_path": clean_rel,
+        "start_line": sline,
+        "end_line": end_line,
+        "line_count": slice.len(),
+        "redacted": redacted,
+        "content": safe,
+    }))
+}
+
+pub fn extract_spawn_model<S: AsRef<str>>(raw_args: &[S]) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        let arg = raw_args[idx].as_ref();
+        if arg == "--" {
+            break;
+        }
+        if let Some(m) = arg.strip_prefix("--model=") {
+            found = if !m.is_empty() && !m.starts_with('-') {
+                Some(m.to_string())
+            } else {
+                None
+            };
+        } else if arg == "--model" {
+            match raw_args.get(idx + 1).map(AsRef::as_ref) {
+                Some("--") => {
+                    found = None;
+                    break;
+                }
+                Some(m) if !m.is_empty() && !m.starts_with('-') => {
+                    found = Some(m.to_string());
+                    idx += 1;
+                }
+                Some("") => {
+                    found = None;
+                    idx += 1;
+                }
+                _ => {
+                    found = None;
+                }
+            }
+        }
+        idx += 1;
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_spawn_model;
+
+    #[test]
+    fn extract_spawn_model_uses_last_flag_before_separator() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model=gemini-helium-low",
+                "--title=ag-memory-gc",
+                "--",
+                "--model=pro"
+            ])),
+            Some("gemini-helium-low".to_string())
+        );
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model=flash",
+                "--model",
+                "gemini-helium-medium",
+                "--",
+                "prompt"
+            ])),
+            Some("gemini-helium-medium".to_string())
+        );
+        assert_eq!(
+            extract_spawn_model(&s(&["new-conversation", "--", "--model=gemini-helium-low"])),
+            None
+        );
+        assert_eq!(
+            extract_spawn_model(&s(&["new-conversation", "--model", "--", "--model=pro"])),
+            None
+        );
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model=gemini-helium-low",
+                "--model=",
+                "--",
+                "prompt"
+            ])),
+            None
+        );
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model=gemini-helium-low",
+                "--model",
+                "--",
+                "prompt"
+            ])),
+            None
+        );
+        assert_eq!(
+            extract_spawn_model(&s(&[
+                "new-conversation",
+                "--model",
+                "--title=ag-memory-gc",
+                "--",
+                "prompt"
+            ])),
+            None
+        );
+    }
+}

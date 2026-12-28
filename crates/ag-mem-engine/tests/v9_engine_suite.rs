@@ -695,7 +695,7 @@ fn ac2_ac17_reconcile_cas_pin_guard_and_read_code_slice() {
 
     // Blind dismiss of SymbolMissing MUST be refused!
     std::fs::write(repo.join("src/svc.rs"), "pub fn renamed() {}\n").unwrap();
-    run_tier0_sweep_at(&pv, None, "p_cas", root, "main", &cfg, 5000, false, now_ts()).unwrap();
+    run_tier0_sweep_at(&pv, None, "p_cas", root, "main", &cfg, 5000, now_ts()).unwrap();
     let dismiss_err = op_resolve_conflict(
         &pv,
         "p_cas",
@@ -714,6 +714,7 @@ fn ac2_ac17_reconcile_cas_pin_guard_and_read_code_slice() {
         &pv,
         "p_cas",
         "proj",
+        root,
         &cfg,
         GcTriggerMode::Cron,
         false,
@@ -778,6 +779,11 @@ fn ac2_ac17_reconcile_cas_pin_guard_and_read_code_slice() {
     );
     assert_eq!(arch_pin.unwrap_err().code(), ErrorCode::PinnedImmutable);
 
+    // Pure-governance concurrency mutex blocks a duplicate lease while `lid` is still active
+    let dup_gov = gc_prepare_batch(&pv, "p_cas", "proj", root, "flash", 20, &cfg_gc).unwrap();
+    assert!(dup_gov.lease_id.is_none(), "concurrent governance lease must be blocked");
+    gc_release_lease(&pv, None, &lid).unwrap();
+
     // Re-prepare & commit rejecting tautological dream parrot
     let lid2 = gc_prepare_batch(&pv, "p_cas", "proj", root, "flash", 20, &cfg_gc)
         .unwrap()
@@ -822,21 +828,20 @@ fn ac2_ac17_reconcile_cas_pin_guard_and_read_code_slice() {
         .unwrap();
     gc_release_lease(&pv, None, &lid3).unwrap();
 
-    // inspect(action="diagnose") succeeds and exposes v9 fields
+    // inspect(action="diagnose") succeeds and exposes v10 fields
     let diag = op_inspect(
         &layout,
         &cfg,
         "diagnose",
         None,
         None,
-        false,
         7,
         None,
         None,
         10,
     )
     .unwrap();
-    assert_eq!(diag["schema_version"], 9);
+    assert_eq!(diag["schema_version"], ag_mem_types::SCHEMA_VERSION);
     assert!(diag.get("zone3_blind_edit_rate").is_some());
     assert!(diag.get("cold_archived_count").is_some());
     assert!(diag.get("unverified_ttl_count").is_some());
@@ -1012,7 +1017,6 @@ fn regression_supersede_fk_order_companion_relocate_and_global_prune() {
         "stats",
         None,
         None,
-        false,
         7,
         None,
         None,

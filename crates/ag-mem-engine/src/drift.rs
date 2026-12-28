@@ -4,7 +4,8 @@ use ag_mem_store::{
     RuntimeStore, VaultStore,
 };
 use ag_mem_types::{
-    now_ts, AppResult, Config, DriftStatus, MemoryFull, MemoryStatus, Scope, GLOBAL_PROJECT_ID,
+    now_ts, AnchorKind, AppResult, Config, DriftStatus, MemoryFull, MemoryStatus, Scope,
+    GLOBAL_PROJECT_ID,
 };
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
@@ -97,10 +98,12 @@ fn is_cold_archive_eligible(
     }
 }
 
-/// Tier-0 deterministic sweep (v9):
-/// - P4: 90-day `unverified_ttl` for `__global__` and anchorless project memories.
+/// Tier-0 deterministic sweep (v10):
+/// - P4: `review_ttl_days` `unverified_ttl` for `__global__` and anchorless project memories.
 /// - P11: 7-condition conservative `active -> cold_archived` (never touches pinned or conflict targets).
 /// - Branch-aware cold anchor verification with 3-layer Squash/Rebase merge detection.
+/// - Auto-upgrades auxiliary `FileStripped` anchors to `PathExists` for symbol-anchored non-pinned memories.
+/// - Decoupled `last_checked_at` round-robin scheduling (NEVER mutates `verified_at` or `gc_state`).
 /// - Lazy `git mv -M80%` rename hints on `PathMissing`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_tier0_sweep(
@@ -111,7 +114,6 @@ pub fn run_tier0_sweep(
     default_branch: &str,
     cfg: &Config,
     deadline_ms: u64,
-    mark_gc_complete: bool,
 ) -> AppResult<Tier0SweepReport> {
     let now = now_ts();
     run_tier0_sweep_at(
@@ -122,7 +124,6 @@ pub fn run_tier0_sweep(
         default_branch,
         cfg,
         deadline_ms,
-        mark_gc_complete,
         now,
     )
 }
@@ -136,7 +137,6 @@ pub fn run_tier0_sweep_at(
     default_branch: &str,
     cfg: &Config,
     deadline_ms: u64,
-    mark_gc_complete: bool,
     now: i64,
 ) -> AppResult<Tier0SweepReport> {
     let t0 = Instant::now();
@@ -172,7 +172,7 @@ pub fn run_tier0_sweep_at(
         .collect();
 
     let mut active = vault.list_memories_by_status(Some(project_id), MemoryStatus::Active, 5000)?;
-    active.sort_by_key(|m| (m.state.verified_at, m.memory.updated_at));
+    active.sort_by_key(|m| (m.state.last_checked_at, m.memory.updated_at));
 
     let ttl_cutoff = now - cfg.drift.review_ttl_days.max(1) * 86_400;
     let stale_drift_cutoff = now - cfg.drift.stale_drift_auto_archive_days.max(1) * 86_400;
@@ -314,16 +314,21 @@ pub fn run_tier0_sweep_at(
         let is_anchorless = is_global_vault || m.memory.scope == Scope::Global || m.memory.paths.is_empty();
 
         if is_anchorless {
-            let last_checked = m.state.verified_at.max(m.memory.updated_at);
-            if !m.memory.pinned && m.state.drift_status == DriftStatus::Ok && last_checked < ttl_cutoff
+            let last_verified = m.state.verified_at.max(m.memory.updated_at);
+            if !m.memory.pinned && m.state.drift_status == DriftStatus::Ok && last_verified < ttl_cutoff
             {
                 let _ = vault.conn().execute(
-                    "UPDATE memory_state SET drift_status = 'unverified_ttl', drifted_since = ?1
+                    "UPDATE memory_state SET drift_status = 'unverified_ttl', drifted_since = ?1, last_checked_at = ?1
                      WHERE memory_id = ?2",
                     params![now, m.memory.id],
                 );
                 report.unverified_ttl_marked += 1;
                 index_changed = true;
+            } else {
+                let _ = vault.conn().execute(
+                    "UPDATE memory_state SET last_checked_at = ?1 WHERE memory_id = ?2",
+                    params![now, m.memory.id],
+                );
             }
             continue;
         }
@@ -350,6 +355,7 @@ pub fn run_tier0_sweep_at(
             }
         }
 
+        let mut forced_missing_paths: Vec<String> = Vec::new();
         let eff_anchors = if anchors.is_empty() {
             let b = build_memory_anchors(
                 &m.memory.id,
@@ -357,26 +363,92 @@ pub fn run_tier0_sweep_at(
                 &m.memory.paths,
                 &m.memory.symbols,
             );
-            if !b.anchors.is_empty() {
+            forced_missing_paths = b.missing_paths;
+            if !m.memory.pinned && !b.anchors.is_empty() {
                 let _ = vault.replace_memory_anchors(&m.memory.id, &b.anchors);
             }
             b.anchors
         } else {
-            anchors
+            // Auto-upgrade auxiliary FileStripped anchors to PathExists when memory has >=1 SymbolBlock/ConfigKey
+            let mut cur_anchors = anchors;
+            if !m.memory.pinned
+                && !m.memory.symbols.is_empty()
+                && cur_anchors
+                    .iter()
+                    .any(|a| matches!(a.anchor_kind, AnchorKind::SymbolBlock | AnchorKind::ConfigKey))
+                && cur_anchors
+                    .iter()
+                    .any(|a| a.anchor_kind == AnchorKind::FileStripped)
+            {
+                for a in &mut cur_anchors {
+                    if a.anchor_kind == AnchorKind::FileStripped
+                        && vault
+                            .conn()
+                            .execute(
+                                "UPDATE memory_anchors
+                                 SET anchor_kind = 'path_exists', block_hash = 'exists', updated_at = ?1
+                                 WHERE anchor_id = ?2",
+                                params![now, a.anchor_id],
+                            )
+                            .is_ok()
+                    {
+                        a.anchor_kind = AnchorKind::PathExists;
+                        a.block_hash = "exists".to_string();
+                        a.updated_at = now;
+                    }
+                }
+            }
+            cur_anchors
         };
 
+        if !forced_missing_paths.is_empty() {
+            let rmap = rename_cache
+                .get_or_insert_with(|| detect_git_renames_batch(&effective_root, 50));
+            for mp in &forced_missing_paths {
+                if let Some((_score, new_path)) = rmap.get(mp) {
+                    report
+                        .rename_hints
+                        .push((m.memory.id.clone(), mp.clone(), new_path.clone()));
+                }
+            }
+            let new_since = if m.state.drifted_since > 0 {
+                m.state.drifted_since
+            } else {
+                now
+            };
+            vault
+                .conn()
+                .execute(
+                    "UPDATE memory_state
+                     SET drift_status = 'path_missing', drifted_since = ?1, last_checked_at = ?2
+                     WHERE memory_id = ?3",
+                    params![new_since, now, m.memory.id],
+                )
+                .map_err(|e| map_sqlite_err("sweep_update_missing_state", e))?;
+            if m.state.drift_status == DriftStatus::Ok {
+                report.newly_drifted += 1;
+                index_changed = true;
+            }
+            continue;
+        }
+
         if eff_anchors.is_empty() {
-            // Still anchorless after attempted build -> subject to P4 TTL
-            let last_checked = m.state.verified_at.max(m.memory.updated_at);
-            if !m.memory.pinned && m.state.drift_status == DriftStatus::Ok && last_checked < ttl_cutoff
+            // Still anchorless after attempted build (e.g. non-UTF8/oversized files) -> P4 TTL
+            let last_verified = m.state.verified_at.max(m.memory.updated_at);
+            if !m.memory.pinned && m.state.drift_status == DriftStatus::Ok && last_verified < ttl_cutoff
             {
                 let _ = vault.conn().execute(
-                    "UPDATE memory_state SET drift_status = 'unverified_ttl', drifted_since = ?1
+                    "UPDATE memory_state SET drift_status = 'unverified_ttl', drifted_since = ?1, last_checked_at = ?1
                      WHERE memory_id = ?2",
                     params![now, m.memory.id],
                 );
                 report.unverified_ttl_marked += 1;
                 index_changed = true;
+            } else {
+                let _ = vault.conn().execute(
+                    "UPDATE memory_state SET last_checked_at = ?1 WHERE memory_id = ?2",
+                    params![now, m.memory.id],
+                );
             }
             continue;
         }
@@ -406,7 +478,7 @@ pub fn run_tier0_sweep_at(
             .conn()
             .execute(
                 "UPDATE memory_state
-                 SET drift_status = ?1, drifted_since = ?2, verified_at = ?3
+                 SET drift_status = ?1, drifted_since = ?2, last_checked_at = ?3
                  WHERE memory_id = ?4",
                 params![live.as_str(), new_since, now, m.memory.id],
             )
@@ -422,31 +494,6 @@ pub fn run_tier0_sweep_at(
 
     if index_changed {
         let _ = vault.bump_index_epoch(false);
-    }
-
-    if mark_gc_complete && !is_global_vault {
-        if let Some(rt) = runtime {
-            if rt.get_project_by_id(project_id)?.is_some() {
-                let mut st = rt.get_gc_state(project_id)?;
-                st.last_gc_at = now;
-                st.fail_count = 0;
-                st.next_retry_at = 0;
-                st.dispatch_state = "idle".to_string();
-                st.dispatch_conv_id.clear();
-                st.dispatched_at = 0;
-                st.dispatch_pending_before = 0;
-                st.dispatch_committed_before = 0;
-                st.last_outcome = if report.timed_out {
-                    "partial_timeout".to_string()
-                } else if report.skipped_unreadable_root {
-                    "ok_skipped_fs".to_string()
-                } else {
-                    "ok".to_string()
-                };
-                st.updated_at = now;
-                rt.save_gc_state(&st)?;
-            }
-        }
     }
 
     Ok(report)

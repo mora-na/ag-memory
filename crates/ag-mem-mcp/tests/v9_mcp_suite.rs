@@ -433,7 +433,7 @@ fn mcp_gc_ops_model_tier_defaults_to_gc_model_and_commit_reports_remaining_wal()
     // 3. Updating config.toml gc.model updates default recorded model_tier on next prepare_dream
     std::fs::write(
         layout.config_path(),
-        "config_version = 3\n[gc]\nmodel = \"gemini-helium-medium\"\n",
+        "config_version = 4\n[gc]\nmodel = \"gemini-helium-medium\"\n",
     )
     .unwrap();
     let prep2 = dispatch_tool(
@@ -663,4 +663,131 @@ fn mcp_gc_ops_contract_aliases_array_hot_wal_early_stop_and_compact_budget() {
     assert_eq!(commit["eligible_pending_wal_remaining"], 0);
     assert_eq!(commit["eligible_sessions_remaining"], 0);
     assert_eq!(commit["has_more_batches"], false);
+}
+
+#[test]
+fn v10_mcp_prepare_dream_verifications_multibatch_and_run_settlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let repo = dir.path().join("repo_v10_mcp");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"v10_mcp\"\n").unwrap();
+    let mut src = String::new();
+    for i in 0..4 {
+        src.push_str(&format!("pub fn sym_{i}() -> i32 {{\n    {i}\n}}\n\n"));
+    }
+    std::fs::write(repo.join("src/lib.rs"), &src).unwrap();
+    let root = repo.to_str().unwrap();
+
+    let ctx = McpContext::new(layout.clone(), vec![]);
+    let cancel = CancelToken::new();
+
+    // Schema exposes verifications, dispatch_run_id, final_batch, upserts[].status and omits mark_gc_complete
+    let tools = tool_definitions();
+    let gc_ops_tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "gc_ops")
+        .unwrap();
+    let props = &gc_ops_tool["inputSchema"]["properties"];
+    assert!(props.get("verifications").is_some());
+    assert!(props.get("dispatch_run_id").is_some());
+    assert!(props.get("final_batch").is_some());
+    assert!(props.get("mark_gc_complete").is_none());
+    assert!(props["upserts"]["items"]["properties"].get("status").is_some());
+
+    let mut mids = Vec::new();
+    for i in 0..4 {
+        let r = dispatch_tool(
+            &ctx,
+            "record",
+            &json!({
+                "workspace_path": root,
+                "kind": "decision",
+                "title": format!("MCP sym_{i} invariant"),
+                "summary": format!("sym_{i}() contract check"),
+                "why_context": format!("Ensures sym_{i} stability"),
+                "search_aliases": format!("sym{i} invariant{i} 稳定{i}"),
+                "paths": ["src/lib.rs"],
+                "symbols": [format!("sym_{i}")]
+            }),
+            &cancel,
+        )
+        .unwrap();
+        mids.push(r["memory_id"].as_str().unwrap().to_string());
+    }
+
+    // Mutate all 4 symbols and run tier0_sweep via MCP
+    let mut src2 = String::new();
+    for i in 0..4 {
+        src2.push_str(&format!("pub fn sym_{i}() -> i32 {{\n    {}\n}}\n\n", i + 50));
+    }
+    std::fs::write(repo.join("src/lib.rs"), &src2).unwrap();
+    let _ = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "workspace_path": root, "action": "tier0_sweep" }),
+        &cancel,
+    )
+    .unwrap();
+
+    // Prepare Envelope v4 via MCP with dispatch_run_id
+    let wctx = resolve_workspace(root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let proj = rt.get_project_by_root(&wctx.root_path).unwrap().unwrap();
+    let mut st = rt.get_gc_state(&proj.project_id).unwrap();
+    st.dispatch_state = "dispatched".to_string();
+    st.dispatch_run_id = "G-mcp-run-1".to_string();
+    st.dispatch_reason = "drift_due".to_string();
+    st.dispatched_at = now_ts();
+    st.updated_at = now_ts();
+    rt.save_gc_state(&st).unwrap();
+    drop(rt);
+
+    let prep = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({
+            "project_id": proj.project_id,
+            "action": "prepare_dream",
+            "dispatch_run_id": "G-mcp-run-1",
+            "limit": 100
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(prep["envelope_version"], 4);
+    assert_eq!(prep["dispatch_run_id"], "G-mcp-run-1");
+    let lid = prep["lease_id"].as_str().unwrap().to_string();
+
+    // Commit with 2 valid verifications + 1 mismatched revision -> drops symbol_modified from 4 -> 2 (<3)
+    // so has_more_batches=false and settles dispatch_state='idle'!
+    let commit = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({
+            "project_id": proj.project_id,
+            "action": "commit_dream",
+            "lease_id": lid,
+            "verifications": [
+                { "memory_id": mids[0], "expected_revision": 1, "reason": "code matches" },
+                { "memory_id": mids[1], "expected_revision": 1, "reason": "code matches" },
+                { "memory_id": mids[2], "expected_revision": 77, "reason": "bad rev" }
+            ],
+            "final_batch": true
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(commit["verified_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(commit["verification_rejected"].as_array().unwrap().len(), 1);
+    assert_eq!(commit["has_more_batches"], false);
+    assert_eq!(commit["settle_outcome"], "settled_idle");
+
+    let rt_chk = RuntimeStore::open_ro(&layout.runtime_db()).unwrap().unwrap();
+    let st_after = rt_chk.get_gc_state(&proj.project_id).unwrap();
+    assert_eq!(st_after.dispatch_state, "idle");
+    assert!(st_after.dispatch_run_id.is_empty());
 }

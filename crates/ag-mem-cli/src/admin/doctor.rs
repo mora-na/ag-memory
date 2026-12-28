@@ -2,14 +2,41 @@ use super::install::{effective_sidecar_cron, render_sidecar_value, sync_sidecar_
 use super::verify_manifest;
 use ag_mem_engine::extract_spawn_model;
 use ag_mem_store::{
-    assert_not_symlink, check_runtime_session_seen_columns, ensure_data_layout, map_sqlite_err,
-    migrate_with_pre_backup_v8_to_v9, OpenProfile, RuntimeStore, VaultStore,
+    assert_not_symlink, ensure_data_layout, map_sqlite_err, migrate_with_pre_backup,
+    move_to_trash, OpenProfile, RuntimeStore, VaultStore,
 };
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{now_ts, AppResult, DataLayout, CONFIG_VERSION, SCHEMA_VERSION};
 use rusqlite::{Connection, OpenFlags};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+fn find_orphan_wal_shm_files(layout: &DataLayout) -> Vec<PathBuf> {
+    let mut orphans = Vec::new();
+    for dir in [&layout.root, &layout.vaults_dir()] {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let base_name = if let Some(b) = name.strip_suffix("-wal") {
+                Some(b)
+            } else {
+                name.strip_suffix("-shm")
+            };
+            if let Some(base) = base_name {
+                if base.ends_with(".db") && !dir.join(base).exists() {
+                    orphans.push(p);
+                }
+            }
+        }
+    }
+    orphans.sort();
+    orphans
+}
 
 fn open_doctor_conn_rw(db_path: &Path) -> AppResult<Connection> {
     assert_not_symlink(db_path)?;
@@ -135,8 +162,8 @@ fn check_orphan_plugin_data(layout: &DataLayout) -> Option<String> {
     ))
 }
 
-/// Verify `ag-memory` v9 integrity, Schema v9, FTS parity, `sidecar_sandbox`, `config.toml` v3,
-/// `synonyms.toml`, bidirectional `MANIFEST.sha256`, `mcp_config.json`, and optional `gitleaks`.
+/// Verify `ag-memory` v10 integrity, Schema v10, FTS parity, `sidecar_sandbox`, `config.toml` v4,
+/// `synonyms.toml`, orphan `-wal`/`-shm` files, bidirectional `MANIFEST.sha256`, `mcp_config.json`, and optional `gitleaks`.
 /// CRITICAL: `fix == true` NEVER writes to `~/.gemini/config/**` (only explicit `sync_sidecar == true` does).
 pub fn cmd_doctor(
     layout: &DataLayout,
@@ -155,17 +182,17 @@ pub fn cmd_doctor(
             || layout.global_vault_db().exists()
             || layout.config_path().exists()
         {
-            let mig = migrate_with_pre_backup_v8_to_v9(layout)?;
+            let mig = migrate_with_pre_backup(layout)?;
             if !mig.migrated_dbs.is_empty() {
                 fixed_actions.push(format!(
-                    "migrated v8 -> v9: {} (backup: {})",
+                    "migrated -> v{SCHEMA_VERSION}: {} (backup: {})",
                     mig.migrated_dbs.join(", "),
                     mig.backup_dir.as_deref().unwrap_or("none")
                 ));
             }
             if mig.config_compacted {
                 fixed_actions.push(format!(
-                    "compacted config.toml -> v3 (pruned {} legacy keys)",
+                    "compacted config.toml -> v{CONFIG_VERSION} (pruned {} legacy keys)",
                     mig.config_pruned_defaults.len()
                 ));
             }
@@ -178,6 +205,24 @@ pub fn cmd_doctor(
         ] {
             if ensure_incremental_auto_vacuum(&p).unwrap_or(false) {
                 fixed_actions.push(format!("{name}: auto_vacuum=INCREMENTAL"));
+            }
+        }
+        for orphan in find_orphan_wal_shm_files(layout) {
+            if move_to_trash(&orphan).is_ok() {
+                fixed_actions.push(format!("trashed_orphan_sidecar: {}", orphan.display()));
+            }
+        }
+        if let Ok(rt_rw) =
+            RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::AdminRw)
+        {
+            if let Ok(pruned) = rt_rw.conn().execute(
+                "DELETE FROM gc_state
+                 WHERE NOT EXISTS (SELECT 1 FROM projects p WHERE p.project_id = gc_state.project_id)",
+                [],
+            ) {
+                if pruned > 0 {
+                    fixed_actions.push(format!("runtime.db: pruned_gc_state_orphans={pruned}"));
+                }
             }
         }
     }
@@ -199,7 +244,7 @@ pub fn cmd_doctor(
     let mut checks: Vec<serde_json::Value> = Vec::new();
     let mut ok_all = true;
 
-    // 1. config.toml (Config v3)
+    // 1. config.toml (Config v4)
     let loaded_cfg = layout.load_config_full();
     let cfg_ok = loaded_cfg.issue.is_none();
     if !cfg_ok {
@@ -214,7 +259,7 @@ pub fn cmd_doctor(
         "expected_config_version": CONFIG_VERSION,
         "explicit_keys_count": loaded_cfg.explicit_keys.len(),
         "legacy_warning": if loaded_cfg.config_version < CONFIG_VERSION {
-            Some("config.toml is older than v3; run `ag-memory doctor --fix` or `ag-memory install`")
+            Some("config.toml is older than v4; run `ag-memory doctor --fix` or `ag-memory install`")
         } else {
             None
         },
@@ -238,7 +283,7 @@ pub fn cmd_doctor(
         "error": syn_err,
     }));
 
-    // 3. Storage planes (Schema v9 + FTS parity)
+    // 3. Storage planes (Schema v10 + FTS parity)
     let mut rt_ver: Option<String> = None;
     let rt_ok = if layout.runtime_db().exists() {
         RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
@@ -325,8 +370,10 @@ pub fn cmd_doctor(
 
     // 4. Project vaults + independent sidecar_sandbox & sidecar_config checks
     let mut vault_checks = Vec::new();
-    let mut runtime_schema_issues: Vec<String> = Vec::new();
-    let mut legacy_compact_cur_count: i64 = 0;
+    let orphan_wal_shm_files: Vec<String> = find_orphan_wal_shm_files(layout)
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
     let mut uncovered_roots: Vec<String> = Vec::new();
     let mut sidecar_present = false;
     let mut sidecar_model: Option<String> = None;
@@ -398,10 +445,27 @@ pub fn cmd_doctor(
                         let sep_pos = tail.iter().position(|a| *a == "--");
                         let flag_slice = match sep_pos {
                             Some(pos) => {
-                                if !tail.get(pos + 1).is_some_and(|p| !p.trim().is_empty()) {
-                                    sidecar_config_issues.push(
-                                        "missing prompt after \"--\" separator in args".to_string(),
-                                    );
+                                match tail.get(pos + 1) {
+                                    Some(prompt) if !prompt.trim().is_empty() => {
+                                        if !prompt.contains("{DISPATCH_RUN_ID}") {
+                                            sidecar_config_issues.push(
+                                                "sidecar prompt missing required {DISPATCH_RUN_ID} placeholder"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        if prompt.contains("mark_gc_complete") {
+                                            sidecar_config_issues.push(
+                                                "sidecar prompt contains removed mark_gc_complete parameter"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        sidecar_config_issues.push(
+                                            "missing prompt after \"--\" separator in args"
+                                                .to_string(),
+                                        );
+                                    }
                                 }
                                 &tail[..pos]
                             }
@@ -469,15 +533,6 @@ pub fn cmd_doctor(
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        runtime_schema_issues = check_runtime_session_seen_columns(rt.conn()).unwrap_or_default();
-        legacy_compact_cur_count = rt
-            .conn()
-            .query_row(
-                "SELECT COUNT(*) FROM runtime_meta WHERE key LIKE 'compact_cur:%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
 
         if let Some(ro_paths) = sidecar_ro_paths.as_deref() {
             if let Ok(mut stmt) = rt.conn().prepare("SELECT root_path FROM project_roots") {
@@ -486,9 +541,16 @@ pub fn cmd_doctor(
                         if !Path::new(&rp).exists() {
                             continue;
                         }
-                        let covered = ro_paths
-                            .iter()
-                            .any(|base| ag_mem_types::path_matches_prefix(&rp, base));
+                        let rp_canon = std::fs::canonicalize(&rp)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| rp.clone());
+                        let covered = ro_paths.iter().any(|base| {
+                            let base_canon = std::fs::canonicalize(base)
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_else(|_| base.clone());
+                            ag_mem_types::path_matches_prefix(&rp, base)
+                                || ag_mem_types::path_matches_prefix(&rp_canon, &base_canon)
+                        });
                         if !covered {
                             uncovered_roots.push(rp);
                         }
@@ -693,8 +755,7 @@ pub fn cmd_doctor(
     }
     let sidecar_ok = uncovered_roots.is_empty();
     let sidecar_config_ok = !sidecar_present || sidecar_config_issues.is_empty();
-    let runtime_health_ok =
-        gc_state_orphans == 0 && runtime_schema_issues.is_empty() && legacy_compact_cur_count == 0;
+    let runtime_health_ok = gc_state_orphans == 0 && orphan_wal_shm_files.is_empty();
     if !runtime_health_ok || !sidecar_ok || !sidecar_config_ok {
         ok_all = false;
     }
@@ -723,11 +784,10 @@ pub fn cmd_doctor(
         "hint": if sidecar_config_ok { None } else { Some("run `ag-memory doctor --sync-sidecar`") },
     }));
     checks.push(serde_json::json!({
-        "check": "v9_runtime_health",
+        "check": "v10_runtime_health",
         "ok": runtime_health_ok,
         "gc_state_orphan_count": gc_state_orphans,
-        "legacy_compact_cur_count": legacy_compact_cur_count,
-        "runtime_schema_issues": runtime_schema_issues,
+        "orphan_wal_shm_files": orphan_wal_shm_files,
         "hint": if runtime_health_ok { None } else { Some("run `ag-memory doctor --fix`") },
     }));
 

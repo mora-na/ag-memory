@@ -28,6 +28,7 @@ pub struct RuntimeStore {
 pub struct CoordLeaseGuard<'a> {
     runtime: &'a RuntimeStore,
     lease_name: String,
+    inproc_key: String,
     is_outermost: bool,
 }
 
@@ -35,11 +36,11 @@ impl Drop for CoordLeaseGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut map) = INPROC_LEASES.lock() {
             let tid = std::thread::current().id();
-            if let Some((owner, count)) = map.get_mut(&self.lease_name) {
+            if let Some((owner, count)) = map.get_mut(&self.inproc_key) {
                 if *owner == tid {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
-                        map.remove(&self.lease_name);
+                        map.remove(&self.inproc_key);
                     }
                 }
             }
@@ -1045,9 +1046,10 @@ impl RuntimeStore {
         now: i64,
     ) -> AppResult<Option<CoordLeaseGuard<'_>>> {
         let tid = std::thread::current().id();
+        let inproc_key = format!("{}::{lease_name}", self.path.display());
         {
             let mut map = INPROC_LEASES.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((owner, count)) = map.get_mut(lease_name) {
+            if let Some((owner, count)) = map.get_mut(&inproc_key) {
                 if *owner != tid {
                     return Ok(None);
                 }
@@ -1055,27 +1057,29 @@ impl RuntimeStore {
                 return Ok(Some(CoordLeaseGuard {
                     runtime: self,
                     lease_name: lease_name.to_string(),
+                    inproc_key,
                     is_outermost: false,
                 }));
             }
-            map.insert(lease_name.to_string(), (tid, 1));
+            map.insert(inproc_key.clone(), (tid, 1));
         }
 
         match self.try_acquire_coord_lease_raw(lease_name, ttl_sec, now) {
             Ok(true) => Ok(Some(CoordLeaseGuard {
                 runtime: self,
                 lease_name: lease_name.to_string(),
+                inproc_key,
                 is_outermost: true,
             })),
             Ok(false) => {
                 if let Ok(mut map) = INPROC_LEASES.lock() {
-                    map.remove(lease_name);
+                    map.remove(&inproc_key);
                 }
                 Ok(None)
             }
             Err(e) => {
                 if let Ok(mut map) = INPROC_LEASES.lock() {
-                    map.remove(lease_name);
+                    map.remove(&inproc_key);
                 }
                 Err(e)
             }
@@ -1176,11 +1180,13 @@ impl RuntimeStore {
         let row = self
             .conn
             .query_row(
-                "SELECT project_id, last_gc_at, last_sweep_at, last_sweep_outcome,
+                "SELECT project_id, last_gc_at, last_audit_at, last_sweep_at, last_sweep_outcome,
                         fail_count, next_retry_at, last_outcome,
-                        dispatch_state, dispatch_conv_id, dispatched_at,
+                        dispatch_state, dispatch_run_id, dispatch_conv_id, dispatched_at,
                         dispatch_pending_before, dispatch_committed_before,
-                        dispatch_reason, dispatch_work_digest, updated_at
+                        dispatch_reason, dispatch_pre_gov_digest,
+                        last_gov_digest, last_gov_settled_at, gov_no_progress_count,
+                        gov_cooldown_until, updated_at
                  FROM gc_state WHERE project_id = ?1",
                 [project_id],
                 row_to_gc_state,
@@ -1198,11 +1204,13 @@ impl RuntimeStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT project_id, last_gc_at, last_sweep_at, last_sweep_outcome,
+                "SELECT project_id, last_gc_at, last_audit_at, last_sweep_at, last_sweep_outcome,
                         fail_count, next_retry_at, last_outcome,
-                        dispatch_state, dispatch_conv_id, dispatched_at,
+                        dispatch_state, dispatch_run_id, dispatch_conv_id, dispatched_at,
                         dispatch_pending_before, dispatch_committed_before,
-                        dispatch_reason, dispatch_work_digest, updated_at
+                        dispatch_reason, dispatch_pre_gov_digest,
+                        last_gov_digest, last_gov_settled_at, gov_no_progress_count,
+                        gov_cooldown_until, updated_at
                  FROM gc_state WHERE dispatch_state = 'dispatched'",
             )
             .map_err(|e| map_sqlite_err("list_dispatched_prep", e))?;
@@ -1226,47 +1234,113 @@ impl RuntimeStore {
         self.conn
             .execute(
                 "INSERT INTO gc_state(
-                    project_id, last_gc_at, last_sweep_at, last_sweep_outcome,
+                    project_id, last_gc_at, last_audit_at, last_sweep_at, last_sweep_outcome,
                     fail_count, next_retry_at, last_outcome,
-                    dispatch_state, dispatch_conv_id, dispatched_at,
+                    dispatch_state, dispatch_run_id, dispatch_conv_id, dispatched_at,
                     dispatch_pending_before, dispatch_committed_before,
-                    dispatch_reason, dispatch_work_digest, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    dispatch_reason, dispatch_pre_gov_digest,
+                    last_gov_digest, last_gov_settled_at, gov_no_progress_count,
+                    gov_cooldown_until, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
                 ON CONFLICT(project_id) DO UPDATE SET
                     last_gc_at = excluded.last_gc_at,
+                    last_audit_at = excluded.last_audit_at,
                     last_sweep_at = excluded.last_sweep_at,
                     last_sweep_outcome = excluded.last_sweep_outcome,
                     fail_count = excluded.fail_count,
                     next_retry_at = excluded.next_retry_at,
                     last_outcome = excluded.last_outcome,
                     dispatch_state = excluded.dispatch_state,
+                    dispatch_run_id = excluded.dispatch_run_id,
                     dispatch_conv_id = excluded.dispatch_conv_id,
                     dispatched_at = excluded.dispatched_at,
                     dispatch_pending_before = excluded.dispatch_pending_before,
                     dispatch_committed_before = excluded.dispatch_committed_before,
                     dispatch_reason = excluded.dispatch_reason,
-                    dispatch_work_digest = excluded.dispatch_work_digest,
+                    dispatch_pre_gov_digest = excluded.dispatch_pre_gov_digest,
+                    last_gov_digest = excluded.last_gov_digest,
+                    last_gov_settled_at = excluded.last_gov_settled_at,
+                    gov_no_progress_count = excluded.gov_no_progress_count,
+                    gov_cooldown_until = excluded.gov_cooldown_until,
                     updated_at = excluded.updated_at",
                 params![
                     st.project_id,
                     st.last_gc_at,
+                    st.last_audit_at,
                     st.last_sweep_at,
                     st.last_sweep_outcome,
                     st.fail_count.max(0),
                     st.next_retry_at,
                     st.last_outcome,
                     ds,
+                    st.dispatch_run_id,
                     st.dispatch_conv_id,
                     st.dispatched_at,
                     st.dispatch_pending_before,
                     st.dispatch_committed_before,
                     st.dispatch_reason,
-                    st.dispatch_work_digest,
+                    st.dispatch_pre_gov_digest,
+                    st.last_gov_digest,
+                    st.last_gov_settled_at,
+                    st.gov_no_progress_count.max(0),
+                    st.gov_cooldown_until,
                     st.updated_at,
                 ],
             )
             .map_err(|e| map_sqlite_err("save_gc_state", e))?;
         Ok(())
+    }
+
+    /// Execute a write closure on `runtime.db` inside a `BEGIN IMMEDIATE` transaction (or `SAVEPOINT`).
+    pub fn with_write_tx<T, F>(&self, name: &str, f: F) -> AppResult<T>
+    where
+        F: FnOnce(&RuntimeStore) -> AppResult<T>,
+    {
+        if self.conn.is_autocommit() {
+            self.conn
+                .execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| map_sqlite_err(&format!("{name}_begin"), e))?;
+            match f(self) {
+                Ok(v) => {
+                    self.conn
+                        .execute_batch("COMMIT;")
+                        .map_err(|e| map_sqlite_err(&format!("{name}_commit"), e))?;
+                    Ok(v)
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    Err(err)
+                }
+            }
+        } else {
+            let sp: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .take(40)
+                .collect();
+            let sp = if sp.is_empty() || sp.starts_with(|c: char| c.is_ascii_digit()) {
+                format!("sp_{sp}")
+            } else {
+                sp
+            };
+            self.conn
+                .execute_batch(&format!("SAVEPOINT {sp};"))
+                .map_err(|e| map_sqlite_err(&format!("{name}_sp_begin"), e))?;
+            match f(self) {
+                Ok(v) => {
+                    self.conn
+                        .execute_batch(&format!("RELEASE SAVEPOINT {sp};"))
+                        .map_err(|e| map_sqlite_err(&format!("{name}_sp_release"), e))?;
+                    Ok(v)
+                }
+                Err(err) => {
+                    let _ = self
+                        .conn
+                        .execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"));
+                    Err(err)
+                }
+            }
+        }
     }
 
     pub fn prune_old_runtime(&self, session_seen_days: i64, now: i64) -> AppResult<(usize, usize)> {
@@ -1311,19 +1385,25 @@ fn row_to_gc_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<GcStateRecord> {
     Ok(GcStateRecord {
         project_id: r.get(0)?,
         last_gc_at: r.get(1)?,
-        last_sweep_at: r.get(2)?,
-        last_sweep_outcome: r.get(3)?,
-        fail_count: r.get(4)?,
-        next_retry_at: r.get(5)?,
-        last_outcome: r.get(6)?,
-        dispatch_state: r.get(7)?,
-        dispatch_conv_id: r.get(8)?,
-        dispatched_at: r.get(9)?,
-        dispatch_pending_before: r.get(10)?,
-        dispatch_committed_before: r.get(11)?,
-        dispatch_reason: r.get(12)?,
-        dispatch_work_digest: r.get(13)?,
-        updated_at: r.get(14)?,
+        last_audit_at: r.get(2)?,
+        last_sweep_at: r.get(3)?,
+        last_sweep_outcome: r.get(4)?,
+        fail_count: r.get(5)?,
+        next_retry_at: r.get(6)?,
+        last_outcome: r.get(7)?,
+        dispatch_state: r.get(8)?,
+        dispatch_run_id: r.get(9)?,
+        dispatch_conv_id: r.get(10)?,
+        dispatched_at: r.get(11)?,
+        dispatch_pending_before: r.get(12)?,
+        dispatch_committed_before: r.get(13)?,
+        dispatch_reason: r.get(14)?,
+        dispatch_pre_gov_digest: r.get(15)?,
+        last_gov_digest: r.get(16)?,
+        last_gov_settled_at: r.get(17)?,
+        gov_no_progress_count: r.get(18)?,
+        gov_cooldown_until: r.get(19)?,
+        updated_at: r.get(20)?,
     })
 }
 
