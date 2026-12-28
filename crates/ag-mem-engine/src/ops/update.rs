@@ -1,8 +1,8 @@
 use super::target::{clean_paths, merge_alias_strings, validate_no_secrets};
 use super::UpdatePatch;
 use ag_mem_store::{
-    build_memory_anchors, map_sqlite_err, resolve_contained_path, verify_memory_anchors,
-    VaultStore,
+    build_memory_anchors, build_memory_anchors_cached, map_sqlite_err, resolve_contained_path,
+    verify_memory_anchors, verify_memory_anchors_cached, AnchorScanCache, VaultStore,
 };
 use ag_mem_text::{assign_module_scopes, clip_utf8_safe, scrub_text};
 use ag_mem_types::{
@@ -37,6 +37,17 @@ fn verify_and_reanchor_anchors_in_tx(
     existing: &MemoryFull,
     root_path: &str,
     now: i64,
+) -> AppResult<bool> {
+    let mut cache = AnchorScanCache::new();
+    verify_and_reanchor_anchors_in_tx_cached(vault, existing, root_path, now, &mut cache)
+}
+
+fn verify_and_reanchor_anchors_in_tx_cached(
+    vault: &VaultStore,
+    existing: &MemoryFull,
+    root_path: &str,
+    now: i64,
+    cache: &mut AnchorScanCache,
 ) -> AppResult<bool> {
     let memory_id = &existing.memory.id;
     if existing.memory.scope == Scope::Global || existing.memory.paths.is_empty() {
@@ -80,7 +91,7 @@ fn verify_and_reanchor_anchors_in_tx(
     let mut reanchored = false;
 
     if !anchors.is_empty() {
-        let vrep = verify_memory_anchors(root_path, &anchors);
+        let vrep = verify_memory_anchors_cached(root_path, &anchors, cache);
         match vrep.drift_status {
             DriftStatus::PathMissing | DriftStatus::SymbolMissing => {
                 return Err(AppError::invalid(format!(
@@ -90,11 +101,12 @@ fn verify_and_reanchor_anchors_in_tx(
                 )));
             }
             DriftStatus::SymbolModified | DriftStatus::FileModified => {
-                let built = build_memory_anchors(
+                let built = build_memory_anchors_cached(
                     memory_id,
                     root_path,
                     &existing.memory.paths,
                     &existing.memory.symbols,
+                    cache,
                 );
                 if !built.missing_paths.is_empty() || built.anchors.is_empty() {
                     return Err(AppError::invalid(format!(
@@ -103,7 +115,7 @@ fn verify_and_reanchor_anchors_in_tx(
                         built.anchors.len()
                     )));
                 }
-                let vrep2 = verify_memory_anchors(root_path, &built.anchors);
+                let vrep2 = verify_memory_anchors_cached(root_path, &built.anchors, cache);
                 if vrep2.drift_status != DriftStatus::Ok {
                     return Err(AppError::invalid(format!(
                         "refusing reanchor for {memory_id}: secondary anchor check returned '{}' ({})",
@@ -117,11 +129,12 @@ fn verify_and_reanchor_anchors_in_tx(
             DriftStatus::Ok | DriftStatus::UnverifiedTtl => {}
         }
     } else {
-        let built = build_memory_anchors(
+        let built = build_memory_anchors_cached(
             memory_id,
             root_path,
             &existing.memory.paths,
             &existing.memory.symbols,
+            cache,
         );
         if !built.missing_paths.is_empty() || built.anchors.is_empty() {
             return Err(AppError::invalid(format!(
@@ -130,7 +143,7 @@ fn verify_and_reanchor_anchors_in_tx(
                 built.anchors.len()
             )));
         }
-        let vrep2 = verify_memory_anchors(root_path, &built.anchors);
+        let vrep2 = verify_memory_anchors_cached(root_path, &built.anchors, cache);
         if vrep2.drift_status != DriftStatus::Ok {
             return Err(AppError::invalid(format!(
                 "refusing verify/reanchor for {memory_id}: secondary anchor check returned '{}' ({})",
@@ -170,6 +183,27 @@ pub fn op_verify_or_reanchor_in_tx(
     expected_revision: Option<i64>,
     now: i64,
 ) -> AppResult<VerifyReanchorOutcome> {
+    let mut cache = AnchorScanCache::new();
+    op_verify_or_reanchor_in_tx_cached(
+        vault,
+        project_id,
+        root_path,
+        memory_id,
+        expected_revision,
+        now,
+        &mut cache,
+    )
+}
+
+pub fn op_verify_or_reanchor_in_tx_cached(
+    vault: &VaultStore,
+    project_id: &str,
+    root_path: &str,
+    memory_id: &str,
+    expected_revision: Option<i64>,
+    now: i64,
+    cache: &mut AnchorScanCache,
+) -> AppResult<VerifyReanchorOutcome> {
     let existing = load_owned_memory(vault, project_id, memory_id)?;
     if existing.memory.pinned && !ag_mem_store::is_pin_admin_active() {
         return Err(AppError::coded(
@@ -196,7 +230,8 @@ pub fn op_verify_or_reanchor_in_tx(
     }
 
     let prev_drift_status = existing.state.drift_status;
-    let reanchored = verify_and_reanchor_anchors_in_tx(vault, &existing, root_path, now)?;
+    let reanchored =
+        verify_and_reanchor_anchors_in_tx_cached(vault, &existing, root_path, now, cache)?;
 
     let updated_rows = if let Some(exp_rev) = expected_revision {
         vault.conn().execute(
@@ -453,7 +488,26 @@ pub(super) fn op_update_in_tx(
                     )));
                 }
             } else {
-                let built = build_memory_anchors(memory_id, root_path, &new_paths, &new_syms);
+                let mut built = build_memory_anchors(memory_id, root_path, &new_paths, &new_syms);
+                if !patch.verify_ok {
+                    // Zero Self-Blessing: preserve existing stored anchor hashes/kinds for any
+                    // (rel_path, symbol_name) still present after the patch so editing paths/symbols
+                    // without verify_ok cannot silently wash SymbolModified/FileModified back to ok.
+                    let old_anchors = vault.list_memory_anchors(memory_id).unwrap_or_default();
+                    for anc in &mut built.anchors {
+                        if let Some(old) = old_anchors.iter().find(|o| {
+                            o.rel_path == anc.rel_path
+                                && o.symbol_name == anc.symbol_name
+                                && o.anchor_kind.is_precise_symbol()
+                                    == anc.anchor_kind.is_precise_symbol()
+                        }) {
+                            anc.anchor_kind = old.anchor_kind;
+                            anc.block_hash = old.block_hash.clone();
+                            anc.line_hint = old.line_hint;
+                            anc.end_line = old.end_line;
+                        }
+                    }
+                }
                 let live_status = if !built.missing_paths.is_empty() || built.anchors.is_empty() {
                     DriftStatus::PathMissing
                 } else {
@@ -655,6 +709,32 @@ pub fn op_restore(
                 existing.memory.status.as_str()
             )));
         }
+        let dup_active: Option<String> = v
+            .conn()
+            .query_row(
+                "SELECT id FROM memories
+                 WHERE project_id = ?1 AND scope_branch = ?2 AND content_hash = ?3
+                   AND status = 'active' AND id != ?4
+                 LIMIT 1",
+                params![
+                    existing.memory.project_id,
+                    existing.memory.scope_branch,
+                    existing.memory.content_hash,
+                    memory_id
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_err("op_restore_dup_chk", e))?;
+        if let Some(dup_id) = dup_active {
+            return Err(AppError::coded(
+                ErrorCode::ConflictRevisionMismatch,
+                format!(
+                    "cannot restore {memory_id}: active memory '{dup_id}' already has the same content_hash on branch '{}'",
+                    existing.memory.scope_branch
+                ),
+            ));
+        }
         let now = now_ts();
         v.conn()
             .execute(
@@ -676,19 +756,42 @@ pub fn op_restore(
                     existing.state.drifted_since,
                 )
             } else {
-                let built = build_memory_anchors(
-                    memory_id,
-                    root_path,
-                    &existing.memory.paths,
-                    &existing.memory.symbols,
-                );
-                v.replace_memory_anchors(memory_id, &built.anchors)?;
-                let ds = if !built.missing_paths.is_empty() || built.anchors.is_empty() {
-                    DriftStatus::PathMissing
+                // Zero Self-Blessing: verify existing stored anchors when present instead of
+                // unconditionally rebuilding fresh hashes from disk.
+                let existing_anchors = v.list_memory_anchors(memory_id).unwrap_or_default();
+                let ds = if !existing_anchors.is_empty() {
+                    let vrep = verify_memory_anchors(root_path, &existing_anchors);
+                    if vrep.drift_status == DriftStatus::Ok && !vrep.shifted_spans.is_empty() {
+                        for (aid, ns, ne) in &vrep.shifted_spans {
+                            let _ = v.conn().execute(
+                                "UPDATE memory_anchors SET line_hint = ?1, end_line = ?2 WHERE anchor_id = ?3",
+                                params![ns, ne, aid],
+                            );
+                        }
+                    }
+                    vrep.drift_status
                 } else {
-                    verify_memory_anchors(root_path, &built.anchors).drift_status
+                    let built = build_memory_anchors(
+                        memory_id,
+                        root_path,
+                        &existing.memory.paths,
+                        &existing.memory.symbols,
+                    );
+                    v.replace_memory_anchors(memory_id, &built.anchors)?;
+                    if !built.missing_paths.is_empty() || built.anchors.is_empty() {
+                        DriftStatus::PathMissing
+                    } else {
+                        verify_memory_anchors(root_path, &built.anchors).drift_status
+                    }
                 };
-                (ds, if ds == DriftStatus::Ok { 0 } else { now })
+                let since = if ds == DriftStatus::Ok {
+                    0
+                } else if existing.state.drifted_since > 0 {
+                    existing.state.drifted_since
+                } else {
+                    now
+                };
+                (ds, since)
             }
         } else {
             (DriftStatus::Ok, 0)

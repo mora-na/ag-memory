@@ -274,11 +274,12 @@ impl VaultStore {
             .conn()
             .prepare(
                 "INSERT INTO memory_anchors(
-                    memory_id, rel_path, symbol_name, anchor_kind, block_hash, line_hint, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    memory_id, rel_path, symbol_name, anchor_kind, block_hash, line_hint, end_line, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(memory_id, rel_path, symbol_name, anchor_kind) DO UPDATE SET
                     block_hash = excluded.block_hash,
                     line_hint = excluded.line_hint,
+                    end_line = excluded.end_line,
                     updated_at = excluded.updated_at",
             )
             .map_err(|e| map_sqlite_err("ins_mem_anchors_prep", e))?;
@@ -290,6 +291,7 @@ impl VaultStore {
                 a.anchor_kind.as_str(),
                 a.block_hash,
                 a.line_hint,
+                a.end_line,
                 a.updated_at,
             ])
             .map_err(|e| map_sqlite_err("ins_mem_anchors_exec", e))?;
@@ -301,7 +303,7 @@ impl VaultStore {
         let mut stmt = self
             .conn()
             .prepare(
-                "SELECT anchor_id, memory_id, rel_path, symbol_name, anchor_kind, block_hash, line_hint, updated_at
+                "SELECT anchor_id, memory_id, rel_path, symbol_name, anchor_kind, block_hash, line_hint, end_line, updated_at
                  FROM memory_anchors
                  WHERE memory_id = ?1
                  ORDER BY rel_path ASC, symbol_name ASC",
@@ -318,7 +320,8 @@ impl VaultStore {
                     anchor_kind: AnchorKind::from_str(&ak_s).unwrap_or(AnchorKind::FileStripped),
                     block_hash: r.get(5)?,
                     line_hint: r.get(6)?,
-                    updated_at: r.get(7)?,
+                    end_line: r.get(7)?,
+                    updated_at: r.get(8)?,
                 })
             })
             .map_err(|e| map_sqlite_err("list_anchors_q", e))?;

@@ -2,7 +2,7 @@ use ag_mem_store::{
     ctx_from_project_record, normalize_rel_path, resolve_workspace_with_mode, ResolveMode,
     RuntimeStore, WorkspaceContext,
 };
-use ag_mem_text::{contains_secret, is_secret_path, tokenize_query};
+use ag_mem_text::{detect_secrets, is_secret_path, tokenize_query};
 use ag_mem_types::{
     now_ts, AppError, AppResult, DataLayout, ErrorCode, Scope, GLOBAL_PROJECT_ID,
 };
@@ -137,10 +137,15 @@ pub fn validate_no_secrets(fields: &[(&str, &str)], scrubbing_enabled: bool) -> 
         return Ok(());
     }
     for (name, val) in fields {
-        if contains_secret(val) {
+        let findings = detect_secrets(val);
+        if let Some(f) = findings.first() {
+            let ctx = f.context_keyword.unwrap_or("none");
             return Err(AppError::coded(
                 ErrorCode::SecretBlocked,
-                format!("refusing to persist potential secret in field '{name}'"),
+                format!(
+                    "refusing to persist potential secret in field '{name}' (tier={}, rule={}, context={ctx}, token_len={})",
+                    f.tier, f.rule, f.token_len
+                ),
             ));
         }
     }

@@ -345,9 +345,10 @@ CREATE TABLE IF NOT EXISTS memory_anchors (
     memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
     rel_path TEXT NOT NULL,
     symbol_name TEXT NOT NULL DEFAULT '',
-    anchor_kind TEXT NOT NULL CHECK (anchor_kind IN ('symbol_block', 'config_key', 'file_stripped', 'dir_listing', 'path_exists')),
+    anchor_kind TEXT NOT NULL CHECK (anchor_kind IN ('symbol_block', 'type_signature', 'config_key', 'file_stripped', 'dir_listing', 'path_exists')),
     block_hash TEXT NOT NULL,
     line_hint INTEGER NOT NULL DEFAULT 0,
+    end_line INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     UNIQUE(memory_id, rel_path, symbol_name, anchor_kind)
 ) STRICT;
@@ -427,6 +428,11 @@ CREATE TABLE IF NOT EXISTS gc_leases (
     model_tier TEXT NOT NULL DEFAULT 'gemini-helium-low',
     event_ids_json TEXT NOT NULL DEFAULT '[]',
     dispatch_run_id TEXT NOT NULL DEFAULT '',
+    batch_index INTEGER NOT NULL DEFAULT 0,
+    pre_gov_digest TEXT NOT NULL DEFAULT '',
+    evidence_ledger_json TEXT NOT NULL DEFAULT '{}',
+    committed_at INTEGER NOT NULL DEFAULT 0,
+    read_slices_count INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'committed', 'released', 'expired')),
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
@@ -704,7 +710,17 @@ CREATE TABLE IF NOT EXISTS gc_runs (
     conversation_id TEXT NOT NULL DEFAULT '',
     duration_ms REAL NOT NULL DEFAULT 0.0 CHECK (duration_ms >= 0.0),
     readiness_json TEXT NOT NULL DEFAULT '[]',
-    error TEXT NOT NULL DEFAULT ''
+    error TEXT NOT NULL DEFAULT '',
+    settled_at INTEGER NOT NULL DEFAULT 0,
+    settle_outcome TEXT NOT NULL DEFAULT '',
+    batches_committed INTEGER NOT NULL DEFAULT 0,
+    distilled_events INTEGER NOT NULL DEFAULT 0,
+    written_count INTEGER NOT NULL DEFAULT 0,
+    verified_count INTEGER NOT NULL DEFAULT 0,
+    rejected_count INTEGER NOT NULL DEFAULT 0,
+    verification_rejected_count INTEGER NOT NULL DEFAULT 0,
+    read_slices_count INTEGER NOT NULL DEFAULT 0,
+    post_gov_digest TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_gc_runs_ts ON gc_runs(ts DESC);
@@ -2535,6 +2551,363 @@ pub fn migrate_all_to_v11(layout: &DataLayout) -> AppResult<Vec<String>> {
             if name.ends_with(".db") && name != "__global__.db" && p.is_file() {
                 let key = format!("vaults/{name}");
                 if migrate_vault_v10_to_v11(&p)? && !migrated.contains(&key) {
+                    migrated.push(key);
+                }
+            }
+        }
+    }
+    Ok(migrated)
+}
+
+/// Safe SQLite migration for a Vault DB from Schema v11 -> v12:
+/// - Rebuilds `memory_anchors` via 12-step trigger-safe copy (no `trg_anchor_pin_*` during copy)
+///   to expand CHECK constraint with `'type_signature'` and add `end_line`.
+/// - Adds 5 run/evidence columns to `gc_leases` idempotently.
+/// - Zero Self-Blessing upgrade: ONLY `pinned = 0 AND drift_status = 'ok'` memories with readable
+///   `root_path` may upgrade `symbol_block` container classes to `type_signature` / backfill `end_line`.
+pub fn migrate_vault_v11_to_v12(path: &Path, root_path: Option<&str>) -> AppResult<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    assert_not_symlink(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn =
+        Connection::open_with_flags(path, flags).map_err(|e| map_sqlite_err("mig_v12_open", e))?;
+    apply_common_pragmas(&conn, 3000, -8000, false)?;
+    register_pin_udf(&conn)?;
+
+    match read_schema_version_u32(&conn, "vault_meta")? {
+        Some(v) if v >= 12 => return Ok(false),
+        Some(11) => {}
+        Some(other) => {
+            return Err(AppError::coded(
+                ErrorCode::SchemaMismatch,
+                format!(
+                    "cannot migrate vault {} from schema version {other} to 12 (expected 11)",
+                    path.display()
+                ),
+            ));
+        }
+        None => {
+            init_vault_schema(&conn)?;
+            return Ok(true);
+        }
+    }
+
+    conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;")
+        .map_err(|e| map_sqlite_err("mig_v12_begin", e))?;
+    let res = (|| -> AppResult<()> {
+        // 1. Rebuild `memory_anchors` without pin triggers so `pinned=1` rows copy cleanly in non-TTY.
+        let end_line_expr = if has_column(&conn, "memory_anchors", "end_line") {
+            "end_line"
+        } else {
+            "0"
+        };
+        conn.execute_batch(
+            "CREATE TABLE memory_anchors_v12 (
+                anchor_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL,
+                symbol_name TEXT NOT NULL DEFAULT '',
+                anchor_kind TEXT NOT NULL CHECK (anchor_kind IN ('symbol_block', 'type_signature', 'config_key', 'file_stripped', 'dir_listing', 'path_exists')),
+                block_hash TEXT NOT NULL,
+                line_hint INTEGER NOT NULL DEFAULT 0,
+                end_line INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(memory_id, rel_path, symbol_name, anchor_kind)
+            ) STRICT;",
+        )
+        .map_err(|e| map_sqlite_err("mig_v12_create_anchors", e))?;
+
+        let copy_sql = format!(
+            "INSERT INTO memory_anchors_v12(
+                anchor_id, memory_id, rel_path, symbol_name, anchor_kind,
+                block_hash, line_hint, end_line, updated_at
+             )
+             SELECT anchor_id, memory_id, rel_path, symbol_name, anchor_kind,
+                    block_hash, line_hint, {end_line_expr}, updated_at
+             FROM memory_anchors;"
+        );
+        conn.execute_batch(&copy_sql)
+            .map_err(|e| map_sqlite_err("mig_v12_copy_anchors", e))?;
+        conn.execute_batch(
+            "DROP TABLE memory_anchors;
+             ALTER TABLE memory_anchors_v12 RENAME TO memory_anchors;
+             CREATE INDEX IF NOT EXISTS idx_anchors_mem ON memory_anchors(memory_id);
+             CREATE INDEX IF NOT EXISTS idx_anchors_path ON memory_anchors(rel_path);",
+        )
+        .map_err(|e| map_sqlite_err("mig_v12_swap_anchors", e))?;
+        conn.execute_batch(VAULT_ANCHORS_TRIGGERS_DDL)
+            .map_err(|e| map_sqlite_err("mig_v12_anchor_triggers", e))?;
+
+        // 2. Extend `gc_leases` idempotently.
+        for (col, ddl) in [
+            ("batch_index", "INTEGER NOT NULL DEFAULT 0"),
+            ("pre_gov_digest", "TEXT NOT NULL DEFAULT ''"),
+            ("evidence_ledger_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("committed_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("read_slices_count", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !has_column(&conn, "gc_leases", col) {
+                conn.execute_batch(&format!("ALTER TABLE gc_leases ADD COLUMN {col} {ddl};"))
+                    .map_err(|e| map_sqlite_err(&format!("mig_v12_lease_{col}"), e))?;
+            }
+        }
+
+        // 3. Zero Self-Blessing upgrade: ONLY `pinned=0 AND drift_status='ok'` rows whose
+        //    existing `symbol_block` hash STILL MATCHES disk!
+        if let Some(root) = root_path.filter(|s| !s.is_empty() && Path::new(s).is_dir()) {
+            let mut cache = crate::code_anchor::AnchorScanCache::new();
+            let now = ag_mem_types::now_ts();
+            let candidates: Vec<(i64, String, String, String)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT a.anchor_id, a.rel_path, a.symbol_name, a.block_hash
+                         FROM memory_anchors a
+                         JOIN memories m ON m.id = a.memory_id
+                         JOIN memory_state s ON s.memory_id = a.memory_id
+                         WHERE m.pinned = 0 AND m.status = 'active' AND s.drift_status = 'ok'
+                           AND a.anchor_kind = 'symbol_block'",
+                    )
+                    .map_err(|e| map_sqlite_err("mig_v12_cand_prep", e))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map_err(|e| map_sqlite_err("mig_v12_cand_q", e))?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            let root_p = Path::new(root);
+            for (anchor_id, rel_path, symbol_name, stored_block_hash) in candidates {
+                let Ok(src) = cache.read_source(root_p, &rel_path) else {
+                    continue;
+                };
+                let lang = crate::code_anchor::Lang::from_path(&rel_path);
+                let Some(old_ex) =
+                    crate::code_anchor::extract_symbol_anchor_ext_pub(&src, lang, &symbol_name)
+                else {
+                    continue;
+                };
+                // Zero Self-Blessing invariant: NEVER upgrade or refresh a row whose stored
+                // symbol_block hash no longer matches the live file on disk.
+                if old_ex.hash != stored_block_hash {
+                    continue;
+                }
+                if let Some(ex) =
+                    crate::code_anchor::extract_type_signature(&src, lang, &symbol_name)
+                {
+                    let _ = conn.execute(
+                        "UPDATE OR IGNORE memory_anchors
+                         SET anchor_kind = 'type_signature',
+                             block_hash = ?1,
+                             line_hint = ?2,
+                             end_line = ?3,
+                             updated_at = ?4
+                         WHERE anchor_id = ?5",
+                        params![ex.hash, ex.start_line, ex.end_line, now, anchor_id],
+                    );
+                } else {
+                    let _ = conn.execute(
+                        "UPDATE memory_anchors
+                         SET line_hint = ?1, end_line = ?2
+                         WHERE anchor_id = ?3 AND (line_hint != ?1 OR end_line != ?2)",
+                        params![old_ex.start_line, old_ex.end_line, anchor_id],
+                    );
+                }
+            }
+        }
+
+        // 4. Verify FK integrity and FTS parity before bumping schema_version.
+        let fk_violations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check;", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err("mig_v12_fk_check", e))?;
+        if fk_violations > 0 {
+            return Err(AppError::coded(
+                ErrorCode::IndexIntegrityError,
+                format!("v11->v12 vault migration found {fk_violations} foreign key violation(s)"),
+            ));
+        }
+        let active_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories WHERE status = 'active'", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err("mig_v12_active_cnt", e))?;
+        let msi_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memory_search_index", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err("mig_v12_msi_cnt", e))?;
+        let docsize_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories_fts_docsize", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err("mig_v12_docsize_cnt", e))?;
+        if active_cnt != msi_cnt || msi_cnt != docsize_cnt {
+            return Err(AppError::coded(
+                ErrorCode::IndexIntegrityError,
+                format!(
+                    "v11->v12 FTS parity mismatch: active={active_cnt} msi={msi_cnt} docsize={docsize_cnt}"
+                ),
+            ));
+        }
+        conn.execute(
+            "INSERT INTO vault_meta(key, value) VALUES ('schema_version', '12')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(|e| map_sqlite_err("mig_v12_ver", e))?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT; PRAGMA foreign_keys = ON;")
+                .map_err(|e| map_sqlite_err("mig_v12_commit", e))?;
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK; PRAGMA foreign_keys = ON;");
+            return Err(e);
+        }
+    }
+    enforce_file_mode_0600(path);
+    Ok(true)
+}
+
+/// Safe SQLite migration for `runtime.db` from Schema v11 -> v12 (version bump only).
+pub fn migrate_runtime_v11_to_v12(path: &Path) -> AppResult<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    assert_not_symlink(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|e| map_sqlite_err("mig_rt_v12_open", e))?;
+    apply_common_pragmas(&conn, 3000, -4000, false)?;
+
+    match read_schema_version_u32(&conn, "runtime_meta")? {
+        Some(v) if v >= 12 => return Ok(false),
+        Some(11) => {
+            conn.execute(
+                "INSERT INTO runtime_meta(key, value) VALUES ('schema_version', '12')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| map_sqlite_err("mig_rt_v12_ver", e))?;
+        }
+        Some(other) => {
+            return Err(AppError::coded(
+                ErrorCode::SchemaMismatch,
+                format!(
+                    "cannot migrate runtime.db from schema version {other} to 12 (expected 11)"
+                ),
+            ));
+        }
+        None => {
+            init_runtime_schema(&conn)?;
+        }
+    }
+    enforce_file_mode_0600(path);
+    Ok(true)
+}
+
+/// Safe SQLite migration for `telemetry.db` from Schema v11 -> v12 (extends `gc_runs`).
+pub fn migrate_telemetry_v11_to_v12(path: &Path) -> AppResult<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    assert_not_symlink(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|e| map_sqlite_err("mig_tel_v12_open", e))?;
+    apply_common_pragmas(&conn, 2000, -1000, false)?;
+
+    match read_schema_version_u32(&conn, "telemetry_meta")? {
+        Some(v) if v >= 12 => return Ok(false),
+        Some(11) => {
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| map_sqlite_err("mig_tel_v12_begin", e))?;
+            let res = (|| -> AppResult<()> {
+                for (col, ddl) in [
+                    ("settled_at", "INTEGER NOT NULL DEFAULT 0"),
+                    ("settle_outcome", "TEXT NOT NULL DEFAULT ''"),
+                    ("batches_committed", "INTEGER NOT NULL DEFAULT 0"),
+                    ("distilled_events", "INTEGER NOT NULL DEFAULT 0"),
+                    ("written_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("verified_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("rejected_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("verification_rejected_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("read_slices_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("post_gov_digest", "TEXT NOT NULL DEFAULT ''"),
+                ] {
+                    if !has_column(&conn, "gc_runs", col) {
+                        conn.execute_batch(&format!("ALTER TABLE gc_runs ADD COLUMN {col} {ddl};"))
+                            .map_err(|e| map_sqlite_err(&format!("mig_tel_v12_{col}"), e))?;
+                    }
+                }
+                conn.execute(
+                    "INSERT INTO telemetry_meta(key, value) VALUES ('schema_version', '12')
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [],
+                )
+                .map_err(|e| map_sqlite_err("mig_tel_v12_ver", e))?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| map_sqlite_err("mig_tel_v12_commit", e))?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
+        }
+        Some(other) => {
+            return Err(AppError::coded(
+                ErrorCode::SchemaMismatch,
+                format!(
+                    "cannot migrate telemetry.db from schema version {other} to 12 (expected 11)"
+                ),
+            ));
+        }
+        None => {
+            init_telemetry_schema(&conn)?;
+        }
+    }
+    enforce_file_mode_0600(path);
+    Ok(true)
+}
+
+/// Idempotently migrate all databases in `layout` to Schema v12 (chained `v8 -> v9 -> v10 -> v11 -> v12`).
+pub fn migrate_all_to_v12(layout: &DataLayout) -> AppResult<Vec<String>> {
+    let mut migrated = migrate_all_to_v11(layout)?;
+    let mut root_by_vault_file: HashMap<String, String> = HashMap::new();
+    if layout.runtime_db().exists() {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if let Ok(rt) = Connection::open_with_flags(layout.runtime_db(), flags) {
+            if let Ok(mut stmt) = rt.prepare("SELECT vault_file, root_path FROM projects") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (vf, rp) in rows.flatten() {
+                        root_by_vault_file.insert(vf, rp);
+                    }
+                }
+            }
+        }
+    }
+    if migrate_runtime_v11_to_v12(&layout.runtime_db())? && !migrated.contains(&"runtime.db".to_string()) {
+        migrated.push("runtime.db".to_string());
+    }
+    if migrate_vault_v11_to_v12(&layout.global_vault_db(), None)?
+        && !migrated.contains(&"vaults/__global__.db".to_string())
+    {
+        migrated.push("vaults/__global__.db".to_string());
+    }
+    if migrate_telemetry_v11_to_v12(&layout.telemetry_db())?
+        && !migrated.contains(&"telemetry.db".to_string())
+    {
+        migrated.push("telemetry.db".to_string());
+    }
+    if let Ok(rd) = std::fs::read_dir(layout.vaults_dir()) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.ends_with(".db") && name != "__global__.db" && p.is_file() {
+                let key = format!("vaults/{name}");
+                let root = root_by_vault_file.get(&name).map(String::as_str);
+                if migrate_vault_v11_to_v12(&p, root)? && !migrated.contains(&key) {
                     migrated.push(key);
                 }
             }

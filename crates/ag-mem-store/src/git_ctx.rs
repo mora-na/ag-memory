@@ -946,30 +946,77 @@ pub fn normalize_rel_path(path: &str, root_path: Option<&str>) -> Option<String>
     Some(parts.join("/"))
 }
 
-/// Safely resolve a repo-relative path contained strictly within `root` (blocks absolute, `..`, and escaping symlinks).
+/// Safely resolve a repo-relative path contained strictly within `root`.
+/// Rejects absolute paths, `..` traversal, AND symlinks at ANY path component
+/// (both leaf file symlinks and intermediate directory symlinks).
 pub fn resolve_contained_path(root: &Path, rel: &str) -> Option<PathBuf> {
     let norm = normalize_rel_path(rel, None)?;
     if norm == "." {
         return std::fs::canonicalize(root).ok();
     }
     let real_root = std::fs::canonicalize(root).ok()?;
-    let joined = real_root.join(&norm);
-    // Walk lexical check and symlink check
-    if let Ok(meta) = std::fs::symlink_metadata(&joined) {
-        if meta.file_type().is_symlink() {
-            let target = std::fs::canonicalize(&joined).ok()?;
-            if !target.starts_with(&real_root) {
+    let mut cur = real_root.clone();
+    for comp in Path::new(&norm).components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
                 return None;
             }
-            return Some(target);
         }
-        let real_target = std::fs::canonicalize(&joined).ok()?;
+    }
+    if cur.exists() {
+        let real_target = std::fs::canonicalize(&cur).ok()?;
         if !real_target.starts_with(&real_root) {
             return None;
         }
         return Some(real_target);
     }
-    Some(joined)
+    Some(cur)
+}
+
+/// Strict file resolution SSOT for reading workspace files safely:
+/// - Rejects path escapes, secret paths (both BEFORE and AFTER canonicalization),
+///   symlinks at ANY component, missing files, and non-regular files.
+/// - Returns `(canonical_abs_path, normalized_rel_path)`.
+pub fn resolve_safe_contained_file(root: &Path, rel: &str) -> Result<(PathBuf, String), &'static str> {
+    let Some(norm) = normalize_rel_path(rel, None) else {
+        return Err("outside_or_escape");
+    };
+    if norm == "." || norm.is_empty() {
+        return Err("not_regular_file");
+    }
+    if ag_mem_text::is_secret_path(&norm) {
+        return Err("secret_path");
+    }
+    let real_root = std::fs::canonicalize(root).map_err(|_| "missing")?;
+    let mut cur = real_root.clone();
+    for comp in Path::new(&norm).components() {
+        cur.push(comp.as_os_str());
+        let meta = std::fs::symlink_metadata(&cur).map_err(|_| "missing")?;
+        if meta.file_type().is_symlink() {
+            return Err("symlink_rejected");
+        }
+    }
+    let meta = std::fs::symlink_metadata(&cur).map_err(|_| "missing")?;
+    if meta.file_type().is_symlink() {
+        return Err("symlink_rejected");
+    }
+    if !meta.is_file() {
+        return Err("not_regular_file");
+    }
+    let real_target = std::fs::canonicalize(&cur).map_err(|_| "missing")?;
+    if !real_target.starts_with(&real_root) {
+        return Err("outside_or_escape");
+    }
+    let real_rel = real_target
+        .strip_prefix(&real_root)
+        .map_err(|_| "outside_or_escape")?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if ag_mem_text::is_secret_path(&real_rel) {
+        return Err("secret_path");
+    }
+    Ok((real_target, real_rel))
 }
 
 /// String-literal-aware comment stripper (preserves `"https://..."`, escaped quotes, single quotes).

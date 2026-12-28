@@ -6,11 +6,12 @@ pub mod rehome;
 pub mod work_plan;
 
 pub use commit::{
-    gc_commit_batch, gc_commit_batch_with_opts, gc_commit_batch_with_policy, VerificationItem,
+    gc_commit_batch, gc_commit_batch_with_opts, gc_commit_batch_with_policy,
+    gc_commit_batch_with_telemetry, VerificationItem,
 };
 pub use fsm::{
-    is_in_governance_cooldown, settle_dispatch_run, DispatchPriorityTier, SettleOutcome,
-    SettleTrigger,
+    is_in_governance_cooldown, settle_dispatch_run, settle_dispatch_run_with_plan,
+    DispatchPriorityTier, SettleOutcome, SettleTrigger,
 };
 pub use gate::{
     evaluate_project_readiness, evaluate_project_readiness_with_state, gc_prune_all,
@@ -25,15 +26,17 @@ pub use rehome::{
     SplitWalEventRef, SplitWalRehomePlan, WalRehomeReport,
 };
 pub use work_plan::{
-    build_compact_code_evidence, plan_project_dream_work, select_maintenance_tasks,
-    CodeEvidenceItem, DreamTask, DreamWorkPlan, HumanAttentionSummary, ModifiedAnchorSummary,
+    build_compact_code_evidence, build_compact_code_evidence_for_tasks, plan_project_dream_work,
+    plan_project_dream_work_with_options, select_maintenance_tasks,
+    select_maintenance_tasks_with_cap, CodeEvidenceAnchor, CodeEvidenceItem, DreamTask,
+    DreamWorkPlan, HumanAttentionSummary, ModifiedAnchorSummary, PlanWorkOptions,
 };
 
 use ag_mem_store::{
-    is_same_live_process, map_sqlite_err, normalize_scope_branch, resolve_contained_path,
-    VaultStore,
+    is_same_live_process, map_sqlite_err, normalize_rel_path, normalize_scope_branch,
+    resolve_safe_contained_file, VaultStore,
 };
-use ag_mem_text::{clip_utf8_safe, is_secret_path, redact_secrets};
+use ag_mem_text::{clip_utf8_safe, redact_secrets};
 use ag_mem_types::{
     now_ts, AppError, AppResult, Config, ErrorCode, MemoryKind, MemoryStatus, Scope, WalEventRecord,
 };
@@ -42,11 +45,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-pub const ENVELOPE_VERSION: u32 = 4;
+pub const ENVELOPE_VERSION: u32 = 5;
 pub(crate) const MAX_SPAWN_CAPTURE_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_NARRATIVE_BUDGET_BYTES: usize = 10 * 1024;
 pub(crate) const MAX_NARRATIVE_ITEM_BYTES: usize = 1536;
 pub(crate) const MAX_CODE_EVIDENCE_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_FILE_EDITS_SUMMARY_BYTES: usize = 3 * 1024;
 pub(crate) const MAX_RELATED_MEMORIES: usize = 12;
 pub(crate) const MAX_RELATED_MEMORIES_BYTES: usize = 6 * 1024;
 pub(crate) const MAX_MAINTENANCE_TASKS: usize = 5;
@@ -55,6 +59,90 @@ pub(crate) const MAX_SLICE_BYTES: usize = 4 * 1024;
 pub(crate) const MAX_SLICE_LINES: usize = 80;
 pub(crate) const MAX_SUMMARY_PATHS: usize = 20;
 pub(crate) const AUTO_PRUNE_AGE_SEC: i64 = 7200;
+
+/// Per-lease evidence ledger persisted in `gc_leases.evidence_ledger_json`.
+/// Tracks which modified anchors were delivered as `"full"` in `code_evidence[]`
+/// (AFTER 24 KiB trimming) plus exact line ranges read via `read_code_slice`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EvidenceLedger {
+    /// Keyed as `"{rel_path}|{symbol_name}"` for anchors delivered with `evidence_status == "full"`.
+    #[serde(default)]
+    pub full_anchors: BTreeSet<String>,
+    /// Keyed by normalized `rel_path`, storing inclusive `[start_line, end_line]` ranges read via `read_code_slice`.
+    #[serde(default)]
+    pub slices: BTreeMap<String, Vec<(i64, i64)>>,
+}
+
+impl EvidenceLedger {
+    fn norm_path(rel_path: &str) -> String {
+        normalize_rel_path(rel_path, None).unwrap_or_else(|| rel_path.trim().replace('\\', "/"))
+    }
+
+    pub fn anchor_key(rel_path: &str, symbol_name: &str) -> String {
+        let norm = Self::norm_path(rel_path);
+        format!("{norm}|{}", symbol_name.trim())
+    }
+
+    pub fn from_json(raw: &str) -> Self {
+        serde_json::from_str(raw).unwrap_or_default()
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn record_slice(&mut self, rel_path: &str, start_line: i64, end_line: i64) {
+        let norm = Self::norm_path(rel_path);
+        if norm.is_empty() || end_line < start_line {
+            return;
+        }
+        let ranges = self.slices.entry(norm).or_default();
+        ranges.push((start_line.max(1), end_line.max(start_line.max(1))));
+        ranges.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 + 1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        *ranges = merged;
+    }
+
+    pub fn covers_anchor(
+        &self,
+        rel_path: &str,
+        symbol_name: &str,
+        start_line: i64,
+        end_line: i64,
+    ) -> bool {
+        let key = Self::anchor_key(rel_path, symbol_name);
+        if self.full_anchors.contains(&key) {
+            return true;
+        }
+        let norm = Self::norm_path(rel_path);
+        if let Some(ranges) = self.slices.get(&norm) {
+            let s = start_line.max(1);
+            let e = end_line.max(s);
+            let span = e - s + 1;
+            let mut covered_lines: i64 = 0;
+            for &(rs, re) in ranges {
+                let ov_s = rs.max(s);
+                let ov_e = re.min(e);
+                if ov_e >= ov_s {
+                    covered_lines += ov_e - ov_s + 1;
+                }
+            }
+            let target = span.min(MAX_SLICE_LINES as i64);
+            // Require >= 80% coverage of min(span, MAX_SLICE_LINES).
+            return covered_lines * 5 >= target * 4;
+        }
+        false
+    }
+}
 
 fn deserialize_aliases_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
@@ -189,12 +277,19 @@ pub struct PreparedBatch {
     pub envelope_version: u32,
     pub lease_id: Option<String>,
     pub dispatch_run_id: String,
+    pub batch_index: usize,
+    pub max_batches: usize,
     pub project_id: String,
     pub slug: String,
     pub root_path: String,
     pub expires_at: i64,
     pub leased_event_count: usize,
     pub auto_pruned_noise_events: usize,
+    pub remaining_eligible_sessions: usize,
+    pub remaining_eligible_wal_events: usize,
+    pub total_triggerable_tasks: usize,
+    pub selected_triggerable_tasks: usize,
+    pub estimated_remaining_batches: usize,
     pub gov_work_digest: String,
     pub human_attention: HumanAttentionSummary,
     pub sessions: Vec<WalSessionDossier>,
@@ -209,12 +304,19 @@ impl PreparedBatch {
             envelope_version: ENVELOPE_VERSION,
             lease_id: None,
             dispatch_run_id: String::new(),
+            batch_index: 0,
+            max_batches: 0,
             project_id: project_id.to_string(),
             slug: slug.to_string(),
             root_path: root_path.to_string(),
             expires_at: 0,
             leased_event_count: 0,
             auto_pruned_noise_events: pruned,
+            remaining_eligible_sessions: 0,
+            remaining_eligible_wal_events: 0,
+            total_triggerable_tasks: 0,
+            selected_triggerable_tasks: 0,
+            estimated_remaining_batches: 0,
             gov_work_digest: String::new(),
             human_attention: HumanAttentionSummary::default(),
             sessions: Vec::new(),
@@ -384,27 +486,31 @@ pub(crate) fn build_session_dossier(
             .cmp(&a.1.edit_count)
             .then_with(|| b.1.last_ts.cmp(&a.1.last_ts))
     });
-    let file_edits_summary: Vec<FileEditSummary> = edit_list
-        .into_iter()
-        .take(MAX_SUMMARY_PATHS)
-        .map(|(path, acc)| {
-            let mut sample_snippets = Vec::new();
-            if !acc.first_snip.is_empty() {
-                sample_snippets.push(acc.first_snip);
-            }
-            if !acc.last_snip.is_empty() && !sample_snippets.iter().any(|s| s == &acc.last_snip) {
-                sample_snippets.push(acc.last_snip);
-            }
-            FileEditSummary {
-                path,
-                edit_count: acc.edit_count,
-                tools: acc.tools.into_iter().collect(),
-                first_ts: acc.first_ts,
-                last_ts: acc.last_ts,
-                sample_snippets,
-            }
-        })
-        .collect();
+    let mut file_edits_summary: Vec<FileEditSummary> = Vec::new();
+    let mut edits_bytes = 0usize;
+    for (path, acc) in edit_list.into_iter().take(MAX_SUMMARY_PATHS) {
+        let mut sample_snippets = Vec::new();
+        if !acc.first_snip.is_empty() {
+            sample_snippets.push(acc.first_snip);
+        }
+        if !acc.last_snip.is_empty() && !sample_snippets.iter().any(|s| s == &acc.last_snip) {
+            sample_snippets.push(acc.last_snip);
+        }
+        let item = FileEditSummary {
+            path,
+            edit_count: acc.edit_count,
+            tools: acc.tools.into_iter().collect(),
+            first_ts: acc.first_ts,
+            last_ts: acc.last_ts,
+            sample_snippets,
+        };
+        let sz = serde_json::to_string(&item).map(|s| s.len()).unwrap_or(0);
+        if !file_edits_summary.is_empty() && edits_bytes + sz > MAX_FILE_EDITS_SUMMARY_BYTES {
+            break;
+        }
+        edits_bytes += sz;
+        file_edits_summary.push(item);
+    }
 
     let scope_branch = if branches.len() == 1 {
         branches.into_iter().next().unwrap_or_else(|| "*".to_string())
@@ -476,48 +582,107 @@ pub fn partition_pending_wal_sessions(
     let mut out = PartitionedWal::default();
     let mut non_noise_pending = 0usize;
 
-    for (cid, evs) in groups {
+    for (cid, mut evs) in groups {
+        // Defensive sort so out-of-order inputs respect true turn boundaries.
+        evs.sort_by_key(|e| (e.created_at, e.id));
         if is_trivial_file_edit_only_noise(&evs, now) {
             out.trivial_noise.push((cid, evs));
             continue;
         }
         non_noise_pending += evs.len();
-        let min_ts = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
-        let max_ts = evs.iter().map(|e| e.created_at).max().unwrap_or(0);
-        let has_stop = evs.iter().any(|e| e.event_type == "turn_stop");
-        let is_hot = !force_hot
-            && cfg.gc.quiescence_sec > 0
-            && !has_stop
-            && max_ts > quiesce_cut
-            && min_ts > age_cut;
-        if is_hot {
+        let min_ts = evs.first().map(|e| e.created_at).unwrap_or(0);
+        let last_stop_idx = evs.iter().rposition(|e| e.event_type == "turn_stop");
+        let has_open_tail = last_stop_idx.is_none_or(|i| i + 1 < evs.len());
+
+        if !has_open_tail || force_hot || cfg.gc.quiescence_sec <= 0 {
+            out.eligible.push((min_ts, cid, evs));
+            continue;
+        }
+
+        let tail_start = last_stop_idx.map_or(0, |i| i + 1);
+        let tail_min_ts = evs[tail_start].created_at;
+        let tail_max_ts = evs[tail_start..]
+            .iter()
+            .map(|e| e.created_at)
+            .max()
+            .unwrap_or(0);
+
+        if tail_max_ts <= quiesce_cut {
+            out.eligible.push((min_ts, cid, evs));
+        } else if min_ts > age_cut {
+            // Historical turn_stop(s) MUST NOT pierce an active in-flight tail turn!
             out.hot_in_flight.push((cid, evs));
+        } else if let Some(stop_i) = last_stop_idx {
+            if tail_min_ts > age_cut {
+                // Split cleanly along the last completed turn boundary.
+                let tail = evs.split_off(stop_i + 1);
+                let prefix_min = evs.first().map(|e| e.created_at).unwrap_or(min_ts);
+                out.eligible.push((prefix_min, cid.clone(), evs));
+                out.hot_in_flight.push((cid, tail));
+            } else {
+                out.eligible.push((min_ts, cid, evs));
+            }
         } else {
             out.eligible.push((min_ts, cid, evs));
         }
     }
 
     out.eligible.sort_by_key(|(min_ts, _, _)| *min_ts);
-    if out.eligible.is_empty()
-        && !out.hot_in_flight.is_empty()
-        && (force_hot || non_noise_pending >= cfg.gc.watermark_count.saturating_mul(2))
-    {
-        let drained = std::mem::take(&mut out.hot_in_flight);
-        for (cid, evs) in drained {
-            let min_ts = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
-            out.eligible.push((min_ts, cid, evs));
+    if out.eligible.is_empty() && !out.hot_in_flight.is_empty() {
+        if force_hot {
+            let drained = std::mem::take(&mut out.hot_in_flight);
+            for (cid, evs) in drained {
+                let min_ts = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
+                out.eligible.push((min_ts, cid, evs));
+            }
+            out.eligible.sort_by_key(|(min_ts, _, _)| *min_ts);
+        } else if non_noise_pending >= cfg.gc.watermark_count.saturating_mul(2) {
+            // Backpressure drain: first drain ONLY closed prefixes (`..=last_stop_idx`) while keeping open tails hot!
+            let mut remaining_hot = Vec::new();
+            let mut drained_any_prefix = false;
+            for (cid, mut evs) in std::mem::take(&mut out.hot_in_flight) {
+                if let Some(stop_i) = evs.iter().rposition(|e| e.event_type == "turn_stop") {
+                    if stop_i + 1 < evs.len() {
+                        let tail = evs.split_off(stop_i + 1);
+                        let pmin = evs.first().map(|e| e.created_at).unwrap_or(0);
+                        out.eligible.push((pmin, cid.clone(), evs));
+                        remaining_hot.push((cid, tail));
+                        drained_any_prefix = true;
+                        continue;
+                    }
+                }
+                remaining_hot.push((cid, evs));
+            }
+            if drained_any_prefix {
+                out.hot_in_flight = remaining_hot;
+            } else {
+                for (cid, evs) in remaining_hot {
+                    let min_ts = evs.iter().map(|e| e.created_at).min().unwrap_or(0);
+                    out.eligible.push((min_ts, cid, evs));
+                }
+            }
+            out.eligible.sort_by_key(|(min_ts, _, _)| *min_ts);
         }
-        out.eligible.sort_by_key(|(min_ts, _, _)| *min_ts);
     }
     out
 }
 
 pub(crate) fn compute_session_signal_score(evs: &[WalEventRecord]) -> (f64, bool, i64) {
     let mut score = 0.0f64;
-    let mut has_stop = false;
     let mut has_meaningful = false;
     let mut max_ts = 0i64;
     let mut file_edit_pts: HashMap<String, f64> = HashMap::new();
+
+    // Sort indices logically by (created_at, id) without mutating slice
+    let mut order: Vec<usize> = (0..evs.len()).collect();
+    order.sort_by_key(|&i| (evs[i].created_at, evs[i].id));
+    let last_stop_pos = order
+        .iter()
+        .rposition(|&i| evs[i].event_type == "turn_stop");
+    let has_open_tail = last_stop_pos.is_none_or(|p| p + 1 < order.len());
+    let completed_ts = last_stop_pos
+        .map(|p| evs[order[p]].created_at)
+        .unwrap_or(0);
 
     for ev in evs {
         max_ts = max_ts.max(ev.created_at);
@@ -532,7 +697,6 @@ pub(crate) fn compute_session_signal_score(evs: &[WalEventRecord]) -> (f64, bool
             }
             "turn_stop" => {
                 score += 4.0;
-                has_stop = true;
             }
             "cmd_fail" => {
                 score += 3.0;
@@ -565,7 +729,9 @@ pub(crate) fn compute_session_signal_score(evs: &[WalEventRecord]) -> (f64, bool
             }
         }
     }
-    (score, has_stop && has_meaningful, max_ts)
+    let is_completed = !has_open_tail && last_stop_pos.is_some() && has_meaningful;
+    let rep_ts = if is_completed { completed_ts } else { max_ts };
+    (score, is_completed, rep_ts)
 }
 
 pub(crate) fn load_pending_wal_events(
@@ -640,6 +806,8 @@ pub(crate) fn prune_noise_sessions_in_tx(
 
 /// Sandboxed read-only code slice reader for Dreaming sub-tasks.
 /// Enforces active `lease_id`, containment, non-symlink, secret-path block, `<= 80` lines, `<= 4KB`, and redaction.
+/// Atomically records the read `[start_line, end_line]` range into `gc_leases.evidence_ledger_json`
+/// and increments `gc_leases.read_slices_count` inside a `BEGIN IMMEDIATE` write transaction.
 pub fn read_code_slice(
     vault: &VaultStore,
     lease_id: &str,
@@ -649,44 +817,46 @@ pub fn read_code_slice(
     max_lines: usize,
 ) -> AppResult<serde_json::Value> {
     let now = now_ts();
-    let active: Option<String> = vault
+    let active: Option<(String, String)> = vault
         .conn()
         .query_row(
-            "SELECT project_id FROM gc_leases WHERE lease_id = ?1 AND status = 'active' AND expires_at > ?2",
+            "SELECT project_id, dispatch_run_id FROM gc_leases WHERE lease_id = ?1 AND status = 'active' AND expires_at > ?2",
             params![lease_id, now],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(|e| map_sqlite_err("read_code_slice_lease", e))?;
-    if active.is_none() {
+    let Some((_project_id, dispatch_run_id)) = active else {
         return Err(AppError::coded(
             ErrorCode::InvalidLease,
             format!("read_code_slice requires active unexpired lease_id, got '{lease_id}'"),
         ));
-    }
+    };
 
-    let clean_rel = rel_path.trim().replace('\\', "/");
-    if clean_rel.is_empty() || is_secret_path(&clean_rel) {
-        return Err(AppError::coded(
-            ErrorCode::SecretBlocked,
-            format!("refusing to read restricted or secret path: {clean_rel}"),
-        ));
-    }
     let root = Path::new(root_path);
-    let Some(full) = resolve_contained_path(root, &clean_rel) else {
-        return Err(AppError::coded(
-            ErrorCode::ForbiddenWorkspace,
-            format!("path outside workspace or missing: {clean_rel}"),
-        ));
+    let (full, clean_rel) = match resolve_safe_contained_file(root, rel_path) {
+        Ok(pair) => pair,
+        Err("secret_path") => {
+            return Err(AppError::coded(
+                ErrorCode::SecretBlocked,
+                format!("refusing to read restricted or secret path: {}", rel_path.trim()),
+            ));
+        }
+        Err("missing") => {
+            return Err(AppError::invalid(format!(
+                "cannot stat {}: missing",
+                rel_path.trim()
+            )));
+        }
+        Err(reason) => {
+            return Err(AppError::coded(
+                ErrorCode::ForbiddenWorkspace,
+                format!("refusing path ({reason}): {}", rel_path.trim()),
+            ));
+        }
     };
     let meta = std::fs::symlink_metadata(&full)
         .map_err(|e| AppError::invalid(format!("cannot stat {clean_rel}: {e}")))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(AppError::coded(
-            ErrorCode::ForbiddenWorkspace,
-            format!("refusing symlink or non-regular file: {clean_rel}"),
-        ));
-    }
     if meta.len() > ag_mem_store::MAX_ANCHOR_FILE_BYTES as u64 {
         return Err(AppError::invalid(format!(
             "file exceeds 1 MiB slice limit: {clean_rel}"
@@ -700,14 +870,53 @@ pub fn read_code_slice(
     let slice: Vec<&str> = content.lines().skip(sline - 1).take(limit).collect();
     let raw = slice.join("\n");
     let (safe, redacted) = redact_secrets(&raw, MAX_SLICE_BYTES);
-    let end_line = sline + slice.len().saturating_sub(1);
+    let returned_lines = if safe.is_empty() {
+        0usize
+    } else {
+        safe.lines().count()
+    };
+    let end_line = if returned_lines == 0 {
+        sline.saturating_sub(1)
+    } else {
+        sline + returned_lines - 1
+    };
+
+    // Record evidence range atomically so concurrent slices never suffer Lost Update.
+    if returned_lines > 0 {
+        vault.with_write_tx("record_evidence_slice", |tx| {
+            let cur_json: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT evidence_ledger_json FROM gc_leases WHERE lease_id = ?1 AND status = 'active'",
+                    [lease_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| map_sqlite_err("slice_ledger_sel", e))?;
+            if let Some(raw_ledger) = cur_json {
+                let mut ledger = EvidenceLedger::from_json(&raw_ledger);
+                ledger.record_slice(&clean_rel, sline as i64, end_line as i64);
+                tx.conn()
+                    .execute(
+                        "UPDATE gc_leases
+                         SET evidence_ledger_json = ?1, read_slices_count = read_slices_count + 1
+                         WHERE lease_id = ?2 AND status = 'active'",
+                        params![ledger.to_json(), lease_id],
+                    )
+                    .map_err(|e| map_sqlite_err("slice_ledger_upd", e))?;
+            }
+            Ok(())
+        })?;
+    }
 
     Ok(serde_json::json!({
         "trust": "data-only",
+        "lease_id": lease_id,
+        "dispatch_run_id": dispatch_run_id,
         "rel_path": clean_rel,
         "start_line": sline,
         "end_line": end_line,
-        "line_count": slice.len(),
+        "line_count": returned_lines,
         "redacted": redacted,
         "content": safe,
     }))

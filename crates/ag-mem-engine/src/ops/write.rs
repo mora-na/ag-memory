@@ -543,6 +543,9 @@ pub fn op_record_with_options(
         let built_anchors = if req.scope == Scope::Project && !clean_p.is_empty() && !root_path.is_empty() {
             let b = build_memory_anchors(&new_id, root_path, &clean_p, &clean_syms);
             warnings.extend(b.warnings);
+            if matches!(req.kind, ag_mem_types::MemoryKind::Gotcha | ag_mem_types::MemoryKind::Decision) {
+                warnings.extend(ag_mem_store::coarse_class_anchor_warnings(&b.anchors));
+            }
             b.anchors
         } else {
             Vec::new()

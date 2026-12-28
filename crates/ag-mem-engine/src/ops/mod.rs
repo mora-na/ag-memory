@@ -16,7 +16,8 @@ pub use target::{
 pub use transfer::{op_transfer_memory, TransferOutcome};
 pub use update::{
     op_archive, op_feedback, op_propose_pin, op_restore, op_update, op_update_with_policy,
-    op_verify, op_verify_or_reanchor_in_tx, VerifyReanchorOutcome,
+    op_verify, op_verify_or_reanchor_in_tx, op_verify_or_reanchor_in_tx_cached,
+    VerifyReanchorOutcome,
 };
 pub use write::{op_record, op_record_with_options, seed_aliases_if_sparse};
 

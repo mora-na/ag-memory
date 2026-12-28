@@ -1,8 +1,8 @@
 use super::fsm::{
-    is_in_governance_cooldown, settle_dispatch_run, DispatchPriorityTier, SettleOutcome,
+    is_in_governance_cooldown, settle_dispatch_run_with_plan, DispatchPriorityTier, SettleOutcome,
     SettleTrigger,
 };
-use super::work_plan::{plan_project_dream_work, HumanAttentionSummary};
+use super::work_plan::{plan_project_dream_work_with_options, HumanAttentionSummary, PlanWorkOptions};
 use super::{
     compute_session_signal_score, extract_spawn_model, load_pending_wal_events,
     partition_pending_wal_sessions, prune_noise_sessions_in_tx, reclaim_expired_leases,
@@ -127,13 +127,18 @@ pub fn evaluate_project_readiness_with_state(
     };
     let age_cut = now - cfg.gc.watermark_age_hours.max(1) * 3600;
 
-    let plan = plan_project_dream_work(
+    let mut scan_cache = ag_mem_store::AnchorScanCache::new();
+    let plan = plan_project_dream_work_with_options(
         vault,
         project_id,
         root_path,
         cfg,
         gc_state.last_audit_at,
         now,
+        PlanWorkOptions {
+            include_piggyback: false,
+        },
+        &mut scan_cache,
     )?;
 
     let wal_due = !part.eligible.is_empty()
@@ -555,7 +560,7 @@ fn settle_dispatched_projects(
         let prev_conv = pst.dispatch_conv_id.clone();
         let prev_dispatched_at = pst.dispatched_at;
         let run_id = pst.dispatch_run_id.clone();
-        match settle_dispatch_run(
+        match settle_dispatch_run_with_plan(
             rt,
             &pv,
             &proj.project_id,
@@ -564,6 +569,8 @@ fn settle_dispatched_projects(
             SettleTrigger::GateReconcile,
             cfg,
             now,
+            None,
+            Some((&layout.telemetry_db(), &cfg.telemetry)),
         ) {
             Ok(SettleOutcome::SettledIdle | SettleOutcome::SettledCooldown) => {
                 settled += 1;
@@ -717,7 +724,7 @@ pub fn run_gc_gate_with_opts(
             now,
             false,
             false,
-            None,
+            target_project_id,
             None,
             None,
         );
@@ -1012,6 +1019,18 @@ pub fn run_gc_gate_with_opts(
                 pst.last_outcome = "dispatched".to_string();
                 pst.updated_at = spawn_start;
                 let _ = rt.save_gc_state(&pst);
+
+                // Pre-insert `gc_runs` BEFORE spawn so synchronous workers can accumulate
+                // batch/slice/settle columns immediately without losing updates!
+                let mut pre_rec = rec.clone();
+                pre_rec.decision = "dispatched".to_string();
+                pre_rec.due_project_id = dp.project_id.clone();
+                pre_rec.due_slug = dp.slug.clone();
+                pre_rec.pending_before = pending_before;
+                pre_rec.signal_score = signal_score;
+                pre_rec.completed_sessions = completed_sessions;
+                pre_rec.spawned = false;
+                TelemetryStore::log_gc_run_best_effort(&layout.telemetry_db(), &cfg.telemetry, &pre_rec);
 
                 let out =
                     run_spawn_with_timeout(prog, &args, cfg.gc.spawn_timeout_sec.max(1) as u64);

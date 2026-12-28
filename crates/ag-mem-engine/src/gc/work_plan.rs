@@ -1,9 +1,12 @@
 use super::{MAX_CODE_EVIDENCE_BYTES, MAX_MAINTENANCE_TASKS};
 use crate::dedup::audit_near_duplicates;
-use ag_mem_store::{resolve_contained_path, verify_memory_anchors, ModifiedAnchorInfo, VaultStore};
+use ag_mem_store::{
+    verify_memory_anchors_cached, AnchorScanCache, ModifiedAnchorInfo, VaultStore,
+};
 use ag_mem_text::{clip_utf8_safe, is_secret_path, redact_secrets, tokenize_query};
 use ag_mem_types::{
-    path_matches_prefix, sha256_hex, AppResult, Config, DriftStatus, MemoryFull, MemoryStatus,
+    path_matches_prefix, sha256_hex, AnchorKind, AppResult, Config, DriftStatus, MemoryFull,
+    MemoryStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -11,6 +14,21 @@ use std::path::Path;
 
 const MAX_LIVE_VERIFY_PER_PLAN: usize = 64;
 const EVIDENCE_CONTEXT_LINES: usize = 12;
+const FULL_BLOCK_MAX_LINES: i64 = 45;
+const FULL_SNIPPET_MAX_BYTES: usize = 1400;
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlanWorkOptions {
+    pub include_piggyback: bool,
+}
+
+impl Default for PlanWorkOptions {
+    fn default() -> Self {
+        Self {
+            include_piggyback: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModifiedAnchorSummary {
@@ -19,6 +37,30 @@ pub struct ModifiedAnchorSummary {
     pub anchor_kind: String,
     pub live_hash: String,
     pub live_line: i64,
+    #[serde(default)]
+    pub start_line: i64,
+    #[serde(default)]
+    pub end_line: i64,
+    #[serde(default)]
+    pub line_span: i64,
+    #[serde(default = "default_omitted")]
+    pub evidence_status: String,
+}
+
+fn default_omitted() -> String {
+    "omitted".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeEvidenceAnchor {
+    pub rel_path: String,
+    pub symbol_name: String,
+    pub anchor_kind: String,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub line_span: i64,
+    pub evidence_status: String,
+    pub snippet: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,7 +121,7 @@ impl DreamTask {
         }
     }
 
-    fn digest_key(&self) -> String {
+    pub(crate) fn digest_key(&self) -> String {
         match self {
             Self::ResolveMissingAnchor {
                 memory_id,
@@ -137,10 +179,18 @@ pub struct CodeEvidenceItem {
     pub revision: i64,
     pub title: String,
     pub drift_status: String,
+    #[serde(default = "default_ev_source")]
+    pub source: String,
     pub paths: Vec<String>,
     pub symbols: Vec<String>,
     pub live_line: i64,
     pub snippet: String,
+    #[serde(default)]
+    pub anchors: Vec<CodeEvidenceAnchor>,
+}
+
+fn default_ev_source() -> String {
+    "task".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -171,10 +221,6 @@ fn is_root_readable(root_path: &str) -> bool {
 
 /// Single Source of Truth for Dreaming governance work across `gc-gate`, `prepare_dream`,
 /// `commit_dream`, and `gc-now --dry-run`.
-/// - Strictly filters `pinned == false` from all automated Dreaming tasks.
-/// - Hard-isolates `HumanAttentionSummary` (`open_conflicts`, `pinned_drifted`, `pin_proposals`).
-/// - Runs bounded live anchor verification ONLY on non-`Ok` drifted active memories when `root_path` is readable.
-/// - Safely skips live verification on offline/unreadable `root_path` without clearing cooldown.
 pub fn plan_project_dream_work(
     vault: &VaultStore,
     project_id: &str,
@@ -182,6 +228,30 @@ pub fn plan_project_dream_work(
     cfg: &Config,
     last_audit_at: i64,
     now: i64,
+) -> AppResult<DreamWorkPlan> {
+    let mut cache = AnchorScanCache::new();
+    plan_project_dream_work_with_options(
+        vault,
+        project_id,
+        root_path,
+        cfg,
+        last_audit_at,
+        now,
+        PlanWorkOptions::default(),
+        &mut cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_project_dream_work_with_options(
+    vault: &VaultStore,
+    project_id: &str,
+    root_path: &str,
+    cfg: &Config,
+    last_audit_at: i64,
+    now: i64,
+    opts: PlanWorkOptions,
+    cache: &mut AnchorScanCache,
 ) -> AppResult<DreamWorkPlan> {
     let root_readable = is_root_readable(root_path);
     let active = vault.list_memories_by_status(Some(project_id), MemoryStatus::Active, 5000)?;
@@ -221,7 +291,7 @@ pub fn plan_project_dream_work(
         {
             if let Ok(anchors) = vault.list_memory_anchors(&m.memory.id) {
                 if !anchors.is_empty() {
-                    let vrep = verify_memory_anchors(root_path, &anchors);
+                    let vrep = verify_memory_anchors_cached(root_path, &anchors, cache);
                     live_verified_count += 1;
                     eff_status = vrep.drift_status;
                     mod_entries = vrep.modified_entries;
@@ -270,21 +340,28 @@ pub fn plan_project_dream_work(
             DriftStatus::SymbolModified => {
                 let mut summaries: Vec<ModifiedAnchorSummary> = mod_entries
                     .iter()
-                    .filter(|e| {
-                        matches!(
-                            e.anchor_kind,
-                            ag_mem_types::AnchorKind::SymbolBlock
-                                | ag_mem_types::AnchorKind::ConfigKey
-                        )
-                    })
-                    .map(|e| ModifiedAnchorSummary {
-                        rel_path: e.rel_path.clone(),
-                        symbol_name: e.symbol_name.clone(),
-                        anchor_kind: e.anchor_kind.as_str().to_string(),
-                        live_hash: e.live_hash.clone(),
-                        live_line: e.live_line,
+                    .filter(|e| e.anchor_kind.is_precise_symbol())
+                    .map(|e| {
+                        let s_line = e.live_line.max(1);
+                        let e_line = e.end_line.max(s_line);
+                        ModifiedAnchorSummary {
+                            rel_path: e.rel_path.clone(),
+                            symbol_name: e.symbol_name.clone(),
+                            anchor_kind: e.anchor_kind.as_str().to_string(),
+                            live_hash: e.live_hash.clone(),
+                            live_line: s_line,
+                            start_line: s_line,
+                            end_line: e_line,
+                            line_span: e_line - s_line + 1,
+                            evidence_status: "omitted".to_string(),
+                        }
                     })
                     .collect();
+                // Skip emitting un-actionable VerifyModifiedAnchor tasks whose live scan was
+                // skipped by MAX_LIVE_VERIFY_PER_PLAN (so modified_anchors would be empty).
+                if root_readable && summaries.is_empty() {
+                    continue;
+                }
                 summaries.sort_by(|a, b| {
                     a.rel_path
                         .cmp(&b.rel_path)
@@ -370,43 +447,45 @@ pub fn plan_project_dream_work(
         piggyback_tasks.extend(verify_ttl.into_iter().take(2).map(|(_, _, t)| t));
     }
 
-    // Piggyback alias enrichment & low-risk dedup tasks
-    piggyback_tasks.extend(alias_tasks);
-    if piggyback_tasks.len() < MAX_MAINTENANCE_TASKS {
-        if let Ok(rep) = audit_near_duplicates(vault, project_id, 0.85) {
-            let mut added_dedup = 0usize;
-            for pair in rep.pairs {
-                if added_dedup >= 2 {
-                    break;
+    if opts.include_piggyback {
+        // Piggyback alias enrichment & low-risk dedup tasks
+        piggyback_tasks.extend(alias_tasks);
+        if piggyback_tasks.len() < MAX_MAINTENANCE_TASKS {
+            if let Ok(rep) = audit_near_duplicates(vault, project_id, 0.85) {
+                let mut added_dedup = 0usize;
+                for pair in rep.pairs {
+                    if added_dedup >= 2 {
+                        break;
+                    }
+                    if pair.cross_kind || pair.similarity < 0.85 {
+                        continue;
+                    }
+                    let (Ok(Some(a)), Ok(Some(b))) =
+                        (vault.get_memory(&pair.id_a), vault.get_memory(&pair.id_b))
+                    else {
+                        continue;
+                    };
+                    if a.memory.pinned || b.memory.pinned || a.memory.kind != b.memory.kind {
+                        continue;
+                    }
+                    let (keep, arch) = if a.memory.importance >= b.memory.importance {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    if arch.memory.importance > 3 {
+                        continue;
+                    }
+                    piggyback_tasks.push(DreamTask::DedupLowRisk {
+                        keep_id: keep.memory.id,
+                        archive_id: arch.memory.id,
+                        kind: keep.memory.kind.as_str().to_string(),
+                        similarity: (pair.similarity * 1000.0).round() / 1000.0,
+                        keep_title: keep.memory.title,
+                        archive_title: arch.memory.title,
+                    });
+                    added_dedup += 1;
                 }
-                if pair.cross_kind || pair.similarity < 0.85 {
-                    continue;
-                }
-                let (Ok(Some(a)), Ok(Some(b))) =
-                    (vault.get_memory(&pair.id_a), vault.get_memory(&pair.id_b))
-                else {
-                    continue;
-                };
-                if a.memory.pinned || b.memory.pinned || a.memory.kind != b.memory.kind {
-                    continue;
-                }
-                let (keep, arch) = if a.memory.importance >= b.memory.importance {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
-                if arch.memory.importance > 3 {
-                    continue;
-                }
-                piggyback_tasks.push(DreamTask::DedupLowRisk {
-                    keep_id: keep.memory.id,
-                    archive_id: arch.memory.id,
-                    kind: keep.memory.kind.as_str().to_string(),
-                    similarity: (pair.similarity * 1000.0).round() / 1000.0,
-                    keep_title: keep.memory.title,
-                    archive_title: arch.memory.title,
-                });
-                added_dedup += 1;
             }
         }
     }
@@ -439,10 +518,15 @@ pub fn plan_project_dream_work(
     })
 }
 
-/// Select up to `MAX_MAINTENANCE_TASKS` (5) tasks for a Dreaming batch:
+/// Select up to `task_cap` tasks for a Dreaming batch:
 /// triggerable tasks first (`ResolveMissingAnchor > VerifyModifiedAnchor > VerifyUnverifiedTtl`),
 /// then piggyback tasks (`EnrichAliases`, `DedupLowRisk`, etc.), deduplicated by memory_id.
 pub fn select_maintenance_tasks(plan: &DreamWorkPlan) -> Vec<DreamTask> {
+    select_maintenance_tasks_with_cap(plan, MAX_MAINTENANCE_TASKS)
+}
+
+pub fn select_maintenance_tasks_with_cap(plan: &DreamWorkPlan, task_cap: usize) -> Vec<DreamTask> {
+    let cap = task_cap.max(1);
     let mut out = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     for t in plan
@@ -450,7 +534,7 @@ pub fn select_maintenance_tasks(plan: &DreamWorkPlan) -> Vec<DreamTask> {
         .iter()
         .chain(plan.piggyback_tasks.iter())
     {
-        if out.len() >= MAX_MAINTENANCE_TASKS {
+        if out.len() >= cap {
             break;
         }
         let key = format!(
@@ -471,19 +555,17 @@ pub fn select_maintenance_tasks(plan: &DreamWorkPlan) -> Vec<DreamTask> {
     out
 }
 
-fn read_snippet_around_line(root: &Path, rel_path: &str, center_line: i64) -> Option<(i64, String)> {
+fn read_snippet_around_line(
+    cache: &mut AnchorScanCache,
+    root: &Path,
+    rel_path: &str,
+    center_line: i64,
+    max_bytes: usize,
+) -> Option<(i64, String)> {
     if is_secret_path(rel_path) {
         return None;
     }
-    let full = resolve_contained_path(root, rel_path)?;
-    let meta = std::fs::symlink_metadata(&full).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    if meta.len() > ag_mem_store::MAX_ANCHOR_FILE_BYTES as u64 {
-        return None;
-    }
-    let content = std::fs::read_to_string(&full).ok()?;
+    let content = cache.read_source(root, rel_path).ok()?;
     let target = center_line.max(1) as usize;
     let start_idx = target.saturating_sub(EVIDENCE_CONTEXT_LINES + 1);
     let take_lines = EVIDENCE_CONTEXT_LINES * 2 + 1;
@@ -492,23 +574,71 @@ fn read_snippet_around_line(root: &Path, rel_path: &str, center_line: i64) -> Op
         return None;
     }
     let raw = lines.join("\n");
-    let (safe, _) = redact_secrets(&raw, 700);
+    let (safe, _) = redact_secrets(&raw, max_bytes);
     Some((
         target as i64,
         format!("{rel_path}:L{}\n{safe}", start_idx + 1),
     ))
 }
 
-/// Build deduplicated compact `code_evidence[]` (`<= 8 KiB`), prioritized as:
-/// 1. `ResolveMissingAnchor`
-/// 2. `VerifyModifiedAnchor` (using real-time `live_line` ± 12 lines)
-/// 3. WAL-hit path drifted memories (ordinary `FileModified` NEVER crowds out higher priorities).
+fn read_exact_span(
+    cache: &mut AnchorScanCache,
+    root: &Path,
+    rel_path: &str,
+    start_line: i64,
+    end_line: i64,
+    max_bytes: usize,
+) -> Option<(String, bool)> {
+    if is_secret_path(rel_path) {
+        return None;
+    }
+    let content = cache.read_source(root, rel_path).ok()?;
+    let s = start_line.max(1) as usize;
+    let e = end_line.max(s as i64) as usize;
+    let span_lines = e - s + 1;
+    let lines: Vec<&str> = content.lines().skip(s - 1).take(span_lines.min(60)).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let raw = lines.join("\n");
+    let is_full = (span_lines as i64) <= FULL_BLOCK_MAX_LINES && raw.len() <= max_bytes;
+    let (safe, _) = redact_secrets(&raw, max_bytes);
+    Some((format!("{rel_path}:L{s}-L{e}\n{safe}"), is_full))
+}
+
+/// Build deduplicated compact `code_evidence[]` (`<= 8 KiB`), strictly scoped to
+/// `selected_tasks` FIRST (no upstream oversampling of unselected tasks!), with all modified
+/// anchors exposed and accurate `evidence_status` (`full` | `partial` | `omitted`).
+/// Remaining byte budget may opportunistically include `wal_hit` drifted memories.
 pub fn build_compact_code_evidence(
     vault: &VaultStore,
     project_id: &str,
     root_path: &str,
     plan: &DreamWorkPlan,
     wal_paths: &HashSet<String>,
+) -> Vec<CodeEvidenceItem> {
+    let mut cache = AnchorScanCache::new();
+    let mut selected = select_maintenance_tasks(plan);
+    build_compact_code_evidence_for_tasks(
+        vault,
+        project_id,
+        root_path,
+        plan,
+        &mut selected,
+        wal_paths,
+        &mut cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_compact_code_evidence_for_tasks(
+    vault: &VaultStore,
+    project_id: &str,
+    root_path: &str,
+    plan: &DreamWorkPlan,
+    selected_tasks: &mut [DreamTask],
+    wal_paths: &HashSet<String>,
+    cache: &mut AnchorScanCache,
 ) -> Vec<CodeEvidenceItem> {
     if !plan.root_readable || root_path.is_empty() {
         return Vec::new();
@@ -518,26 +648,26 @@ pub fn build_compact_code_evidence(
     let mut seen_mems: HashSet<String> = HashSet::new();
     let mut used_bytes = 0usize;
 
-    let mut try_push = |m: &MemoryFull, drift_status: DriftStatus, live_hint: Option<(&str, i64)>| {
-        if !seen_mems.insert(m.memory.id.clone()) {
-            return;
-        }
-        if used_bytes >= MAX_CODE_EVIDENCE_BYTES {
-            return;
-        }
-        let mut live_line = 1i64;
-        let mut snippet = String::new();
-
-        if let Some((rel, line)) = live_hint {
-            if let Some((ln, snip)) = read_snippet_around_line(root, rel, line) {
-                live_line = ln;
-                snippet = snip;
+    // Priority 1: Selected ResolveMissingAnchor tasks
+    for t in selected_tasks.iter() {
+        if let DreamTask::ResolveMissingAnchor { memory_id, .. } = t {
+            if !seen_mems.insert(memory_id.clone()) || used_bytes >= MAX_CODE_EVIDENCE_BYTES {
+                continue;
             }
-        }
-        if snippet.is_empty() {
+            let Ok(Some(m)) = vault.get_memory(memory_id) else {
+                continue;
+            };
+            let ds = plan
+                .live_status_by_mem
+                .get(memory_id)
+                .copied()
+                .unwrap_or(m.state.drift_status);
+            let mut live_line = 1i64;
+            let mut snippet = String::new();
             if let Ok(anchors) = vault.list_memory_anchors(&m.memory.id) {
                 for a in anchors.iter().take(2) {
-                    if let Some((ln, snip)) = read_snippet_around_line(root, &a.rel_path, a.line_hint)
+                    if let Some((ln, snip)) =
+                        read_snippet_around_line(cache, root, &a.rel_path, a.line_hint, 700)
                     {
                         live_line = ln;
                         snippet = snip;
@@ -545,87 +675,163 @@ pub fn build_compact_code_evidence(
                     }
                 }
             }
-        }
-        if snippet.is_empty() {
-            for rel in m.memory.paths.iter().take(2) {
-                if let Some((ln, snip)) = read_snippet_around_line(root, rel, 1) {
-                    live_line = ln;
-                    snippet = snip;
-                    break;
-                }
-            }
-        }
-
-        let item = CodeEvidenceItem {
-            memory_id: m.memory.id.clone(),
-            revision: m.memory.revision,
-            title: m.memory.title.clone(),
-            drift_status: drift_status.as_str().to_string(),
-            paths: m.memory.paths.clone(),
-            symbols: m.memory.symbols.clone(),
-            live_line,
-            snippet,
-        };
-        let sz = serde_json::to_string(&item).map(|s| s.len()).unwrap_or(0);
-        if used_bytes + sz > MAX_CODE_EVIDENCE_BYTES {
-            return;
-        }
-        used_bytes += sz;
-        out.push(item);
-    };
-
-    // Priority 1: ResolveMissingAnchor
-    for t in plan
-        .triggerable_tasks
-        .iter()
-        .chain(plan.piggyback_tasks.iter())
-    {
-        if let DreamTask::ResolveMissingAnchor { memory_id, .. } = t {
-            if let Ok(Some(m)) = vault.get_memory(memory_id) {
-                let ds = plan
-                    .live_status_by_mem
-                    .get(memory_id)
-                    .copied()
-                    .unwrap_or(m.state.drift_status);
-                try_push(&m, ds, None);
+            let item = CodeEvidenceItem {
+                memory_id: m.memory.id.clone(),
+                revision: m.memory.revision,
+                title: m.memory.title.clone(),
+                drift_status: ds.as_str().to_string(),
+                source: "task".to_string(),
+                paths: m.memory.paths.clone(),
+                symbols: m.memory.symbols.clone(),
+                live_line,
+                snippet,
+                anchors: Vec::new(),
+            };
+            let sz = serde_json::to_string(&item).map(|s| s.len()).unwrap_or(0);
+            if used_bytes + sz <= MAX_CODE_EVIDENCE_BYTES {
+                used_bytes += sz;
+                out.push(item);
             }
         }
     }
 
-    // Priority 2: VerifyModifiedAnchor (uses real-time live_line!)
-    for t in plan
-        .triggerable_tasks
-        .iter()
-        .chain(plan.piggyback_tasks.iter())
-    {
+    // Priority 2: Selected VerifyModifiedAnchor tasks (ALL modified anchors exposed, not just first!)
+    for t in selected_tasks.iter_mut() {
         if let DreamTask::VerifyModifiedAnchor {
             memory_id,
             modified_anchors,
             ..
         } = t
         {
-            if let Ok(Some(m)) = vault.get_memory(memory_id) {
-                let live_hint = modified_anchors
-                    .first()
-                    .map(|a| (a.rel_path.as_str(), a.live_line))
-                    .or_else(|| {
-                        plan.live_modified_by_mem
-                            .get(memory_id)
-                            .and_then(|v| v.first())
-                            .map(|a| (a.rel_path.as_str(), a.live_line))
-                    });
-                try_push(&m, DriftStatus::SymbolModified, live_hint);
+            if !seen_mems.insert(memory_id.clone()) || used_bytes >= MAX_CODE_EVIDENCE_BYTES {
+                continue;
+            }
+            let Ok(Some(m)) = vault.get_memory(memory_id) else {
+                continue;
+            };
+            let live_entries = plan.live_modified_by_mem.get(memory_id);
+            let mut ev_anchors: Vec<CodeEvidenceAnchor> = Vec::new();
+            let mut remaining = MAX_CODE_EVIDENCE_BYTES.saturating_sub(used_bytes);
+            let per_anchor_cap = remaining
+                .saturating_sub(256)
+                .clamp(256, FULL_SNIPPET_MAX_BYTES);
+
+            for sum in modified_anchors.iter_mut() {
+                let s_line = sum.start_line.max(sum.live_line).max(1);
+                let e_line = sum.end_line.max(s_line);
+                let span = e_line - s_line + 1;
+                sum.start_line = s_line;
+                sum.end_line = e_line;
+                sum.line_span = span;
+
+                let matching_live = live_entries.and_then(|v| {
+                    v.iter()
+                        .find(|e| e.rel_path == sum.rel_path && e.symbol_name == sum.symbol_name)
+                });
+                let mut status = "omitted".to_string();
+                let mut snip = String::new();
+
+                if remaining > 220 {
+                    if sum.anchor_kind == AnchorKind::TypeSignature.as_str() {
+                        if let Some(skel) = matching_live.and_then(|e| e.compact_skeleton.as_deref())
+                        {
+                            let (safe, _) = redact_secrets(skel, per_anchor_cap);
+                            let full_text =
+                                format!("{}:L{s_line}-L{e_line} (type_signature)\n{safe}", sum.rel_path);
+                            if full_text.len() <= remaining {
+                                snip = full_text;
+                                status = if !matching_live.is_some_and(|e| e.skeleton_truncated)
+                                    && skel.len() <= per_anchor_cap
+                                    && skel.len() <= FULL_SNIPPET_MAX_BYTES
+                                {
+                                    "full".to_string()
+                                } else {
+                                    "partial".to_string()
+                                };
+                            }
+                        }
+                    }
+                    if snip.is_empty() {
+                        if let Some((block, is_full)) = read_exact_span(
+                            cache,
+                            root,
+                            &sum.rel_path,
+                            s_line,
+                            e_line,
+                            per_anchor_cap,
+                        ) {
+                            if block.len() <= remaining {
+                                snip = block;
+                                status = if is_full {
+                                    "full".to_string()
+                                } else {
+                                    "partial".to_string()
+                                };
+                            } else if remaining > 300 {
+                                let (clipped, _) = redact_secrets(&block, remaining.saturating_sub(180));
+                                snip = clipped;
+                                status = "partial".to_string();
+                            }
+                        }
+                    }
+                }
+
+                sum.evidence_status = status.clone();
+                let anc = CodeEvidenceAnchor {
+                    rel_path: sum.rel_path.clone(),
+                    symbol_name: sum.symbol_name.clone(),
+                    anchor_kind: sum.anchor_kind.clone(),
+                    start_line: s_line,
+                    end_line: e_line,
+                    line_span: span,
+                    evidence_status: status,
+                    snippet: snip,
+                };
+                let asz = serde_json::to_string(&anc).map(|s| s.len()).unwrap_or(0);
+                remaining = remaining.saturating_sub(asz);
+                ev_anchors.push(anc);
+            }
+
+            let first_line = ev_anchors.first().map(|a| a.start_line).unwrap_or(1);
+            let combined_snip = ev_anchors
+                .first()
+                .map(|a| a.snippet.clone())
+                .unwrap_or_default();
+            let item = CodeEvidenceItem {
+                memory_id: m.memory.id.clone(),
+                revision: m.memory.revision,
+                title: m.memory.title.clone(),
+                drift_status: DriftStatus::SymbolModified.as_str().to_string(),
+                source: "task".to_string(),
+                paths: m.memory.paths.clone(),
+                symbols: m.memory.symbols.clone(),
+                live_line: first_line,
+                snippet: combined_snip,
+                anchors: ev_anchors,
+            };
+            let sz = serde_json::to_string(&item).map(|s| s.len()).unwrap_or(0);
+            if used_bytes + sz <= MAX_CODE_EVIDENCE_BYTES {
+                used_bytes += sz;
+                out.push(item);
+            } else {
+                // Did not fit in envelope -> mark all anchors omitted so ledger stays truthful.
+                for sum in modified_anchors.iter_mut() {
+                    sum.evidence_status = "omitted".to_string();
+                }
             }
         }
     }
 
-    // Priority 3: WAL-hit path drifted memories (actionable drift first, ordinary FileModified last)
-    if !wal_paths.is_empty() {
+    // Priority 3: Opportunistic WAL-hit path drifted memories (ordinary FileModified last)
+    if !wal_paths.is_empty() && used_bytes < MAX_CODE_EVIDENCE_BYTES {
         if let Ok(active) = vault.list_memories_by_status(Some(project_id), MemoryStatus::Active, 300)
         {
             let mut wal_high: Vec<(&MemoryFull, DriftStatus)> = Vec::new();
             let mut wal_file_mod: Vec<&MemoryFull> = Vec::new();
             for m in &active {
+                if seen_mems.contains(&m.memory.id) {
+                    continue;
+                }
                 let ds = plan
                     .live_status_by_mem
                     .get(&m.memory.id)
@@ -648,16 +854,43 @@ pub fn build_compact_code_evidence(
                     wal_high.push((m, ds));
                 }
             }
-            for (m, ds) in wal_high {
-                let live_hint = plan
+            for (m, ds) in wal_high
+                .into_iter()
+                .chain(wal_file_mod.into_iter().map(|m| (m, DriftStatus::FileModified)))
+            {
+                if used_bytes >= MAX_CODE_EVIDENCE_BYTES {
+                    break;
+                }
+                if !seen_mems.insert(m.memory.id.clone()) {
+                    continue;
+                }
+                let hint = plan
                     .live_modified_by_mem
                     .get(&m.memory.id)
                     .and_then(|v| v.first())
                     .map(|a| (a.rel_path.as_str(), a.live_line));
-                try_push(m, ds, live_hint);
-            }
-            for m in wal_file_mod {
-                try_push(m, DriftStatus::FileModified, None);
+                let (live_line, snippet) = match hint {
+                    Some((rel, line)) => read_snippet_around_line(cache, root, rel, line, 600)
+                        .unwrap_or((line, String::new())),
+                    None => (1, String::new()),
+                };
+                let item = CodeEvidenceItem {
+                    memory_id: m.memory.id.clone(),
+                    revision: m.memory.revision,
+                    title: m.memory.title.clone(),
+                    drift_status: ds.as_str().to_string(),
+                    source: "wal_hit".to_string(),
+                    paths: m.memory.paths.clone(),
+                    symbols: m.memory.symbols.clone(),
+                    live_line,
+                    snippet,
+                    anchors: Vec::new(),
+                };
+                let sz = serde_json::to_string(&item).map(|s| s.len()).unwrap_or(0);
+                if used_bytes + sz <= MAX_CODE_EVIDENCE_BYTES {
+                    used_bytes += sz;
+                    out.push(item);
+                }
             }
         }
     }

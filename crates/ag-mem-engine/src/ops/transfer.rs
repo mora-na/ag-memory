@@ -205,10 +205,12 @@ pub fn op_transfer_memory(
         Ok(())
     })?;
 
-    // Step 2: Archive source memory in project A with provenance marker
+    // Step 2: Archive source memory in project A with provenance marker.
+    // On failure, compensate Step 1 by archiving the newly created destination memory so
+    // both vaults do not end up with duplicate active copies.
     let now = now_ts();
     let dst_marker = format!("transferred_to:{dst_pid}:{new_id}");
-    src_vault.with_write_tx("transfer_archive_src", |v| {
+    let step2_res = src_vault.with_write_tx("transfer_archive_src", |v| {
         v.conn()
             .execute(
                 "UPDATE memories
@@ -220,7 +222,24 @@ pub fn op_transfer_memory(
             .map_err(|e| map_sqlite_err("transfer_archive_src", e))?;
         v.bump_index_epoch(false)?;
         Ok(())
-    })?;
+    });
+    if let Err(step2_err) = step2_res {
+        let comp_reason = format!("transfer_rollback:{src_pid}:{mid}");
+        let _ = dst_vault.with_write_tx("transfer_compensate_dst", |v| {
+            v.conn()
+                .execute(
+                    "UPDATE memories
+                     SET status = 'archived', valid_until = ?1, distinct_reason = ?2,
+                         revision = revision + 1, updated_at = ?1
+                     WHERE id = ?3 AND project_id = ?4 AND status = 'active'",
+                    params![now, comp_reason, new_id, dst_pid],
+                )
+                .map_err(|e| map_sqlite_err("transfer_compensate_dst", e))?;
+            v.bump_index_epoch(preserve_pin)?;
+            Ok(())
+        });
+        return Err(step2_err);
+    }
 
     TelemetryStore::log_tool_metric_best_effort(
         &layout.telemetry_db(),

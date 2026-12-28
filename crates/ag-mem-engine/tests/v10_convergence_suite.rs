@@ -1125,7 +1125,7 @@ fn v10_regression_cas_double_settle_offline_cooldown_noop_alias_and_multibatch_g
         &cfg,
     )
     .unwrap();
-    assert_eq!(bm1.maintenance_tasks.len(), 5, "maintenance_tasks capped at 5 per batch");
+    assert_eq!(bm1.maintenance_tasks.len(), 6, "empty-WAL governance batch uses max_gov_tasks_per_batch=8");
     let lm1 = bm1.lease_id.unwrap();
     let ver3: Vec<VerificationItem> = ids[0..3]
         .iter()

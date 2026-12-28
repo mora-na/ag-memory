@@ -166,7 +166,7 @@ fn check_orphan_plugin_data(layout: &DataLayout) -> Option<String> {
     ))
 }
 
-/// Verify `ag-memory` integrity, Schema v11, FTS parity, `sidecar_sandbox`, `config.toml` v4,
+/// Verify `ag-memory` integrity, Schema v12, FTS parity, `sidecar_sandbox`, `config.toml` v4,
 /// `synonyms.toml`, orphan `-wal`/`-shm` files, bidirectional `MANIFEST.sha256`, `mcp_config.json`,
 /// optional cross-project attribution check (`--check-attribution`), and optional `gitleaks`.
 /// CRITICAL: `fix == true` NEVER writes to `~/.gemini/config/**` (only explicit `sync_sidecar == true` does)
@@ -291,7 +291,7 @@ pub fn cmd_doctor(
         "error": syn_err,
     }));
 
-    // 3. Storage planes (Schema v11 + FTS parity)
+    // 3. Storage planes (Schema v12 + FTS parity)
     let mut rt_ver: Option<String> = None;
     let rt_ok = if layout.runtime_db().exists() {
         RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)

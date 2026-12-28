@@ -25,7 +25,7 @@ use std::str::FromStr;
 #[command(
     name = "ag-memory",
     version,
-    about = "ag-memory (Schema v11 / Config v4) — offline, zero-ML, 3-Zone Index Map SQLite project & global memory engine with native cross-project attribution, lexical + PathExists code anchors, quality/scope gates, and run-keyed Dreaming"
+    about = "ag-memory (Schema v12 / Config v4 / Envelope v5) — offline, zero-ML, 3-Zone Index Map SQLite project & global memory engine with native cross-project attribution, lexical + TypeSignature + PathExists code anchors, quality/scope gates, and run-keyed Dreaming"
 )]
 struct Cli {
     /// Override data directory (precedence: --data-dir > AG_MEMORY_DIR > $XDG_DATA_HOME/ag-memory > ~/.local/share/ag-memory)
@@ -150,7 +150,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Show Schema v11 diagnostics (zone3_blind_edit_rate, quality_gate_rejects, cross-project attribution metrics, cold_archived_count, unverified_ttl_count, gc_runs)
+    /// Show Schema v12 diagnostics (zone3_blind_edit_rate, quality_gate_rejects, cross-project attribution metrics, cold_archived_count, unverified_ttl_count, gc_runs)
     Diagnose {
         #[arg(long)]
         workspace: Option<String>,
@@ -161,7 +161,7 @@ enum Commands {
         #[arg(long, default_value_t = 14)]
         days: i64,
     },
-    /// Initialize fresh 3-plane SQLite Schema v11 data layout
+    /// Initialize fresh 3-plane SQLite Schema v12 data layout
     Init,
     /// Mark a directory as a qualified ag-memory project root (.ag-memory-root)
     InitProject { dir: Option<PathBuf> },
@@ -200,7 +200,7 @@ enum Commands {
         #[command(subcommand)]
         sub: WalCmd,
     },
-    /// Verify storage integrity, Schema v11, FTS parity, sidecar_sandbox, config v4, synonyms, MANIFEST, mcp_config, attribution, and optional gitleaks
+    /// Verify storage integrity, Schema v12, FTS parity, sidecar_sandbox, config v4, synonyms, MANIFEST, mcp_config, attribution, and optional gitleaks
     Doctor {
         #[arg(long)]
         fix: bool,

@@ -416,16 +416,17 @@ fn handle_incoming_payload(
             });
             return;
         }
-        // MCP 2025-11-25 forbids batching; respond with explicit -32600 per entry that has an id (or single error).
+        // MCP 2025-11-25 forbids JSON-RPC batching; reject every entry explicitly with -32600.
         for item in batch {
-            if !item.is_object() {
-                let _ = out_tx.send(OutFrame {
-                    mode,
-                    payload: jsonrpc_error(Value::Null, -32600, "invalid JSON-RPC batch item"),
-                });
-            } else {
-                handle_incoming_frame(state, mode, item, read_tx, write_tx, out_tx);
-            }
+            let id = item
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let _ = out_tx.send(OutFrame {
+                mode,
+                payload: jsonrpc_error(id, -32600, "JSON-RPC batching is forbidden by MCP 2025-11-25"),
+            });
         }
         return;
     }
@@ -622,34 +623,33 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                 .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
                 .collect();
 
-            let res = dispatch_tool_with_meta(&state.ctx, tool_name, &args, &item.cancel);
+            let outcome = dispatch_tool_with_meta(&state.ctx, tool_name, &args, &item.cancel);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let arg_pid = args.get("project_id").and_then(Value::as_str).unwrap_or("");
+            let meta = outcome.meta;
+            let pid = if !meta.project_id.is_empty() {
+                meta.project_id.as_str()
+            } else {
+                arg_pid
+            };
+            let details = meta.to_details_json();
 
-            match res {
-                Ok(dr) => {
-                    let pid = if !dr.meta.project_id.is_empty() {
-                        dr.meta.project_id.as_str()
-                    } else {
-                        arg_pid
-                    };
+            match outcome.result {
+                Ok(payload) => {
                     state.ctx.telemetry.log(
                         "mcp",
                         tool_name,
                         "info",
                         pid,
-                        &dr.meta.slug,
+                        &meta.slug,
                         "",
                         elapsed_ms,
-                        &dr.meta.outcome,
+                        &meta.outcome,
                         "",
-                        &json!({
-                            "hit_count": dr.meta.hit_count,
-                            "trace_id": dr.meta.trace_id,
-                        }),
+                        &details,
                     );
                     let text =
-                        serde_json::to_string(&dr.payload).unwrap_or_else(|_| "{}".to_string());
+                        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": item.req_id,
@@ -664,13 +664,13 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                         "mcp",
                         tool_name,
                         "warn",
-                        arg_pid,
-                        "",
+                        pid,
+                        &meta.slug,
                         "",
                         elapsed_ms,
                         err.code().as_str(),
                         &err.to_string(),
-                        &json!({}),
+                        &details,
                     );
                     None
                 }
@@ -679,13 +679,13 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                         "mcp",
                         tool_name,
                         "warn",
-                        arg_pid,
-                        "",
+                        pid,
+                        &meta.slug,
                         "",
                         elapsed_ms,
                         err.code().as_str(),
                         &err.to_string(),
-                        &json!({}),
+                        &details,
                     );
                     let err_text = serde_json::to_string(&err.to_error_json())
                         .unwrap_or_else(|_| err.to_string());
@@ -770,4 +770,36 @@ fn jsonrpc_error(id: Value, code: i64, msg: &str) -> Value {
             "message": msg
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonrpc_batch_is_rejected_with_32600() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let layout = DataLayout::new(dir.path().join("data"));
+        ag_mem_store::ensure_data_layout(&layout).unwrap();
+        let state = Arc::new(ServerState {
+            ctx: McpContext::new(layout, vec![]),
+            inflight: Mutex::new(HashMap::new()),
+            next_gen: AtomicU64::new(1),
+        });
+        let (read_tx, _read_rx) = unbounded();
+        let (write_tx, _write_rx) = unbounded();
+        let (out_tx, out_rx) = unbounded();
+
+        let batch = json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} },
+            { "jsonrpc": "2.0", "id": "abc", "method": "ping" }
+        ]);
+        handle_incoming_payload(&state, FrameMode::Ndjson, batch, &read_tx, &write_tx, &out_tx);
+        let r1 = out_rx.try_recv().unwrap();
+        let r2 = out_rx.try_recv().unwrap();
+        assert_eq!(r1.payload["id"], 1);
+        assert_eq!(r1.payload["error"]["code"], -32600);
+        assert_eq!(r2.payload["id"], "abc");
+        assert_eq!(r2.payload["error"]["code"], -32600);
+    }
 }

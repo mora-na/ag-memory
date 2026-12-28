@@ -1,8 +1,8 @@
 use ag_mem_store::{
-    build_memory_anchors, detect_git_renames_batch, git_show_file_at_ref,
+    build_memory_anchors_cached, detect_git_renames_batch, git_show_file_at_ref,
     is_branch_merged_3layer, is_root_readable, local_branch_exists, map_sqlite_err,
     probe_sibling_projects_for_rel_paths, resolve_contained_path, verify_memory_anchors,
-    RuntimeStore, VaultStore, WorkspacePolicy,
+    verify_memory_anchors_cached, AnchorScanCache, RuntimeStore, VaultStore, WorkspacePolicy,
 };
 use ag_mem_types::{
     now_ts, AnchorKind, AppResult, Config, DataLayout, DriftStatus, MemoryFull, MemoryStatus,
@@ -346,6 +346,7 @@ pub fn run_tier0_sweep_at_with_policy(
     let stale_drift_cutoff = now - cfg.drift.stale_drift_auto_archive_days.max(1) * 86_400;
     let mut merged_cache: HashMap<String, bool> = HashMap::new();
     let mut rename_cache: Option<HashMap<String, (u8, String)>> = None;
+    let mut anchor_cache = AnchorScanCache::new();
     let mut index_changed = false;
 
     for m in active {
@@ -546,11 +547,12 @@ pub fn run_tier0_sweep_at_with_policy(
 
         let mut forced_missing_paths: Vec<String> = Vec::new();
         let eff_anchors = if anchors.is_empty() {
-            let b = build_memory_anchors(
+            let b = build_memory_anchors_cached(
                 &m.memory.id,
                 &effective_root,
                 &m.memory.paths,
                 &m.memory.symbols,
+                &mut anchor_cache,
             );
             forced_missing_paths = b.missing_paths;
             if !m.memory.pinned && !b.anchors.is_empty() {
@@ -564,7 +566,7 @@ pub fn run_tier0_sweep_at_with_policy(
                 && !m.memory.symbols.is_empty()
                 && cur_anchors
                     .iter()
-                    .any(|a| matches!(a.anchor_kind, AnchorKind::SymbolBlock | AnchorKind::ConfigKey))
+                    .any(|a| a.anchor_kind.is_precise_symbol())
                 && cur_anchors
                     .iter()
                     .any(|a| a.anchor_kind == AnchorKind::FileStripped)
@@ -655,8 +657,16 @@ pub fn run_tier0_sweep_at_with_policy(
             continue;
         }
 
-        let vrep = verify_memory_anchors(&effective_root, &eff_anchors);
+        let vrep = verify_memory_anchors_cached(&effective_root, &eff_anchors, &mut anchor_cache);
         let live = vrep.drift_status;
+        if live == DriftStatus::Ok && !m.memory.pinned && !vrep.shifted_spans.is_empty() {
+            for (anchor_id, new_start, new_end) in &vrep.shifted_spans {
+                let _ = vault.conn().execute(
+                    "UPDATE memory_anchors SET line_hint = ?1, end_line = ?2 WHERE anchor_id = ?3",
+                    params![new_start, new_end, anchor_id],
+                );
+            }
+        }
         if live == DriftStatus::PathMissing && !vrep.missing_paths.is_empty() {
             let rmap = rename_cache
                 .get_or_insert_with(|| detect_git_renames_batch(&effective_root, 50));

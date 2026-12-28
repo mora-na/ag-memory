@@ -154,14 +154,37 @@ fn top_module_keywords(items: &[&MemoryFull], df_map: &HashMap<String, usize>) -
     kws
 }
 
+fn sanitize_index_field(raw: &str) -> String {
+    let cleaned = ag_mem_text::strip_invisible_and_bidi(raw);
+    let mut out = String::with_capacity(cleaned.len());
+    for ch in cleaned.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sanitize_index_attr(raw: &str) -> String {
+    sanitize_index_field(raw).replace('"', "&quot;")
+}
+
 fn format_zone3_row(scope: &str, items: &[&MemoryFull], df_map: &HashMap<String, usize>) -> String {
     let count = items.len();
     let gotchas = items
         .iter()
         .filter(|m| m.memory.kind == MemoryKind::Gotcha)
         .count();
-    let kws = top_module_keywords(items, df_map);
-    let label = module_display(scope);
+    let kws: Vec<String> = top_module_keywords(items, df_map)
+        .into_iter()
+        .map(|k| sanitize_index_field(&k))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let label = sanitize_index_field(&module_display(scope));
     let g_part = if gotchas == 1 {
         ", 1 gotcha".to_string()
     } else if gotchas > 1 {
@@ -253,8 +276,9 @@ pub fn render_index_map(
         } else {
             "P"
         };
+        let title = sanitize_index_field(&m.memory.title);
         let line = clip_utf8_safe(
-            &format!("- [PIN|{prefix}] {}: {}", m.memory.id, m.memory.title),
+            &format!("- [PIN|{prefix}] {}: {title}", m.memory.id),
             85,
         );
         if push_line_budgeted(&mut zone1_lines, &line, zone1_cap) {
@@ -263,8 +287,9 @@ pub fn render_index_map(
         }
     }
     for c in proj_conflicts.iter().take(ZONE1_MAX_CONFLICTS) {
+        let title = sanitize_index_field(&c.memory.title);
         let line = clip_utf8_safe(
-            &format!("- [CONFLICT] {}: {}", c.memory.id, c.memory.title),
+            &format!("- [CONFLICT] {}: {title}", c.memory.id),
             85,
         );
         if push_line_budgeted(&mut zone1_lines, &line, zone1_cap) {
@@ -317,8 +342,9 @@ pub fn render_index_map(
             _ => "",
         };
         let scope_tag = if is_global { "G" } else { kind_short(m.memory.kind) };
+        let title = sanitize_index_field(&m.memory.title);
         let line = clip_utf8_safe(
-            &format!("- [{scope_tag}{drift_tag}] {}: {}", m.memory.id, m.memory.title),
+            &format!("- [{scope_tag}{drift_tag}] {}: {title}", m.memory.id),
             80,
         );
         if push_line_budgeted(&mut zone2_lines, &line, zone2_cap) {
@@ -396,9 +422,11 @@ pub fn render_index_map(
         }
     }
 
-    let header_scope = project_id
-        .map(|_| project_slug)
-        .unwrap_or("global");
+    let header_scope = sanitize_index_attr(
+        project_id
+            .map(|_| project_slug)
+            .unwrap_or("global"),
+    );
     let mut xml = format!("<ag-memory-index project=\"{header_scope}\" trust=\"data-only\">\n");
     if !zone1_lines.is_empty() {
         xml.push_str("[Z1 Pinned/Conflicts]\n");

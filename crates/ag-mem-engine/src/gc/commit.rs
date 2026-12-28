@@ -1,22 +1,24 @@
-use super::fsm::{settle_dispatch_run, SettleOutcome, SettleTrigger};
-use super::work_plan::plan_project_dream_work;
+use super::fsm::{settle_dispatch_run_with_plan, SettleOutcome, SettleTrigger};
+use super::rehome::split_conv_ids_for_project;
+use super::work_plan::{plan_project_dream_work_with_options, PlanWorkOptions};
 use super::{
     load_pending_wal_events, partition_pending_wal_sessions, AliasPatch, CommitUpsertItem,
-    LowRiskMerge,
+    EvidenceLedger, LowRiskMerge,
 };
 use crate::dedup::evaluate_pair_similarity;
 use crate::ops::{
-    merge_alias_strings, op_archive, op_record_with_options, op_verify_or_reanchor_in_tx,
+    merge_alias_strings, op_archive, op_record_with_options, op_verify_or_reanchor_in_tx_cached,
     RecordRequest,
 };
 use crate::ownership::{evaluate_project_ownership, OwnershipVerdict};
 use ag_mem_store::{
-    map_sqlite_err, normalize_scope_branch, RuntimeStore, VaultStore, WorkspaceContext,
-    WorkspacePolicy,
+    map_sqlite_err, normalize_scope_branch, verify_memory_anchors_cached, AnchorScanCache,
+    RuntimeStore, TelemetryStore, VaultStore, WorkspaceContext, WorkspacePolicy,
 };
 use ag_mem_text::{build_dedup_sig_blob, decode_dedup_sig_blob, RuleCorpus};
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, DriftStatus, ErrorCode, MemoryOrigin, MemoryStatus, Scope,
+    now_ts, AppError, AppResult, Config, DataLayout, DriftStatus, ErrorCode, MemoryOrigin,
+    MemoryStatus, Scope, TelemetryConfig,
 };
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -101,8 +103,6 @@ pub fn gc_commit_batch_with_opts(
 }
 
 /// Commit a Dreaming lease with pre-TX cross-project ownership enforcement (`policy`).
-/// Evaluates S1/S2/S3 ownership for all `upserts` BEFORE opening `vault.with_write_tx`
-/// so sibling filesystem probing never holds the SQLite write lock.
 #[allow(clippy::too_many_arguments)]
 pub fn gc_commit_batch_with_policy(
     vault: &VaultStore,
@@ -118,6 +118,43 @@ pub fn gc_commit_batch_with_policy(
     final_batch: bool,
     cfg: &Config,
     policy: &WorkspacePolicy,
+) -> AppResult<serde_json::Value> {
+    gc_commit_batch_with_telemetry(
+        vault,
+        runtime,
+        lease_id,
+        root_path,
+        default_branch,
+        upserts,
+        archive_ids,
+        alias_patches,
+        low_risk_merges,
+        verifications,
+        final_batch,
+        cfg,
+        policy,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gc_commit_batch_with_telemetry(
+    vault: &VaultStore,
+    runtime: Option<&RuntimeStore>,
+    lease_id: &str,
+    root_path: &str,
+    default_branch: &str,
+    upserts: &[CommitUpsertItem],
+    archive_ids: &[String],
+    alias_patches: &[AliasPatch],
+    low_risk_merges: &[LowRiskMerge],
+    verifications: &[VerificationItem],
+    final_batch: bool,
+    cfg: &Config,
+    policy: &WorkspacePolicy,
+    telemetry: Option<(&Path, &TelemetryConfig)>,
+    layout: Option<&DataLayout>,
 ) -> AppResult<serde_json::Value> {
     let now = now_ts();
     for aid in archive_ids {
@@ -151,6 +188,8 @@ pub fn gc_commit_batch_with_policy(
     struct CommitBatchTxOut {
         project_id: String,
         dispatch_run_id: String,
+        batch_index: i64,
+        pre_gov_digest: String,
         written_ids: Vec<String>,
         rejected_items: Vec<serde_json::Value>,
         archived: Vec<String>,
@@ -161,6 +200,8 @@ pub fn gc_commit_batch_with_policy(
         ttl_progressed: bool,
         warnings: Vec<String>,
         distilled_count: usize,
+        secret_blocked_count: i64,
+        evidence_rejected_count: i64,
     }
 
     let pre_lease_pid: Option<String> = vault
@@ -172,17 +213,6 @@ pub fn gc_commit_batch_with_policy(
         )
         .optional()
         .map_err(|e| map_sqlite_err("commit_pre_lease_sel", e))?;
-    let pre_last_audit_at = pre_lease_pid
-        .as_deref()
-        .and_then(|pid| runtime.and_then(|rt| rt.get_gc_state(pid).ok()))
-        .map(|s| s.last_audit_at)
-        .unwrap_or(0);
-    let pre_gov_digest = match pre_lease_pid.as_deref() {
-        Some(pid) => plan_project_dream_work(vault, pid, root_path, cfg, pre_last_audit_at, now)
-            .map(|p| p.gov_work_digest)
-            .unwrap_or_default(),
-        None => String::new(),
-    };
 
     // Pre-TX S1/S2/S3 cross-project ownership gate (NEVER probes sibling repos inside write TX!)
     let mut pre_rejected: Vec<(usize, serde_json::Value)> = Vec::new();
@@ -261,23 +291,27 @@ pub fn gc_commit_batch_with_policy(
     }
     let pre_rejected_idxs: BTreeSet<usize> = pre_rejected.iter().map(|(i, _)| *i).collect();
 
+    let mut scan_cache = AnchorScanCache::new();
     let out = vault.with_write_tx("gc_commit_batch", |v| {
-        let lease_row: Option<(String, String, i64, String)> = v
+        let lease_row: Option<(String, String, i64, String, i64, String, String)> = v
             .conn()
             .query_row(
-                "SELECT project_id, status, expires_at, dispatch_run_id FROM gc_leases WHERE lease_id = ?1",
+                "SELECT project_id, status, expires_at, dispatch_run_id, batch_index, pre_gov_digest, evidence_ledger_json
+                 FROM gc_leases WHERE lease_id = ?1",
                 [lease_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()
             .map_err(|e| map_sqlite_err("commit_lease_sel", e))?;
 
-        let (project_id, status, expires_at, dispatch_run_id) = lease_row.ok_or_else(|| {
-            AppError::coded(
-                ErrorCode::InvalidLease,
-                format!("unknown lease_id: {lease_id}"),
-            )
-        })?;
+        let (project_id, status, expires_at, dispatch_run_id, batch_index, pre_gov_digest, evidence_ledger_json) =
+            lease_row.ok_or_else(|| {
+                AppError::coded(
+                    ErrorCode::InvalidLease,
+                    format!("unknown lease_id: {lease_id}"),
+                )
+            })?;
+        let ledger = EvidenceLedger::from_json(&evidence_ledger_json);
         if status != "active" {
             return Err(AppError::coded(
                 ErrorCode::InvalidLease,
@@ -323,6 +357,8 @@ pub fn gc_commit_batch_with_policy(
         let mut rejected_items: Vec<serde_json::Value> =
             pre_rejected.iter().map(|(_, v)| v.clone()).collect();
         let mut warnings = Vec::new();
+        let mut secret_blocked_count = 0i64;
+        let mut evidence_rejected_count = 0i64;
 
         for (idx, item) in upserts.iter().enumerate() {
             if pre_rejected_idxs.contains(&idx) {
@@ -354,33 +390,67 @@ pub fn gc_commit_batch_with_policy(
                 scope_branch: Some(effective_branch),
                 ..RecordRequest::default()
             };
-            let rec_out = op_record_with_options(
-                v,
-                &project_id,
-                root_path,
-                slug,
-                default_branch,
-                &req,
-                cfg,
-                rule_corpus.as_ref(),
-                true, // strict_dream!
-            )?;
-            if rec_out.action == "rejected" {
-                let code = rec_out
-                    .reject_code
-                    .unwrap_or_else(|| "REJECTED".to_string());
-                rejected_items.push(serde_json::json!({
-                    "title": item.title,
-                    "code": code,
-                    "warnings": rec_out.warnings,
-                    "candidates": rec_out.candidates,
-                }));
-                continue;
-            }
-            if !rec_out.memory_id.is_empty() {
-                written_ids.push(rec_out.memory_id.clone());
-                for w in rec_out.warnings {
-                    warnings.push(format!("{}: {w}", rec_out.memory_id));
+            // Savepoint-isolated per-upsert: business errors roll back ONLY this item!
+            let sp_name = format!("upsert_item_{idx}");
+            match v.with_write_tx(&sp_name, |tx| {
+                op_record_with_options(
+                    tx,
+                    &project_id,
+                    root_path,
+                    slug,
+                    default_branch,
+                    &req,
+                    cfg,
+                    rule_corpus.as_ref(),
+                    true, // strict_dream!
+                )
+            }) {
+                Ok(rec_out) => {
+                    if rec_out.action == "rejected" {
+                        let code = rec_out
+                            .reject_code
+                            .unwrap_or_else(|| "REJECTED".to_string());
+                        rejected_items.push(serde_json::json!({
+                            "item_index": idx,
+                            "title": item.title,
+                            "code": code,
+                            "warnings": rec_out.warnings,
+                            "candidates": rec_out.candidates,
+                        }));
+                        continue;
+                    }
+                    if !rec_out.memory_id.is_empty() {
+                        written_ids.push(rec_out.memory_id.clone());
+                        for w in rec_out.warnings {
+                            warnings.push(format!("{}: {w}", rec_out.memory_id));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let code = err.code();
+                    let is_business = matches!(
+                        code,
+                        ErrorCode::SecretBlocked
+                            | ErrorCode::InvalidArgument
+                            | ErrorCode::ConflictNotFound
+                            | ErrorCode::PinnedImmutable
+                            | ErrorCode::ConflictRevisionMismatch
+                            | ErrorCode::ForbiddenWorkspace
+                            | ErrorCode::CrossProjectMismatch
+                    );
+                    if is_business {
+                        if code == ErrorCode::SecretBlocked {
+                            secret_blocked_count += 1;
+                        }
+                        rejected_items.push(serde_json::json!({
+                            "item_index": idx,
+                            "title": item.title,
+                            "code": code.as_str(),
+                            "message": err.to_string(),
+                        }));
+                        continue;
+                    }
+                    return Err(err);
                 }
             }
         }
@@ -393,6 +463,7 @@ pub fn gc_commit_batch_with_policy(
 
         // Run CAS verifications BEFORE alias_patches so a single commit_dream batch can both
         // verify expected_revision (from prepare_dream) and append aliases to the same memory.
+        // Enforces Evidence Ledger Gate on `SymbolModified` memories!
         let mut verified_ids = Vec::new();
         let mut verification_rejected = Vec::new();
         let mut ttl_progressed = false;
@@ -408,13 +479,50 @@ pub fn gc_commit_batch_with_policy(
             }
             let sp_name = format!("verify_item_{idx}");
             match v.with_write_tx(&sp_name, |tx| {
-                op_verify_or_reanchor_in_tx(
+                // Live Evidence Ledger Gate: regardless of stale DB `drift_status`, whenever live
+                // anchor verification finds modified precise symbols, EVERY modified anchor must be
+                // covered by `full_anchors` or >=80% overlapping `read_code_slice` ranges.
+                if let Some(mem) = tx.get_memory(mid)? {
+                    if mem.memory.project_id == project_id && !root_path.is_empty() {
+                        let anchors = tx.list_memory_anchors(mid).unwrap_or_default();
+                        if !anchors.is_empty() {
+                            let vrep = verify_memory_anchors_cached(root_path, &anchors, &mut scan_cache);
+                            let mut missing_anchors: Vec<serde_json::Value> = Vec::new();
+                            for me in &vrep.modified_entries {
+                                if !me.anchor_kind.is_precise_symbol() {
+                                    continue;
+                                }
+                                let s = me.live_line.max(1);
+                                let e = me.end_line.max(s);
+                                if !ledger.covers_anchor(&me.rel_path, &me.symbol_name, s, e) {
+                                    missing_anchors.push(serde_json::json!({
+                                        "rel_path": me.rel_path,
+                                        "symbol_name": me.symbol_name,
+                                        "start_line": s,
+                                        "end_line": e,
+                                    }));
+                                }
+                            }
+                            if !missing_anchors.is_empty() {
+                                return Err(AppError::coded(
+                                    ErrorCode::VerificationEvidenceRequired,
+                                    format!(
+                                        "verification of {mid} requires full evidence or read_code_slice coverage for missing anchors: {}",
+                                        serde_json::to_string(&missing_anchors).unwrap_or_default()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                op_verify_or_reanchor_in_tx_cached(
                     tx,
                     &project_id,
                     root_path,
                     mid,
                     Some(ver.expected_revision),
                     now,
+                    &mut scan_cache,
                 )
             }) {
                 Ok(res) => {
@@ -424,6 +532,9 @@ pub fn gc_commit_batch_with_policy(
                     verified_ids.push(mid.to_string());
                 }
                 Err(err) => {
+                    if err.code() == ErrorCode::VerificationEvidenceRequired {
+                        evidence_rejected_count += 1;
+                    }
                     verification_rejected.push(serde_json::json!({
                         "memory_id": mid,
                         "code": err.code().as_str(),
@@ -434,17 +545,29 @@ pub fn gc_commit_batch_with_policy(
         }
 
         let mut patched_aliases = Vec::new();
-        for ap in alias_patches {
+        for (idx, ap) in alias_patches.iter().enumerate() {
             let mid = ap.memory_id.trim();
             let add = ap.append_aliases.trim();
             if mid.is_empty() || add.is_empty() {
                 continue;
             }
-            if cfg.security.scrubbing_enabled && ag_mem_text::contains_secret(add) {
-                return Err(AppError::coded(
-                    ErrorCode::SecretBlocked,
-                    format!("refusing secret in alias_patch for {mid}"),
-                ));
+            if cfg.security.scrubbing_enabled {
+                let findings = ag_mem_text::detect_secrets(add);
+                if let Some(f) = findings.first() {
+                    secret_blocked_count += 1;
+                    let ctx = f.context_keyword.unwrap_or("none");
+                    rejected_items.push(serde_json::json!({
+                        "item_index": idx,
+                        "kind": "alias_patch",
+                        "memory_id": mid,
+                        "code": ErrorCode::SecretBlocked.as_str(),
+                        "message": format!(
+                            "refusing secret in alias_patch for {mid} (tier={}, rule={}, context={ctx}, token_len={})",
+                            f.tier, f.rule, f.token_len
+                        ),
+                    }));
+                    continue;
+                }
             }
             let Some(m) = v.get_memory(mid)? else {
                 warnings.push(format!("ALIAS_PATCH_SKIPPED_MISSING:{mid}"));
@@ -540,14 +663,23 @@ pub fn gc_commit_batch_with_policy(
                 warnings.push(format!("LOW_RISK_MERGE_REJECTED_SIM:{kid}/{aid}"));
                 continue;
             }
-            if !lm.append_aliases.trim().is_empty()
-                && cfg.security.scrubbing_enabled
-                && ag_mem_text::contains_secret(&lm.append_aliases)
-            {
-                return Err(AppError::coded(
-                    ErrorCode::SecretBlocked,
-                    format!("refusing secret in low_risk_merge aliases for {kid}"),
-                ));
+            if !lm.append_aliases.trim().is_empty() && cfg.security.scrubbing_enabled {
+                let findings = ag_mem_text::detect_secrets(&lm.append_aliases);
+                if let Some(f) = findings.first() {
+                    secret_blocked_count += 1;
+                    let ctx = f.context_keyword.unwrap_or("none");
+                    rejected_items.push(serde_json::json!({
+                        "kind": "low_risk_merge",
+                        "keep_id": kid,
+                        "archive_id": aid,
+                        "code": ErrorCode::SecretBlocked.as_str(),
+                        "message": format!(
+                            "refusing secret in low_risk_merge aliases for {kid} (tier={}, rule={}, context={ctx}, token_len={})",
+                            f.tier, f.rule, f.token_len
+                        ),
+                    }));
+                    continue;
+                }
             }
             let merged_aliases = merge_alias_strings(
                 &merge_alias_strings(&keep.memory.search_aliases, &arch.memory.search_aliases),
@@ -584,8 +716,8 @@ pub fn gc_commit_batch_with_policy(
             .map_err(|e| map_sqlite_err("commit_wal_upd", e))?;
         v.conn()
             .execute(
-                "UPDATE gc_leases SET status = 'committed' WHERE lease_id = ?1",
-                [lease_id],
+                "UPDATE gc_leases SET status = 'committed', committed_at = ?2 WHERE lease_id = ?1",
+                params![lease_id, now],
             )
             .map_err(|e| map_sqlite_err("commit_lease_upd", e))?;
 
@@ -595,6 +727,8 @@ pub fn gc_commit_batch_with_policy(
         Ok(CommitBatchTxOut {
             project_id,
             dispatch_run_id,
+            batch_index,
+            pre_gov_digest,
             written_ids,
             rejected_items,
             archived,
@@ -605,11 +739,19 @@ pub fn gc_commit_batch_with_policy(
             ttl_progressed,
             warnings,
             distilled_count: distilled,
+            secret_blocked_count,
+            evidence_rejected_count,
         })
     })?;
 
     let (pending_wal_remaining, oldest_pending) = vault.pending_wal_stats(&out.project_id)?;
-    let remaining_raw = load_pending_wal_events(vault, &out.project_id, 1000)?;
+    let mut remaining_raw = load_pending_wal_events(vault, &out.project_id, 1000)?;
+    if let (Some(lay), Some(rt)) = (layout, runtime) {
+        let skip_split = split_conv_ids_for_project(lay, rt, policy, &out.project_id);
+        if !skip_split.is_empty() {
+            remaining_raw.retain(|e| !skip_split.contains(&e.conversation_id));
+        }
+    }
     let remaining_part = partition_pending_wal_sessions(remaining_raw, cfg, now, false);
     let eligible_sessions_remaining = remaining_part.eligible.len();
     let eligible_pending_wal_remaining: usize = remaining_part
@@ -622,13 +764,17 @@ pub fn gc_commit_batch_with_policy(
         .and_then(|rt| rt.get_gc_state(&out.project_id).ok())
         .map(|s| s.last_audit_at)
         .unwrap_or(0);
-    let post_plan = plan_project_dream_work(
+    let post_plan = plan_project_dream_work_with_options(
         vault,
         &out.project_id,
         root_path,
         cfg,
         last_audit_at,
         now,
+        PlanWorkOptions {
+            include_piggyback: false,
+        },
+        &mut scan_cache,
     )?;
 
     let any_batch_mutation = !out.written_ids.is_empty()
@@ -636,14 +782,77 @@ pub fn gc_commit_batch_with_policy(
         || !out.patched_aliases.is_empty()
         || !out.merged_low_risk.is_empty()
         || !out.verified_ids.is_empty();
-    let triggerable_gov_progressed = if !pre_gov_digest.is_empty() && post_plan.root_readable {
-        post_plan.gov_work_digest != pre_gov_digest
+    // Batch-level progress requires real mutations AND (when root readable + pre digest exists) digest change!
+    let batch_gov_progressed = any_batch_mutation
+        && (if !out.pre_gov_digest.is_empty() && post_plan.root_readable {
+            post_plan.gov_work_digest != out.pre_gov_digest
+        } else {
+            true
+        });
+
+    let max_batches = cfg.gc.max_batches_per_run.max(1);
+    let batch_budget_reached =
+        !out.dispatch_run_id.is_empty() && out.batch_index.max(0) as usize >= max_batches;
+    let stop_reason = if final_batch {
+        "client_final_batch"
+    } else if eligible_sessions_remaining == 0 && post_plan.triggerable_tasks.is_empty() {
+        "work_exhausted"
+    } else if eligible_sessions_remaining == 0 && !batch_gov_progressed && out.distilled_count == 0 {
+        "no_progress"
+    } else if batch_budget_reached {
+        "batch_budget_reached"
     } else {
-        any_batch_mutation
+        "more_work"
     };
 
-    let has_more_batches = eligible_sessions_remaining > 0
-        || (triggerable_gov_progressed && !post_plan.triggerable_tasks.is_empty());
+    // Single authoritative termination invariant:
+    // `should_settle = stop_reason != "more_work"` and `has_more_batches = !should_settle`.
+    let should_settle = stop_reason != "more_work";
+    let has_more_batches = !should_settle;
+
+    if let Some((tel_path, tel_cfg)) = telemetry {
+        TelemetryStore::record_gc_run_batch_best_effort(
+            tel_path,
+            tel_cfg,
+            &out.dispatch_run_id,
+            out.distilled_count as i64,
+            out.written_ids.len() as i64,
+            out.verified_ids.len() as i64,
+            out.rejected_items.len() as i64,
+            out.verification_rejected.len() as i64,
+            &post_plan.gov_work_digest,
+        );
+        if out.secret_blocked_count > 0 {
+            TelemetryStore::log_tool_metric_best_effort(
+                tel_path,
+                tel_cfg,
+                &out.project_id,
+                slug,
+                "",
+                "secret_blocked",
+                &serde_json::json!({
+                    "lease_id": lease_id,
+                    "dispatch_run_id": out.dispatch_run_id,
+                    "count": out.secret_blocked_count,
+                }),
+            );
+        }
+        if out.evidence_rejected_count > 0 {
+            TelemetryStore::log_tool_metric_best_effort(
+                tel_path,
+                tel_cfg,
+                &out.project_id,
+                slug,
+                "",
+                "verification_evidence_rejected",
+                &serde_json::json!({
+                    "lease_id": lease_id,
+                    "dispatch_run_id": out.dispatch_run_id,
+                    "count": out.evidence_rejected_count,
+                }),
+            );
+        }
+    }
 
     let mut settle_outcome: Option<SettleOutcome> = None;
     if let Some(rt) = runtime {
@@ -653,8 +862,8 @@ pub fn gc_commit_batch_with_policy(
             oldest_pending,
             now,
         );
-        if final_batch || !has_more_batches {
-            if let Ok(so) = settle_dispatch_run(
+        if should_settle {
+            if let Ok(so) = settle_dispatch_run_with_plan(
                 rt,
                 vault,
                 &out.project_id,
@@ -662,11 +871,13 @@ pub fn gc_commit_batch_with_policy(
                 &out.dispatch_run_id,
                 SettleTrigger::CommitFinal {
                     distilled_events: out.distilled_count,
-                    governance_progressed: triggerable_gov_progressed,
+                    governance_progressed: batch_gov_progressed,
                     ttl_progressed: out.ttl_progressed,
                 },
                 cfg,
                 now,
+                Some(&post_plan),
+                telemetry,
             ) {
                 settle_outcome = Some(so);
             }
@@ -676,10 +887,14 @@ pub fn gc_commit_batch_with_policy(
     Ok(serde_json::json!({
         "lease_id": lease_id,
         "dispatch_run_id": out.dispatch_run_id,
+        "batch_index": out.batch_index,
+        "max_batches": max_batches,
+        "stop_reason": stop_reason,
         "distilled_events": out.distilled_count,
         "pending_wal_remaining": pending_wal_remaining,
         "eligible_pending_wal_remaining": eligible_pending_wal_remaining,
         "eligible_sessions_remaining": eligible_sessions_remaining,
+        "remaining_triggerable_tasks": post_plan.triggerable_tasks.len(),
         "has_more_batches": has_more_batches,
         "gov_work_digest": post_plan.gov_work_digest,
         "settle_outcome": settle_outcome,
@@ -690,6 +905,8 @@ pub fn gc_commit_batch_with_policy(
         "merged_low_risk": out.merged_low_risk,
         "verified_ids": out.verified_ids,
         "verification_rejected": out.verification_rejected,
+        "secret_blocked_count": out.secret_blocked_count,
+        "evidence_rejected_count": out.evidence_rejected_count,
         "warnings": out.warnings,
     }))
 }

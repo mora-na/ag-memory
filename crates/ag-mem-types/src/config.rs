@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_VERSION: u32 = 4;
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 pub const GLOBAL_PROJECT_ID: &str = "__global__";
 pub const GLOBAL_SLUG: &str = "__global__";
 
@@ -122,6 +122,18 @@ impl Config {
             errs.push(format!(
                 "gc.dispatch_timeout_sec must be in 60..=7200, got {}",
                 self.gc.dispatch_timeout_sec
+            ));
+        }
+        if !(15..=1800).contains(&self.gc.inter_batch_grace_sec) {
+            errs.push(format!(
+                "gc.inter_batch_grace_sec must be in 15..=1800, got {}",
+                self.gc.inter_batch_grace_sec
+            ));
+        }
+        if !(1..=16).contains(&self.gc.max_gov_tasks_per_batch) {
+            errs.push(format!(
+                "gc.max_gov_tasks_per_batch must be in 1..=16, got {}",
+                self.gc.max_gov_tasks_per_batch
             ));
         }
         if !(0..=7200).contains(&self.gc.quiescence_sec) {
@@ -301,6 +313,8 @@ pub struct GcConfig {
     pub lease_ttl_sec: i64,
     pub spawn_timeout_sec: i64,
     pub dispatch_timeout_sec: i64,
+    pub inter_batch_grace_sec: i64,
+    pub max_gov_tasks_per_batch: usize,
     pub quiescence_sec: i64,
     pub max_raw_events_per_lease: usize,
     pub backoff_minutes: Vec<i64>,
@@ -328,6 +342,8 @@ impl Default for GcConfig {
             lease_ttl_sec: 600,
             spawn_timeout_sec: 600,
             dispatch_timeout_sec: 900,
+            inter_batch_grace_sec: 120,
+            max_gov_tasks_per_batch: 8,
             quiescence_sec: 900,
             max_raw_events_per_lease: 250,
             backoff_minutes: vec![30, 120, 360],
@@ -885,7 +901,7 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.config_version, CONFIG_VERSION);
         assert_eq!(CONFIG_VERSION, 4);
-        assert_eq!(SCHEMA_VERSION, 11);
+        assert_eq!(SCHEMA_VERSION, 12);
         assert_eq!(cfg.gc.governance_cooldown_hours, 24);
         assert_eq!(cfg.gc.symbol_modified_trigger_count, 3);
         assert_eq!(cfg.gc.periodic_audit_interval_days, 7);

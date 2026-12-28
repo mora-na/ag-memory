@@ -1,4 +1,4 @@
-# `ag-memory` Operations Runbook (v10.0.0 / Schema v11 / Config v4 / Envelope v4)
+# `ag-memory` Operations Runbook (v10.0.0 / Schema v12 / Config v4 / Envelope v5)
 
 ## 1. Installation & PATH
 
@@ -12,11 +12,11 @@ cargo build --release
 Ensure `~/.gemini/config/plugins/ag-memory/bin` is on your shell `PATH`, or invoke the full binary path `~/.gemini/config/plugins/ag-memory/bin/ag-memory`.
 
 `install` automatically:
-1. Creates a full online SQLite Backup v2 (including `telemetry.db`) at `${DATA_DIR}/backups/pre-v11-<ts>/` before running the chained Schema v8/v9/v10 → v11 migration and compacting `config.toml` v1/v2/v3 → sparse v4.
+1. Creates a full online SQLite Backup v2 (including `telemetry.db`) at `${DATA_DIR}/backups/pre-v12-<ts>/` before running the chained Schema v8/v9/v10/v11 → v12 migration and compacting `config.toml` v1/v2/v3 → sparse v4.
 2. Preserves valid user overrides (such as `gc.sidecar_read_only_paths`, migrating `drift.auto_archive_days` → `drift.stale_drift_task_days`) while pruning removed legacy keys (`gc.spawn_guard_sec`, `drift.pathless_review_days`, etc.) and unchanged defaults.
 3. Renders installed `mcp_config.json` with canonical absolute binary path and `env.AG_MEMORY_DIR`.
 4. Updates `MANIFEST.sha256` and verifies it bidirectionally (moving untracked legacy files to `~/.Trash`).
-5. Renders `~/.gemini/config/sidecars/ag-memory-gc/sidecar.json` with `CRON_TZ`, parent-prefix-deduplicated `sandbox.read_only_paths`, and the Envelope v4 run-keyed Dreaming prompt (`{DISPATCH_RUN_ID}`).
+5. Renders `~/.gemini/config/sidecars/ag-memory-gc/sidecar.json` with `CRON_TZ`, parent-prefix-deduplicated `sandbox.read_only_paths`, and the Envelope v5 run-keyed Dreaming prompt (`{DISPATCH_RUN_ID}`).
 
 Restart Antigravity after upgrading so the running MCP process loads the new binary.
 
@@ -105,23 +105,23 @@ Commands: `ag-memory synonyms check | show | init | test "<query>"`.
 - **Dreaming & verification**: `gc-gate --trigger=cron|manual` runs priority-tiered readiness (`WalDue > DriftDue > PeriodicAuditDue`), independent governance cooldown, run-keyed settlement, and `bg_sweep_interval_sec` `__global__.db` sweep. `gc-now` performs lightweight local sweep & accurate `--dry-run` readiness evaluation; manual spawn dispatch uses `ag-memory gc-gate --trigger=manual -- ...`. Use `verify` to refresh lexical code anchors / clear `unverified_ttl`, and `unarchive` (or MCP `mutate(action="restore")`) to bring a `cold_archived` memory back to `active`.
 - **Sidecar logs**: `~/.gemini/antigravity/sidecar_data/ag-memory-gc/logs/sidecar.log`.
 
-## 6. Cross-Version Rollback Runbook (v11 → v10, 3-Plane)
+## 6. Cross-Version Rollback Runbook (v12 → v11, 3-Plane)
 
-`ag-memory restore` intentionally fails closed (`SCHEMA_MISMATCH`) on an older snapshot so mismatched planes are never mixed. To roll back cleanly using the pre-migration backup created at `${DATA_DIR}/backups/pre-v11-<ts>/`:
+`ag-memory restore` intentionally fails closed (`SCHEMA_MISMATCH`) on an older snapshot so mismatched planes are never mixed. To roll back cleanly using the pre-migration backup created at `${DATA_DIR}/backups/pre-v12-<ts>/`:
 
-1. Move the live v11 data planes aside using `safe-trash` (never `rm`):
+1. Move the live v12 data planes aside using `safe-trash` (never `rm`):
    ```bash
    safe-trash "${DATA_DIR}/runtime.db" "${DATA_DIR}/runtime.db-wal" "${DATA_DIR}/runtime.db-shm" \
      "${DATA_DIR}/telemetry.db" "${DATA_DIR}/telemetry.db-wal" "${DATA_DIR}/telemetry.db-shm" \
      "${DATA_DIR}/config.toml" "${DATA_DIR}/vaults"/*.db "${DATA_DIR}/vaults"/*.db-wal "${DATA_DIR}/vaults"/*.db-shm
    ```
    *(Skip any `-wal`/`-shm` files that do not exist.)*
-2. Restore the full pre-v11 snapshot (all 3 planes + config):
+2. Restore the full pre-v12 snapshot (all 3 planes + config):
    ```bash
-   cp "${DATA_DIR}/backups/pre-v11-<ts>/runtime.db" "${DATA_DIR}/runtime.db"
-   cp "${DATA_DIR}/backups/pre-v11-<ts>/telemetry.db" "${DATA_DIR}/telemetry.db"
-   cp "${DATA_DIR}/backups/pre-v11-<ts>/config.toml" "${DATA_DIR}/config.toml"
-   cp "${DATA_DIR}/backups/pre-v11-<ts>/vaults/"*.db "${DATA_DIR}/vaults/"
+   cp "${DATA_DIR}/backups/pre-v12-<ts>/runtime.db" "${DATA_DIR}/runtime.db"
+   cp "${DATA_DIR}/backups/pre-v12-<ts>/telemetry.db" "${DATA_DIR}/telemetry.db"
+   cp "${DATA_DIR}/backups/pre-v12-<ts>/config.toml" "${DATA_DIR}/config.toml"
+   cp "${DATA_DIR}/backups/pre-v12-<ts>/vaults/"*.db "${DATA_DIR}/vaults/"
    ```
    *(Restore `synonyms.toml` from the backup directory if needed.)*
 3. Reinstall or switch back to the previous binary and verify:
@@ -160,7 +160,7 @@ ag-memory resolve-conflict <id> --action supersede --keep-pin ...
   ag-memory import --workspace <repo> --file dump.json [--restore-pinned]
   ```
 
-## 9. Cross-Project Attribution, WAL Rehome & Memory Transfer (Schema v11)
+## 9. Cross-Project Attribution, WAL Rehome & Memory Transfer (Schema v12)
 
 When a conversation opened in Container Project A actually edits Project B, `ag-memory` resolves ownership natively across hooks, MCP, Dreaming, and Tier-0 maintenance:
 

@@ -2,13 +2,12 @@ use ag_mem_engine::{op_record, RecordRequest};
 use ag_mem_hooks::capture_hooks::{handle_post_tool_use, handle_stop};
 use ag_mem_hooks::recall_hooks::{handle_pre_invocation, handle_session_start};
 use ag_mem_store::{
-    ensure_data_layout, migrate_all_to_v11, resolve_paths_to_projects, resolve_workspace,
+    ensure_data_layout, migrate_all_to_v12, resolve_paths_to_projects, resolve_workspace,
     RuntimeStore, TelemetryStore, VaultStore, WorkspacePolicy,
 };
 use ag_mem_text::{analyze_command, extract_explicit_paths_from_text, TechStack};
 use ag_mem_types::{
     conv_hash, now_ts, Config, DataLayout, HookPayload, HookToolCall, MemoryKind, Scope,
-    SCHEMA_VERSION,
 };
 use rusqlite::Connection;
 use std::io::Write;
@@ -714,15 +713,15 @@ fn migrate_v10_to_v11_backfills_session_projects_and_slims_session_seen() {
         .unwrap();
     }
 
-    let mig = migrate_all_to_v11(&layout).unwrap();
+    let mig = migrate_all_to_v12(&layout).unwrap();
     assert!(mig.contains(&"runtime.db".to_string()));
     // Idempotent second call
-    assert!(migrate_all_to_v11(&layout).unwrap().is_empty());
+    assert!(migrate_all_to_v12(&layout).unwrap().is_empty());
 
     let rt = RuntimeStore::open_ro(&layout.runtime_db()).unwrap().unwrap();
     assert_eq!(
         rt.get_meta("schema_version").unwrap().as_deref(),
-        Some(SCHEMA_VERSION.to_string().as_str())
+        Some("12")
     );
     let ss = rt.get_session_seen("ch1").unwrap().unwrap();
     assert_eq!(ss.user_why, "why-text");

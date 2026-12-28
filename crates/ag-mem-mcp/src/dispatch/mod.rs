@@ -25,11 +25,85 @@ pub struct DispatchTelemetryMeta {
     pub hit_count: usize,
     pub trace_id: Option<String>,
     pub outcome: String,
+    // Structured gc_ops observability fields (never contain raw secret tokens)
+    pub sub_action: Option<String>,
+    pub lease_id: Option<String>,
+    pub dispatch_run_id: Option<String>,
+    pub batch_index: Option<i64>,
+    pub final_batch: Option<bool>,
+    pub has_more_batches: Option<bool>,
+    pub stop_reason: Option<String>,
+    pub settle_outcome: Option<String>,
+    pub written_count: Option<usize>,
+    pub verified_count: Option<usize>,
+    pub rejected_count: Option<usize>,
+    pub verification_rejected_count: Option<usize>,
+    pub warnings_count: Option<usize>,
+    pub rel_path: Option<String>,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
-pub struct DispatchResult {
-    pub payload: Value,
+impl DispatchTelemetryMeta {
+    pub fn to_details_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("hit_count".to_string(), json!(self.hit_count));
+        map.insert("trace_id".to_string(), json!(self.trace_id));
+        if let Some(ref v) = self.sub_action {
+            map.insert("sub_action".to_string(), json!(v));
+        }
+        if let Some(ref v) = self.lease_id {
+            map.insert("lease_id".to_string(), json!(v));
+        }
+        if let Some(ref v) = self.dispatch_run_id {
+            map.insert("dispatch_run_id".to_string(), json!(v));
+        }
+        if let Some(v) = self.batch_index {
+            map.insert("batch_index".to_string(), json!(v));
+        }
+        if let Some(v) = self.final_batch {
+            map.insert("final_batch".to_string(), json!(v));
+        }
+        if let Some(v) = self.has_more_batches {
+            map.insert("has_more_batches".to_string(), json!(v));
+        }
+        if let Some(ref v) = self.stop_reason {
+            map.insert("stop_reason".to_string(), json!(v));
+        }
+        if let Some(ref v) = self.settle_outcome {
+            map.insert("settle_outcome".to_string(), json!(v));
+        }
+        if let Some(v) = self.written_count {
+            map.insert("written_count".to_string(), json!(v));
+        }
+        if let Some(v) = self.verified_count {
+            map.insert("verified_count".to_string(), json!(v));
+        }
+        if let Some(v) = self.rejected_count {
+            map.insert("rejected_count".to_string(), json!(v));
+        }
+        if let Some(v) = self.verification_rejected_count {
+            map.insert("verification_rejected_count".to_string(), json!(v));
+        }
+        if let Some(v) = self.warnings_count {
+            map.insert("warnings_count".to_string(), json!(v));
+        }
+        if let Some(ref v) = self.rel_path {
+            map.insert("rel_path".to_string(), json!(v));
+        }
+        if let Some(v) = self.start_line {
+            map.insert("start_line".to_string(), json!(v));
+        }
+        if let Some(v) = self.end_line {
+            map.insert("end_line".to_string(), json!(v));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Debug)]
+pub struct DispatchOutcome {
+    pub result: AppResult<Value>,
     pub meta: DispatchTelemetryMeta,
 }
 
@@ -381,7 +455,7 @@ pub fn dispatch_tool(
     args: &Value,
     cancel: &CancelToken,
 ) -> AppResult<Value> {
-    dispatch_tool_with_meta(ctx, tool_name, args, cancel).map(|r| r.payload)
+    dispatch_tool_with_meta(ctx, tool_name, args, cancel).result
 }
 
 pub fn dispatch_tool_with_meta(
@@ -389,17 +463,9 @@ pub fn dispatch_tool_with_meta(
     tool_name: &str,
     args: &Value,
     cancel: &CancelToken,
-) -> AppResult<DispatchResult> {
-    if cancel.is_cancelled() {
-        return Err(AppError::coded(ErrorCode::Cancelled, "request cancelled"));
-    }
-
-    if let Some(ws) = args.get("workspace_path").and_then(Value::as_str) {
-        if !ws.trim().is_empty() {
-            ctx.policy.check_path(ws)?;
-        }
-    }
-
+) -> DispatchOutcome {
+    // Populate correlation metadata at entry BEFORE policy/config guards so EVERY error
+    // preserves `sub_action`, `project_id`, `lease_id`, `dispatch_run_id`, and `final_batch`.
     let mut meta = DispatchTelemetryMeta {
         project_id: args
             .get("project_id")
@@ -407,8 +473,51 @@ pub fn dispatch_tool_with_meta(
             .unwrap_or("")
             .to_string(),
         outcome: "ok".to_string(),
+        sub_action: args
+            .get("action")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string),
+        lease_id: args
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string),
+        dispatch_run_id: args
+            .get("dispatch_run_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string),
+        final_batch: args.get("final_batch").and_then(Value::as_bool),
+        rel_path: args
+            .get("rel_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string),
+        start_line: args
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize),
         ..DispatchTelemetryMeta::default()
     };
+
+    if cancel.is_cancelled() {
+        return DispatchOutcome {
+            result: Err(AppError::coded(ErrorCode::Cancelled, "request cancelled")),
+            meta,
+        };
+    }
+
+    if let Some(ws) = args.get("workspace_path").and_then(Value::as_str) {
+        if !ws.trim().is_empty() {
+            if let Err(err) = ctx.policy.check_path(ws) {
+                return DispatchOutcome {
+                    result: Err(err),
+                    meta,
+                };
+            }
+        }
+    }
 
     let res = match tool_name {
         "search" => {
@@ -420,26 +529,27 @@ pub fn dispatch_tool_with_meta(
             let cfg = ctx.config_store.load();
             tools_read::tool_inspect(ctx, args, &cfg, cancel, &mut meta)
         }
-        "record" => {
-            let cfg = ctx.layout.load_config_strict()?;
-            tools_write::tool_record(ctx, args, &cfg, &mut meta)
-        }
-        "mutate" => {
-            let cfg = ctx.layout.load_config_strict()?;
-            tools_write::tool_mutate(ctx, args, &cfg, &mut meta)
-        }
-        "gc_ops" => {
-            let cfg = ctx.layout.load_config_strict()?;
-            tools_write::tool_gc_ops(ctx, args, &cfg, &mut meta)
-        }
+        "record" => match ctx.layout.load_config_strict() {
+            Ok(cfg) => tools_write::tool_record(ctx, args, &cfg, &mut meta),
+            Err(e) => Err(e),
+        },
+        "mutate" => match ctx.layout.load_config_strict() {
+            Ok(cfg) => tools_write::tool_mutate(ctx, args, &cfg, &mut meta),
+            Err(e) => Err(e),
+        },
+        "gc_ops" => match ctx.layout.load_config_strict() {
+            Ok(cfg) => tools_write::tool_gc_ops(ctx, args, &cfg, &mut meta),
+            Err(e) => Err(e),
+        },
         other => Err(AppError::invalid(format!("unknown tool: {other}"))),
     };
     cancel.detach_all();
-    res.map(|mut val| {
+    let result = res.map(|mut val| {
         if let Some(obj) = val.as_object_mut() {
             obj.entry("trust".to_string())
                 .or_insert_with(|| json!("data-only"));
         }
-        DispatchResult { payload: val, meta }
-    })
+        val
+    });
+    DispatchOutcome { result, meta }
 }

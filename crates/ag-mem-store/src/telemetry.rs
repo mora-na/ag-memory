@@ -243,6 +243,12 @@ impl TelemetryStore {
     }
 
     pub fn append_gc_run(&self, rec: &GcRunRecord) -> bool {
+        self.upsert_gc_run_dispatch(rec)
+    }
+
+    /// Pre-insert or post-spawn update of a `gc_runs` dispatch row.
+    /// Preserves execution & settlement columns written during synchronous spawn!
+    pub fn upsert_gc_run_dispatch(&self, rec: &GcRunRecord) -> bool {
         let (safe_err, _) = ag_mem_text::redact_secrets(&rec.error, 500);
         match self.conn.execute(
             "INSERT INTO gc_runs(
@@ -250,14 +256,31 @@ impl TelemetryStore {
                 due_project_id, due_slug, pending_before, signal_score,
                 completed_sessions, settled_dispatches, swept_projects,
                 did_prune, did_backup, spawned,
-                conversation_id, duration_ms, readiness_json, error
+                conversation_id, duration_ms, readiness_json, error,
+                settled_at, settle_outcome, batches_committed, distilled_events,
+                written_count, verified_count, rejected_count,
+                verification_rejected_count, read_slices_count, post_gov_digest
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12,
                 ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19
-            ) ON CONFLICT(run_id) DO NOTHING",
+                ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26,
+                ?27, ?28, ?29
+            ) ON CONFLICT(run_id) DO UPDATE SET
+                decision = excluded.decision,
+                skip_reason_code = excluded.skip_reason_code,
+                settled_dispatches = excluded.settled_dispatches,
+                swept_projects = excluded.swept_projects,
+                did_prune = excluded.did_prune,
+                did_backup = excluded.did_backup,
+                spawned = excluded.spawned,
+                conversation_id = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE gc_runs.conversation_id END,
+                duration_ms = excluded.duration_ms,
+                readiness_json = excluded.readiness_json,
+                error = excluded.error",
             params![
                 rec.run_id,
                 rec.ts,
@@ -278,12 +301,22 @@ impl TelemetryStore {
                 rec.duration_ms.max(0.0),
                 rec.readiness_json,
                 safe_err,
+                rec.settled_at.max(0),
+                rec.settle_outcome,
+                rec.batches_committed.max(0),
+                rec.distilled_events.max(0),
+                rec.written_count.max(0),
+                rec.verified_count.max(0),
+                rec.rejected_count.max(0),
+                rec.verification_rejected_count.max(0),
+                rec.read_slices_count.max(0),
+                rec.post_gov_digest,
             ],
         ) {
             Ok(_) => true,
             Err(e) => {
                 eprintln!(
-                    "[ag-memory][telemetry] append_gc_run failed (run_id={}, decision={}): {e}",
+                    "[ag-memory][telemetry] upsert_gc_run_dispatch failed (run_id={}, decision={}): {e}",
                     rec.run_id, rec.decision
                 );
                 false
@@ -294,7 +327,7 @@ impl TelemetryStore {
     pub fn log_gc_run_best_effort(path: &Path, tel_cfg: &TelemetryConfig, rec: &GcRunRecord) {
         match Self::open_rw(path, tel_cfg.busy_timeout_ms) {
             Ok(store) => {
-                let _ = store.append_gc_run(rec);
+                let _ = store.upsert_gc_run_dispatch(rec);
             }
             Err(e) => {
                 eprintln!(
@@ -302,6 +335,93 @@ impl TelemetryStore {
                     rec.run_id
                 );
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_gc_run_batch_best_effort(
+        path: &Path,
+        tel_cfg: &TelemetryConfig,
+        run_id: &str,
+        distilled_events: i64,
+        written_count: i64,
+        verified_count: i64,
+        rejected_count: i64,
+        verification_rejected_count: i64,
+        post_gov_digest: &str,
+    ) {
+        if run_id.is_empty() {
+            return;
+        }
+        let Ok(store) = Self::open_rw(path, tel_cfg.busy_timeout_ms) else {
+            return;
+        };
+        if let Err(e) = store.conn.execute(
+            "UPDATE gc_runs SET
+                batches_committed = batches_committed + 1,
+                distilled_events = distilled_events + ?2,
+                written_count = written_count + ?3,
+                verified_count = verified_count + ?4,
+                rejected_count = rejected_count + ?5,
+                verification_rejected_count = verification_rejected_count + ?6,
+                post_gov_digest = CASE WHEN ?7 != '' THEN ?7 ELSE post_gov_digest END
+             WHERE run_id = ?1",
+            params![
+                run_id,
+                distilled_events.max(0),
+                written_count.max(0),
+                verified_count.max(0),
+                rejected_count.max(0),
+                verification_rejected_count.max(0),
+                post_gov_digest,
+            ],
+        ) {
+            eprintln!("[ag-memory][telemetry] record_gc_run_batch failed (run_id={run_id}): {e}");
+        }
+    }
+
+    pub fn record_gc_run_slice_best_effort(
+        path: &Path,
+        tel_cfg: &TelemetryConfig,
+        run_id: &str,
+    ) {
+        if run_id.is_empty() {
+            return;
+        }
+        let Ok(store) = Self::open_rw(path, tel_cfg.busy_timeout_ms) else {
+            return;
+        };
+        if let Err(e) = store.conn.execute(
+            "UPDATE gc_runs SET read_slices_count = read_slices_count + 1 WHERE run_id = ?1",
+            [run_id],
+        ) {
+            eprintln!("[ag-memory][telemetry] record_gc_run_slice failed (run_id={run_id}): {e}");
+        }
+    }
+
+    pub fn record_gc_run_settle_best_effort(
+        path: &Path,
+        tel_cfg: &TelemetryConfig,
+        run_id: &str,
+        settled_at: i64,
+        settle_outcome: &str,
+        post_gov_digest: &str,
+    ) {
+        if run_id.is_empty() {
+            return;
+        }
+        let Ok(store) = Self::open_rw(path, tel_cfg.busy_timeout_ms) else {
+            return;
+        };
+        if let Err(e) = store.conn.execute(
+            "UPDATE gc_runs SET
+                settled_at = ?2,
+                settle_outcome = ?3,
+                post_gov_digest = CASE WHEN ?4 != '' THEN ?4 ELSE post_gov_digest END
+             WHERE run_id = ?1",
+            params![run_id, settled_at.max(0), settle_outcome, post_gov_digest],
+        ) {
+            eprintln!("[ag-memory][telemetry] record_gc_run_settle failed (run_id={run_id}): {e}");
         }
     }
 
@@ -347,7 +467,10 @@ impl TelemetryStore {
                     due_project_id, due_slug, pending_before, signal_score,
                     completed_sessions, settled_dispatches, swept_projects,
                     did_prune, did_backup, spawned,
-                    conversation_id, duration_ms, readiness_json, error
+                    conversation_id, duration_ms, readiness_json, error,
+                    settled_at, settle_outcome, batches_committed, distilled_events,
+                    written_count, verified_count, rejected_count,
+                    verification_rejected_count, read_slices_count, post_gov_digest
              FROM gc_runs WHERE ts >= ?1",
         );
         let mut binds: Vec<rusqlite::types::Value> = vec![since_ts.into()];
@@ -386,6 +509,16 @@ impl TelemetryStore {
                     duration_ms: r.get(16)?,
                     readiness_json: r.get(17)?,
                     error: r.get(18)?,
+                    settled_at: r.get(19)?,
+                    settle_outcome: r.get(20)?,
+                    batches_committed: r.get(21)?,
+                    distilled_events: r.get(22)?,
+                    written_count: r.get(23)?,
+                    verified_count: r.get(24)?,
+                    rejected_count: r.get(25)?,
+                    verification_rejected_count: r.get(26)?,
+                    read_slices_count: r.get(27)?,
+                    post_gov_digest: r.get(28)?,
                 })
             })
             .map_err(|e| map_sqlite_err("q_gc_runs_q", e))?;

@@ -1,8 +1,9 @@
-use super::work_plan::{plan_project_dream_work, DreamWorkPlan};
-use ag_mem_store::{RuntimeStore, VaultStore};
-use ag_mem_types::{AppResult, Config, GcStateRecord, GcTriggerMode};
+use super::work_plan::{plan_project_dream_work_with_options, DreamWorkPlan, PlanWorkOptions};
+use ag_mem_store::{AnchorScanCache, RuntimeStore, TelemetryStore, VaultStore};
+use ag_mem_types::{AppResult, Config, GcStateRecord, GcTriggerMode, TelemetryConfig};
 use rusqlite::params;
 use serde::Serialize;
+use std::path::Path;
 
 /// Explicit dispatch priority tier fixing `oldest_eligible_ts == 0` starvation:
 /// `WalDue < DriftDue < PeriodicAuditDue`.
@@ -16,13 +17,28 @@ pub enum DispatchPriorityTier {
 
 #[derive(Debug, Clone)]
 pub enum SettleTrigger {
-    PrepareNoWork,
+    PrepareNoWork {
+        budget_exhausted: bool,
+    },
     CommitFinal {
         distilled_events: usize,
         governance_progressed: bool,
         ttl_progressed: bool,
     },
     GateReconcile,
+}
+
+impl SettleOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SettledIdle => "settled_idle",
+            Self::SettledCooldown => "settled_cooldown",
+            Self::TimeoutReclaimed => "timeout_reclaimed",
+            Self::StillActive => "still_active",
+            Self::StillInFlight => "still_in_flight",
+            Self::SkippedCasMismatch => "skipped_cas_mismatch",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -87,7 +103,7 @@ fn clear_dispatch_transient_fields(pst: &mut GcStateRecord) {
     pst.dispatch_pre_gov_digest.clear();
 }
 
-fn run_lease_counts(vault: &VaultStore, project_id: &str, run_id: &str, now: i64) -> (i64, i64) {
+fn run_lease_stats(vault: &VaultStore, project_id: &str, run_id: &str, now: i64) -> (i64, i64, i64) {
     if !run_id.is_empty() {
         let active: i64 = vault
             .conn()
@@ -98,16 +114,17 @@ fn run_lease_counts(vault: &VaultStore, project_id: &str, run_id: &str, now: i64
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let committed: i64 = vault
+        let (committed, last_activity): (i64, i64) = vault
             .conn()
             .query_row(
-                "SELECT COUNT(*) FROM gc_leases
+                "SELECT COUNT(*), COALESCE(MAX(CASE WHEN committed_at > 0 THEN committed_at ELSE created_at END), 0)
+                 FROM gc_leases
                  WHERE project_id = ?1 AND dispatch_run_id = ?2 AND status = 'committed'",
                 params![project_id, run_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .unwrap_or(0);
-        (active, committed)
+            .unwrap_or((0, 0));
+        (active, committed, last_activity)
     } else {
         let active: i64 = vault
             .conn()
@@ -118,14 +135,31 @@ fn run_lease_counts(vault: &VaultStore, project_id: &str, run_id: &str, now: i64
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        (active, 0)
+        (active, 0, 0)
     }
 }
 
-/// Single CAS convergence settlement function for `gc_state` across all 3 entrypoints:
-/// 1. `prepare_dream(dispatch_run_id=...)` with no work -> `SettleTrigger::PrepareNoWork`
-/// 2. `commit_dream(final_batch || !has_more_batches)` -> `SettleTrigger::CommitFinal`
-/// 3. `gc-gate` fallback reconciliation keyed by `dispatch_run_id` -> `SettleTrigger::GateReconcile`
+fn cas_matches(pst: &GcStateRecord, run_id: &str, trigger: &SettleTrigger) -> bool {
+    match trigger {
+        SettleTrigger::PrepareNoWork { .. } => {
+            pst.dispatch_state == "dispatched"
+                && !run_id.is_empty()
+                && pst.dispatch_run_id == run_id
+        }
+        SettleTrigger::CommitFinal { .. } => {
+            if !run_id.is_empty() {
+                pst.dispatch_state == "dispatched" && pst.dispatch_run_id == run_id
+            } else {
+                !(pst.dispatch_state == "dispatched" && !pst.dispatch_run_id.is_empty())
+            }
+        }
+        SettleTrigger::GateReconcile => {
+            pst.dispatch_state == "dispatched" && pst.dispatch_run_id == run_id
+        }
+    }
+}
+
+/// Single CAS convergence settlement function for `gc_state` across all 3 entrypoints.
 #[allow(clippy::too_many_arguments)]
 pub fn settle_dispatch_run(
     rt: &RuntimeStore,
@@ -137,51 +171,75 @@ pub fn settle_dispatch_run(
     cfg: &Config,
     now: i64,
 ) -> AppResult<SettleOutcome> {
+    settle_dispatch_run_with_plan(
+        rt, vault, project_id, root_path, run_id, trigger, cfg, now, None, None,
+    )
+}
+
+/// Zero-waste settlement variant:
+/// - Performs Fail-Fast CAS pre-check BEFORE any disk scan when `precomputed_plan` is `None`.
+/// - Reuses caller-supplied `precomputed_plan` (`0` extra disk scans).
+/// - Uses `include_piggyback: false` when scanning.
+/// - Enforces inter-batch grace window (`min(inter_batch_grace_sec, dispatch_timeout_sec).max(15)`)
+///   against `gc_leases.committed_at` on `GateReconcile`.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_dispatch_run_with_plan(
+    rt: &RuntimeStore,
+    vault: &VaultStore,
+    project_id: &str,
+    root_path: &str,
+    run_id: &str,
+    trigger: SettleTrigger,
+    cfg: &Config,
+    now: i64,
+    precomputed_plan: Option<&DreamWorkPlan>,
+    telemetry: Option<(&Path, &TelemetryConfig)>,
+) -> AppResult<SettleOutcome> {
     let pre_state = rt.get_gc_state(project_id)?;
-    let post_plan =
-        plan_project_dream_work(vault, project_id, root_path, cfg, pre_state.last_audit_at, now)?;
+    // Fail-Fast CAS pre-check BEFORE touching the filesystem!
+    if !cas_matches(&pre_state, run_id, &trigger) {
+        return Ok(SettleOutcome::SkippedCasMismatch);
+    }
+
+    let owned_plan;
+    let post_plan = match precomputed_plan {
+        Some(p) => p,
+        None => {
+            let mut cache = AnchorScanCache::new();
+            owned_plan = plan_project_dream_work_with_options(
+                vault,
+                project_id,
+                root_path,
+                cfg,
+                pre_state.last_audit_at,
+                now,
+                PlanWorkOptions {
+                    include_piggyback: false,
+                },
+                &mut cache,
+            )?;
+            &owned_plan
+        }
+    };
+
     let effective_run_id = if !run_id.is_empty() {
         run_id
     } else {
         pre_state.dispatch_run_id.as_str()
     };
-    let (active_run_leases, committed_run_leases) =
-        run_lease_counts(vault, project_id, effective_run_id, now);
+    let (active_run_leases, committed_run_leases, last_lease_activity_at) =
+        run_lease_stats(vault, project_id, effective_run_id, now);
     let (pending_now, _) = vault.pending_wal_stats(project_id).unwrap_or((0, 0));
 
-    rt.with_write_tx("settle_dispatch_run", |r| {
+    let outcome = rt.with_write_tx("settle_dispatch_run", |r| {
         if r.get_project_by_id(project_id)?.is_none() {
             return Ok(SettleOutcome::SkippedCasMismatch);
         }
         let mut pst = r.get_gc_state(project_id)?;
 
-        // Strict run-keyed CAS guard on dispatch_run_id:
-        // - Non-empty run_id MUST match an active `dispatched` state with the exact same dispatch_run_id
-        //   (prevents double-settlement & double-incrementing gov_no_progress_count).
-        // - Empty run_id (ad-hoc non-gate call) MUST NOT clobber an active run-keyed dispatch.
-        match trigger {
-            SettleTrigger::PrepareNoWork => {
-                if pst.dispatch_state != "dispatched"
-                    || run_id.is_empty()
-                    || pst.dispatch_run_id != run_id
-                {
-                    return Ok(SettleOutcome::SkippedCasMismatch);
-                }
-            }
-            SettleTrigger::CommitFinal { .. } => {
-                if !run_id.is_empty() {
-                    if pst.dispatch_state != "dispatched" || pst.dispatch_run_id != run_id {
-                        return Ok(SettleOutcome::SkippedCasMismatch);
-                    }
-                } else if pst.dispatch_state == "dispatched" && !pst.dispatch_run_id.is_empty() {
-                    return Ok(SettleOutcome::SkippedCasMismatch);
-                }
-            }
-            SettleTrigger::GateReconcile => {
-                if pst.dispatch_state != "dispatched" || pst.dispatch_run_id != run_id {
-                    return Ok(SettleOutcome::SkippedCasMismatch);
-                }
-            }
+        // Authoritative CAS guard inside write transaction
+        if !cas_matches(&pst, run_id, &trigger) {
+            return Ok(SettleOutcome::SkippedCasMismatch);
         }
 
         let is_periodic_audit = pst.dispatch_reason == "periodic_audit";
@@ -194,21 +252,27 @@ pub fn settle_dispatch_run(
         let can_reset_gov_cooldown = post_plan.root_readable || root_path.is_empty();
 
         match trigger {
-            SettleTrigger::PrepareNoWork => {
+            SettleTrigger::PrepareNoWork { budget_exhausted } => {
                 pst.last_gc_at = now;
                 pst.fail_count = 0;
                 pst.next_retry_at = 0;
                 if is_periodic_audit {
                     pst.last_audit_at = now;
                 }
-                if post_plan.triggerable_tasks.is_empty() {
+                if post_plan.triggerable_tasks.is_empty()
+                    || (budget_exhausted && (digest_changed || committed_run_leases > 0))
+                {
                     if can_reset_gov_cooldown {
                         pst.gov_no_progress_count = 0;
                         pst.gov_cooldown_until = 0;
-                        pst.last_gov_digest.clear();
+                        pst.last_gov_digest = post_plan.gov_work_digest.clone();
                         pst.last_gov_settled_at = now;
                     }
-                    pst.last_outcome = "no_work_settled".to_string();
+                    pst.last_outcome = if budget_exhausted {
+                        "dispatched_completed".to_string()
+                    } else {
+                        "no_work_settled".to_string()
+                    };
                     pst.dispatch_state = "idle".to_string();
                     clear_dispatch_transient_fields(&mut pst);
                     pst.updated_at = now;
@@ -242,9 +306,6 @@ pub fn settle_dispatch_run(
             } => {
                 let is_pure_gov = is_pure_gov_reason
                     || (distilled_events == 0 && pst.dispatch_pending_before == 0);
-                // When dispatched with a pre-digest and readable root, triggerable governance
-                // progress is strictly measured by digest change or emptying triggerable tasks
-                // (piggyback-only alias patches cannot reset drift cooldown).
                 let made_gov_progress = if !pre_digest.is_empty() && post_plan.root_readable {
                     digest_changed || post_plan.triggerable_tasks.is_empty()
                 } else {
@@ -298,10 +359,25 @@ pub fn settle_dispatch_run(
                     return Ok(SettleOutcome::StillActive);
                 }
 
+                // Inter-batch grace protection: do not prematurely settle between Batch N commit
+                // and Batch N+1 prepare while the worker is still in-flight!
+                let effective_grace = cfg
+                    .gc
+                    .inter_batch_grace_sec
+                    .min(cfg.gc.dispatch_timeout_sec)
+                    .max(15);
+                if committed_run_leases > 0 {
+                    let last_act = last_lease_activity_at.max(pst.dispatched_at);
+                    if (now - last_act) < effective_grace {
+                        return Ok(SettleOutcome::StillInFlight);
+                    }
+                }
+
                 let wal_progressed =
                     pst.dispatch_pending_before > 0 && pending_now < pst.dispatch_pending_before;
-                let gov_progressed =
-                    is_pure_gov_reason && (digest_changed || (can_reset_gov_cooldown && post_plan.triggerable_tasks.is_empty()));
+                let gov_progressed = is_pure_gov_reason
+                    && (digest_changed
+                        || (can_reset_gov_cooldown && post_plan.triggerable_tasks.is_empty()));
                 let made_any_progress =
                     committed_run_leases > 0 || wal_progressed || gov_progressed;
 
@@ -361,5 +437,25 @@ pub fn settle_dispatch_run(
                 Ok(SettleOutcome::TimeoutReclaimed)
             }
         }
-    })
+    })?;
+
+    if let Some((tel_path, tel_cfg)) = telemetry {
+        if matches!(
+            outcome,
+            SettleOutcome::SettledIdle
+                | SettleOutcome::SettledCooldown
+                | SettleOutcome::TimeoutReclaimed
+        ) {
+            TelemetryStore::record_gc_run_settle_best_effort(
+                tel_path,
+                tel_cfg,
+                effective_run_id,
+                now,
+                outcome.as_str(),
+                &post_plan.gov_work_digest,
+            );
+        }
+    }
+
+    Ok(outcome)
 }

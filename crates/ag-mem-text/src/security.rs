@@ -30,6 +30,15 @@ pub fn strip_invisible_and_bidi(s: &str) -> Cow<'_, str> {
 pub struct SecretFinding {
     pub rule: String,
     pub tier: u8,
+    pub context_keyword: Option<&'static str>,
+    pub token_len: usize,
+}
+
+#[derive(Debug, Clone)]
+struct Tier2Hit {
+    start: usize,
+    end: usize,
+    context_keyword: &'static str,
 }
 
 struct RuleSpec {
@@ -325,6 +334,16 @@ fn find_tier2_candidates(text: &str) -> Vec<(usize, usize)> {
             let full_len = i - start;
             if full_len >= 20 {
                 let end = (start + 4096).min(i);
+                // If an inline `key=value` has no whitespace around `=`, also evaluate `value`
+                // so the preceding context window captures `key=` instead of being empty!
+                let tok_bytes = &bytes[start..end];
+                if let Some(rel_eq) = tok_bytes.iter().position(|&b| b == b'=') {
+                    let val_start = start + rel_eq + 1;
+                    if end > val_start && end - val_start >= 20 {
+                        out.push((val_start, end));
+                        continue;
+                    }
+                }
                 out.push((start, end));
             }
         } else {
@@ -363,7 +382,11 @@ const SECRET_CONTEXT_KEYWORDS: &[&str] = &[
     "credential",
     "creds",
     "bearer",
-    "private",
+    "private_key",
+    "private-key",
+    "private key",
+    "priv_key",
+    "privkey",
     "signing",
     "encrypt",
     "master_key",
@@ -575,16 +598,176 @@ fn is_env_template_expr(tok: &str) -> bool {
         && var_name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
 }
 
+fn case_transitions(s: &str) -> usize {
+    let mut transitions = 0usize;
+    let mut prev_upper: Option<bool> = None;
+    for ch in s.chars() {
+        if ch.is_ascii_alphabetic() {
+            let is_upper = ch.is_ascii_uppercase();
+            if let Some(pu) = prev_upper {
+                if pu != is_upper {
+                    transitions += 1;
+                }
+            }
+            prev_upper = Some(is_upper);
+        } else {
+            prev_upper = None;
+        }
+    }
+    transitions
+}
+
+fn strip_line_suffix(tok: &str) -> &str {
+    let Some((base, suffix)) = tok.rsplit_once(':') else {
+        return tok;
+    };
+    if base.is_empty() || suffix.is_empty() {
+        return tok;
+    }
+    let is_line_spec = |part: &str| -> bool {
+        let digits = part.strip_prefix('L').unwrap_or(part);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    if let Some((a, b)) = suffix.split_once('-') {
+        if is_line_spec(a) && is_line_spec(b) {
+            return base;
+        }
+    } else if is_line_spec(suffix) {
+        return base;
+    }
+    tok
+}
+
+const BENIGN_PATH_EXTS: &[&str] = &[
+    "java", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "vue", "py", "go", "kt", "kts",
+    "scala", "c", "cc", "cpp", "h", "hpp", "cs", "rb", "php", "swift", "sh", "bash", "zsh",
+    "sql", "xml", "json", "yaml", "yml", "toml", "md", "txt", "html", "css", "scss", "less",
+    "gradle", "properties", "proto", "graphql", "tmpl", "lock",
+];
+
+const REAL_UNIX_ABS_PREFIXES: &[&str] = &[
+    "/Users/",
+    "/home/",
+    "/opt/",
+    "/usr/",
+    "/etc/",
+    "/var/",
+    "/Library/",
+    "/Applications/",
+    "/System/",
+    "/bin/",
+    "/sbin/",
+];
+
+fn is_structured_file_path(tok: &str) -> bool {
+    let raw = strip_line_suffix(tok);
+    if !raw.contains('/')
+        || raw.contains("://")
+        || raw
+            .bytes()
+            .any(|b| matches!(b, b'+' | b'=' | b'?' | b'&' | b'@' | b'%'))
+        || is_secret_path(raw)
+    {
+        return false;
+    }
+    let has_real_unix_prefix = REAL_UNIX_ABS_PREFIXES.iter().any(|p| raw.starts_with(p));
+    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
+    let segs: Vec<&str> = trimmed.split('/').collect();
+    if segs.len() < 2 {
+        return false;
+    }
+    for seg in &segs {
+        if seg.is_empty()
+            || seg.len() > 80
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+    }
+    // Validate directory segments: reject high-entropy random segments.
+    for dir in &segs[..segs.len() - 1] {
+        let digits = dir.bytes().filter(|b| b.is_ascii_digit()).count();
+        if (digits as f64) / (dir.len() as f64) > 0.35 {
+            return false;
+        }
+        if case_transitions(dir) > 4 {
+            return false;
+        }
+        if char_classes(dir) >= 3 && (digits >= 2 || (dir.len() >= 12 && shannon_entropy(dir) >= 3.4)) {
+            return false;
+        }
+    }
+    // Validate filename segment: allowlisted extension + non-random stem,
+    // OR an extensionless low-entropy final segment under a known Unix system prefix.
+    let file = segs[segs.len() - 1];
+    if let Some((stem, ext)) = file.rsplit_once('.') {
+        if stem.is_empty() {
+            return false;
+        }
+        let ext_lower = ext.to_ascii_lowercase();
+        if !BENIGN_PATH_EXTS.contains(&ext_lower.as_str()) {
+            return false;
+        }
+        let stem_digits = stem.bytes().filter(|b| b.is_ascii_digit()).count();
+        if stem_digits > 4 {
+            return false;
+        }
+        if stem.len() >= 16
+            && char_classes(stem) >= 3
+            && shannon_entropy(stem) >= 4.1
+            && case_transitions(stem) >= 6
+        {
+            return false;
+        }
+        true
+    } else if has_real_unix_prefix {
+        let digits = file.bytes().filter(|b| b.is_ascii_digit()).count();
+        if (digits as f64) / (file.len() as f64) > 0.35 || case_transitions(file) > 4 {
+            return false;
+        }
+        if char_classes(file) >= 3
+            && (digits >= 2 || (file.len() >= 12 && shannon_entropy(file) >= 3.4))
+        {
+            return false;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn rightmost_keyword_pos(ctx: &str, kw: &str) -> Option<usize> {
+    if !kw.is_ascii() {
+        return ctx.rfind(kw);
+    }
+    let cb = ctx.as_bytes();
+    let kb = kw.as_bytes();
+    if kb.is_empty() || kb.len() > cb.len() {
+        return None;
+    }
+    let mut best: Option<usize> = None;
+    let mut i = 0usize;
+    while i + kb.len() <= cb.len() {
+        if &cb[i..i + kb.len()] == kb {
+            let left_ok = i == 0 || !cb[i - 1].is_ascii_alphanumeric();
+            let right_ok =
+                i + kb.len() == cb.len() || !cb[i + kb.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                best = Some(i);
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
 fn looks_like_benign_token(tok: &str) -> bool {
     if is_placeholder(tok) || is_uuid(tok) || is_env_template_expr(tok) {
         return true;
     }
-    // Pure file path or dotted package/domain name without digits/mixed random chars
-    if tok.starts_with('/')
-        || tok.contains("/Users/")
-        || tok.contains("/opt/")
-        || tok.contains("/usr/")
-    {
+    if is_structured_file_path(tok) {
         return true;
     }
     // Pure snake_case or kebab-case identifier without digits
@@ -602,8 +785,8 @@ fn looks_like_benign_token(tok: &str) -> bool {
     false
 }
 
-fn find_tier2_secret_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
+fn find_tier2_secret_hits(text: &str) -> Vec<Tier2Hit> {
+    let mut hits = Vec::new();
     for (start, end) in find_tier2_candidates(text) {
         let tok = &text[start..end];
         if tok.len() < 20 || looks_like_benign_token(tok) {
@@ -621,14 +804,28 @@ fn find_tier2_secret_spans(text: &str) -> Vec<(usize, usize)> {
             ctx_start -= 1;
         }
         let ctx = text[ctx_start..start].to_ascii_lowercase();
-        if BENIGN_CONTEXT_KEYWORDS.iter().any(|k| ctx.contains(k)) {
-            continue;
-        }
-        if SECRET_CONTEXT_KEYWORDS.iter().any(|k| ctx.contains(k)) {
-            spans.push((start, end));
+        let best_benign = BENIGN_CONTEXT_KEYWORDS
+            .iter()
+            .filter_map(|k| rightmost_keyword_pos(&ctx, k))
+            .max();
+        let best_secret = SECRET_CONTEXT_KEYWORDS
+            .iter()
+            .filter_map(|&k| rightmost_keyword_pos(&ctx, k).map(|pos| (pos, k)))
+            .max_by_key(|(pos, _)| *pos);
+        if let Some((sec_pos, kw)) = best_secret {
+            // Only suppress if a benign keyword is CLOSER (strictly to the right) than the
+            // closest secret keyword before the token.
+            if best_benign.is_some_and(|bp| bp > sec_pos) {
+                continue;
+            }
+            hits.push(Tier2Hit {
+                start,
+                end,
+                context_keyword: kw,
+            });
         }
     }
-    spans
+    hits
 }
 
 /// Detect Tier-1 and Tier-2 secrets without catastrophic backtracking.
@@ -648,26 +845,34 @@ pub fn detect_secrets(text: &str) -> Vec<SecretFinding> {
     let matches = TIER1_SET.matches(text);
     for idx in matches.iter() {
         let name = TIER1_RULES[idx].name;
-        // Guard placeholder values inside generic KV rules: skip ONLY if EVERY match is a placeholder!
-        if name.starts_with("generic_") {
-            let has_real_secret = tier1_regex(idx)
-                .find_iter(text)
-                .any(|m| !is_placeholder(m.as_str()));
-            if !has_real_secret {
+        let mut matched_len = 0usize;
+        let mut has_real = false;
+        for m in tier1_regex(idx).find_iter(text) {
+            if name.starts_with("generic_") && is_placeholder(m.as_str()) {
                 continue;
             }
+            has_real = true;
+            matched_len = m.as_str().len();
+            break;
+        }
+        if !has_real {
+            continue;
         }
         findings.push(SecretFinding {
             rule: name.to_string(),
             tier: 1,
+            context_keyword: None,
+            token_len: matched_len,
         });
     }
 
     // Tier-2: context-gated Shannon entropy (zero-regex byte scanner, threshold 4.2)
-    if !find_tier2_secret_spans(text).is_empty() {
+    if let Some(hit) = find_tier2_secret_hits(text).into_iter().next() {
         findings.push(SecretFinding {
             rule: "tier2_high_entropy_secret".to_string(),
             tier: 2,
+            context_keyword: Some(hit.context_keyword),
+            token_len: hit.end - hit.start,
         });
     }
 
@@ -715,11 +920,11 @@ pub fn redact_secrets(text: &str, max_len: usize) -> (String, bool) {
         }
     }
 
-    let tier2_spans = find_tier2_secret_spans(&out);
-    if !tier2_spans.is_empty() {
+    let tier2_hits = find_tier2_secret_hits(&out);
+    if !tier2_hits.is_empty() {
         redacted = true;
-        for (start, end) in tier2_spans.into_iter().rev() {
-            out.replace_range(start..end, "[REDACTED_SECRET]");
+        for hit in tier2_hits.into_iter().rev() {
+            out.replace_range(hit.start..hit.end, "[REDACTED_SECRET]");
         }
     }
 
@@ -843,4 +1048,33 @@ pub fn clip_escaped_safe(s: &str, max_chars: usize) -> String {
     }
     cut.push('…');
     cut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_secrets;
+
+    #[test]
+    fn hardening_6_slash_prefix_and_rightmost_context_precedence() {
+        // Leading '/' must NOT bypass Tier-2 detection for arbitrary high-entropy tokens
+        let slash_tok = "token: /aB9xK2mQ7pL4zR8tW1vY";
+        assert!(
+            !detect_secrets(slash_tok).is_empty(),
+            "leading '/' must not bypass Tier-2 detection: {slash_tok}"
+        );
+
+        // Real Unix system prefix with low-entropy extensionless binary path IS allowed
+        let unix_bin = "token: /opt/homebrew/bin/node";
+        assert!(
+            detect_secrets(unix_bin).is_empty(),
+            "real Unix path must stay benign: {unix_bin}"
+        );
+
+        // Rightmost context keyword wins: 'api_secret' is closer than 'path'
+        let closer_secret = "path=/tmp/foo api_secret=Ab3cD5eF7gH9jK1mN3pQ";
+        assert!(
+            !detect_secrets(closer_secret).is_empty(),
+            "closer secret context must override earlier benign keyword: {closer_secret}"
+        );
+    }
 }

@@ -94,6 +94,11 @@ pub fn op_metrics(
     let mcp_searches = counts.get("mcp_search").copied().unwrap_or(0);
     let mcp_gets = counts.get("mcp_get").copied().unwrap_or(0);
     let cold_hits = counts.get("cold_hit").copied().unwrap_or(0);
+    let secret_blocked = counts.get("secret_blocked").copied().unwrap_or(0);
+    let verification_evidence_rejected = counts
+        .get("verification_evidence_rejected")
+        .copied()
+        .unwrap_or(0);
 
     Ok(json!({
         "trust": "data-only",
@@ -106,6 +111,8 @@ pub fn op_metrics(
         "zone3_prefetched_edits": prefetched_edits,
         "zone3_blind_edit_rate": zone3_blind_edit_rate,
         "quality_gate_rejects": quality_gate_rejects,
+        "secret_blocked": secret_blocked,
+        "verification_evidence_rejected": verification_evidence_rejected,
         "scope_mismatches": scope_mismatches,
         "cross_project_redirects": cross_project_redirects,
         "cross_project_rejects": cross_project_rejects,
@@ -147,6 +154,7 @@ pub fn op_diagnose(
     let mut vault_summaries = Vec::new();
     let mut cold_archived_total = 0i64;
     let mut unverified_ttl_total = 0i64;
+    let mut coarse_class_anchors_total = 0i64;
     let mut unqualified_project_vaults = Vec::new();
 
     let rt = RuntimeStore::open_ro(&layout.runtime_db())?;
@@ -179,10 +187,30 @@ pub fn op_diagnose(
                     .get("cold_archived_total")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                unverified_ttl_total += agg
+                let unverified_ttl = agg
                     .get("unverified_ttl_total")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                unverified_ttl_total += unverified_ttl;
+                let coarse_class_anchors: i64 = v
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(DISTINCT m.id)
+                         FROM memories m
+                         JOIN memory_anchors a ON a.memory_id = m.id
+                         WHERE m.project_id = ?1 AND m.status = 'active'
+                           AND m.kind IN ('gotcha', 'decision')
+                           AND a.anchor_kind = 'type_signature'
+                           AND NOT EXISTS (
+                               SELECT 1 FROM memory_anchors a2
+                               WHERE a2.memory_id = m.id
+                                 AND a2.anchor_kind IN ('symbol_block', 'config_key')
+                           )",
+                        [&p.project_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                coarse_class_anchors_total += coarse_class_anchors;
                 let gc_st = r.get_gc_state(&p.project_id).ok();
                 vault_summaries.push(json!({
                     "project_id": p.project_id,
@@ -190,6 +218,7 @@ pub fn op_diagnose(
                     "root_path": p.root_path,
                     "qualified": qualified,
                     "pending_wal_count": p.pending_wal_count,
+                    "coarse_class_anchors": coarse_class_anchors,
                     "profile": detect_workspace_profile(&p.root_path, active_n),
                     "memory_state": agg,
                     "gc_state": gc_st,
@@ -247,6 +276,7 @@ pub fn op_diagnose(
         "quality_gate_rejects": metrics["quality_gate_rejects"],
         "cold_archived_count": cold_archived_total,
         "unverified_ttl_count": unverified_ttl_total,
+        "coarse_class_anchors": coarse_class_anchors_total,
         "split_wal_conversations": split_wal_conversations,
         "cross_project_memory_candidates": cross_project_memory_candidates,
         "cross_project_redirects": metrics["cross_project_redirects"],

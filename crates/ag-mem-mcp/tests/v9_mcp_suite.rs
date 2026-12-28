@@ -758,7 +758,7 @@ fn v10_mcp_prepare_dream_verifications_multibatch_and_run_settlement() {
         &cancel,
     )
     .unwrap();
-    assert_eq!(prep["envelope_version"], 4);
+    assert_eq!(prep["envelope_version"], 5);
     assert_eq!(prep["dispatch_run_id"], "G-mcp-run-1");
     let lid = prep["lease_id"].as_str().unwrap().to_string();
 
@@ -988,11 +988,11 @@ fn commit_dream_rejected_items_log_quality_gate_and_scope_mismatch_slugs() {
         "gc_ops",
         &json!({ "workspace_path": root, "action": "prepare_dream" }),
         &cancel,
-    )
-    .unwrap();
+    );
     assert_eq!(prep.meta.project_id, proj.project_id);
     assert_eq!(prep.meta.slug, "acme-svc");
-    let lid = prep.payload["lease_id"].as_str().unwrap().to_string();
+    let prep_payload = prep.result.unwrap();
+    let lid = prep_payload["lease_id"].as_str().unwrap().to_string();
 
     // Lease-only commit_dream (no workspace_path/project_id) exercises find_vault_for_lease + slug resolution
     let commit = dispatch_tool_with_meta(
@@ -1029,12 +1029,12 @@ fn commit_dream_rejected_items_log_quality_gate_and_scope_mismatch_slugs() {
             ]
         }),
         &cancel,
-    )
-    .unwrap();
+    );
     assert_eq!(commit.meta.project_id, proj.project_id);
     assert_eq!(commit.meta.slug, "acme-svc");
+    let commit_payload = commit.result.unwrap();
 
-    let rej_items = commit.payload["rejected_items"]
+    let rej_items = commit_payload["rejected_items"]
         .as_array()
         .expect("rejected_items must be an array");
     for expected_code in [
@@ -1088,19 +1088,19 @@ fn commit_dream_rejected_items_log_quality_gate_and_scope_mismatch_slugs() {
         "inspect",
         &json!({ "workspace_path": root, "action": "diagnose" }),
         &cancel,
-    )
-    .unwrap();
+    );
     assert_eq!(diag.meta.project_id, proj.project_id);
     assert_eq!(diag.meta.slug, "acme-svc");
+    let diag_payload = diag.result.unwrap();
     assert!(
-        diag.payload["metrics"]["quality_gate_rejects"].as_i64().unwrap() >= 2,
+        diag_payload["metrics"]["quality_gate_rejects"].as_i64().unwrap() >= 2,
         "diagnose quality_gate_rejects missing: {}",
-        diag.payload
+        diag_payload
     );
     assert!(
-        diag.payload["metrics"]["scope_mismatches"].as_i64().unwrap() >= 1,
+        diag_payload["metrics"]["scope_mismatches"].as_i64().unwrap() >= 1,
         "diagnose scope_mismatches missing: {}",
-        diag.payload
+        diag_payload
     );
 
     // Verify record (project + global) and mutate populate DispatchTelemetryMeta cleanly
@@ -1117,11 +1117,11 @@ fn commit_dream_rejected_items_log_quality_gate_and_scope_mismatch_slugs() {
             "paths": ["src/lib.rs"]
         }),
         &cancel,
-    )
-    .unwrap();
+    );
     assert_eq!(rec_proj.meta.project_id, proj.project_id);
     assert_eq!(rec_proj.meta.slug, "acme-svc");
-    let rec_mid = rec_proj.payload["memory_id"].as_str().unwrap().to_string();
+    let rec_proj_payload = rec_proj.result.unwrap();
+    let rec_mid = rec_proj_payload["memory_id"].as_str().unwrap().to_string();
 
     let mut_fb = dispatch_tool_with_meta(
         &ctx,
@@ -1133,10 +1133,10 @@ fn commit_dream_rejected_items_log_quality_gate_and_scope_mismatch_slugs() {
             "verdict": "useful"
         }),
         &cancel,
-    )
-    .unwrap();
+    );
     assert_eq!(mut_fb.meta.project_id, proj.project_id);
     assert_eq!(mut_fb.meta.slug, "acme-svc");
+    let _ = mut_fb.result.unwrap();
 
     let rec_glob = dispatch_tool_with_meta(
         &ctx,
@@ -1150,8 +1150,208 @@ fn commit_dream_rejected_items_log_quality_gate_and_scope_mismatch_slugs() {
             "search_aliases": "global meta telemetry"
         }),
         &cancel,
-    )
-    .unwrap();
+    );
     assert_eq!(rec_glob.meta.project_id, "__global__");
     assert_eq!(rec_glob.meta.slug, "__global__");
+    let _ = rec_glob.result.unwrap();
+}
+
+#[test]
+fn v12_ac11_mcp_error_meta_and_gc_runs_preservation() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let repo = dir.path().join("ac11-repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"ac11\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+    let layout = DataLayout::new(data);
+    ensure_data_layout(&layout).unwrap();
+    let root = repo.to_str().unwrap();
+
+    let wctx = resolve_workspace(root, None).unwrap();
+    let proj = wctx.clone();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    rt.upsert_project(&proj, now_ts()).unwrap();
+    let pv = VaultStore::open_with_profile_rw(&layout.vaults_dir().join(&proj.vault_file), ag_mem_store::OpenProfile::McpRw).unwrap();
+    pv.conn().execute(
+        "INSERT INTO wal_events(project_id, conversation_id, scope_branch, event_type, tool_name, target_paths_json, payload_json, processed_state, created_at)
+         VALUES (?1, 'c11', 'main', 'plan_why', '', '[\"src/lib.rs\"]', '{\"why\":\"test telemetry\"}', 'pending', ?2)",
+        rusqlite::params![proj.project_id, now_ts() - 1000],
+    ).unwrap();
+    drop(pv);
+
+    // Pre-insert gc_runs row (simulating gc-gate pre-spawn insert)
+    let tel = ag_mem_store::TelemetryStore::open_rw(&layout.telemetry_db(), 100).unwrap();
+    let run_id = "G-ac11-sync";
+    tel.upsert_gc_run_dispatch(&ag_mem_types::GcRunRecord {
+        run_id: run_id.to_string(),
+        ts: now_ts(),
+        trigger_mode: "cron".to_string(),
+        decision: "dispatched".to_string(),
+        due_project_id: proj.project_id.clone(),
+        due_slug: "ac11-repo".to_string(),
+        spawned: false,
+        ..ag_mem_types::GcRunRecord::default()
+    });
+    drop(tel);
+
+    let mut st = rt.get_gc_state(&proj.project_id).unwrap();
+    st.dispatch_state = "dispatched".to_string();
+    st.dispatch_run_id = run_id.to_string();
+    st.dispatch_reason = "wal_due".to_string();
+    st.dispatched_at = now_ts();
+    st.updated_at = now_ts();
+    rt.save_gc_state(&st).unwrap();
+    drop(rt);
+
+    let ctx = McpContext::new(layout.clone(), vec![]);
+    let cancel = CancelToken::new();
+
+    // Error path MUST preserve sub_action and lease_id even for an unknown lease!
+    let bad = dispatch_tool_with_meta(
+        &ctx,
+        "gc_ops",
+        &json!({ "action": "commit_dream", "lease_id": "L-does-not-exist", "final_batch": true }),
+        &cancel,
+    );
+    assert!(bad.result.is_err());
+    assert_eq!(bad.meta.sub_action.as_deref(), Some("commit_dream"));
+    assert_eq!(bad.meta.lease_id.as_deref(), Some("L-does-not-exist"));
+    assert_eq!(bad.meta.final_batch, Some(true));
+
+    // Full prepare -> read_code_slice -> commit updates gc_runs, and post-spawn upsert MUST preserve counters!
+    let prep = dispatch_tool_with_meta(
+        &ctx,
+        "gc_ops",
+        &json!({ "project_id": proj.project_id, "action": "prepare_dream", "dispatch_run_id": run_id }),
+        &cancel,
+    );
+    let prep_val = prep.result.unwrap();
+    let lid = prep_val["lease_id"].as_str().unwrap().to_string();
+
+    let slice = dispatch_tool_with_meta(
+        &ctx,
+        "gc_ops",
+        &json!({ "action": "read_code_slice", "lease_id": lid, "rel_path": "src/lib.rs", "start_line": 1, "max_lines": 10 }),
+        &cancel,
+    );
+    assert!(slice.result.is_ok());
+    assert_eq!(slice.meta.sub_action.as_deref(), Some("read_code_slice"));
+
+    let commit = dispatch_tool_with_meta(
+        &ctx,
+        "gc_ops",
+        &json!({ "action": "commit_dream", "lease_id": lid }),
+        &cancel,
+    );
+    assert!(commit.result.is_ok());
+    assert_eq!(commit.meta.settle_outcome.as_deref(), Some("settled_idle"));
+
+    // Simulate gc-gate post-spawn upsert after synchronous worker finished
+    let tel2 = ag_mem_store::TelemetryStore::open_rw(&layout.telemetry_db(), 100).unwrap();
+    tel2.upsert_gc_run_dispatch(&ag_mem_types::GcRunRecord {
+        run_id: run_id.to_string(),
+        ts: now_ts(),
+        trigger_mode: "cron".to_string(),
+        decision: "dispatched".to_string(),
+        due_project_id: proj.project_id.clone(),
+        due_slug: "ac11-repo".to_string(),
+        spawned: true,
+        conversation_id: "conv-123".to_string(),
+        duration_ms: 42.0,
+        ..ag_mem_types::GcRunRecord::default()
+    });
+    let runs = tel2.query_gc_runs(Some(&proj.project_id), 0, 5).unwrap();
+    let r = runs.iter().find(|x| x.run_id == run_id).expect("gc_runs row");
+    assert!(r.spawned);
+    assert_eq!(r.conversation_id, "conv-123");
+    assert_eq!(r.batches_committed, 1);
+    assert_eq!(r.read_slices_count, 1);
+    assert_eq!(r.distilled_events, 1);
+    assert!(r.settled_at > 0);
+    assert_eq!(r.settle_outcome, "settled_idle");
+}
+
+#[test]
+fn hardening_9_mcp_mutate_update_honors_top_level_expected_revision() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    let repo = dir.path().join("h9-repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"h9\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn h9() {}\n").unwrap();
+    let layout = DataLayout::new(data);
+    ensure_data_layout(&layout).unwrap();
+    let root = repo.to_str().unwrap();
+
+    let ctx = McpContext::new(layout, vec![]);
+    let cancel = CancelToken::new();
+
+    let rec = dispatch_tool_with_meta(
+        &ctx,
+        "record",
+        &json!({
+            "workspace_path": root,
+            "kind": "decision",
+            "title": "Top level CAS test",
+            "summary": "Verify top-level expected_revision on mutate(update)",
+            "why_context": "Closes #9",
+            "search_aliases": "cas revision update"
+        }),
+        &cancel,
+    )
+    .result
+    .unwrap();
+    let mid = rec["memory_id"].as_str().unwrap();
+
+    // Wrong top-level expected_revision -> CONFLICT_REVISION_MISMATCH
+    let stale = dispatch_tool_with_meta(
+        &ctx,
+        "mutate",
+        &json!({
+            "workspace_path": root,
+            "action": "update",
+            "memory_id": mid,
+            "expected_revision": 99,
+            "patch": { "summary": "Should fail" }
+        }),
+        &cancel,
+    )
+    .result
+    .unwrap_err();
+    assert_eq!(stale.code(), ag_mem_types::ErrorCode::ConflictRevisionMismatch);
+
+    // Conflicting top-level vs patch.expected_revision -> InvalidArgument
+    let conflict = dispatch_tool_with_meta(
+        &ctx,
+        "mutate",
+        &json!({
+            "workspace_path": root,
+            "action": "update",
+            "memory_id": mid,
+            "expected_revision": 1,
+            "patch": { "expected_revision": 2, "summary": "Should fail" }
+        }),
+        &cancel,
+    )
+    .result
+    .unwrap_err();
+    assert_eq!(conflict.code(), ag_mem_types::ErrorCode::InvalidArgument);
+
+    // Matching top-level expected_revision -> succeeds and bumps revision to 2
+    let ok = dispatch_tool_with_meta(
+        &ctx,
+        "mutate",
+        &json!({
+            "workspace_path": root,
+            "action": "update",
+            "memory_id": mid,
+            "expected_revision": 1,
+            "patch": { "summary": "Updated with top-level CAS" }
+        }),
+        &cancel,
+    )
+    .result
+    .unwrap();
+    assert_eq!(ok["revision"], 2);
 }

@@ -683,7 +683,7 @@ fn cli_transfer_wal_rehome_doctor_attribution_and_diagnose_metrics() {
         14,
     )
     .unwrap();
-    assert_eq!(diag["schema_version"], 11);
+    assert_eq!(diag["schema_version"], ag_mem_types::SCHEMA_VERSION);
     assert_eq!(diag["metrics"]["cross_project_redirects"], 1);
     assert_eq!(diag["metrics"]["cross_project_rejects"], 1);
     assert_eq!(diag["metrics"]["cross_project_rehomed_wal"], 1);

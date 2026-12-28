@@ -1,10 +1,107 @@
 use crate::git_ctx::resolve_contained_path;
 use ag_mem_types::{now_ts, sha256_hex, AnchorKind, DriftStatus, MemoryAnchorRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const MAX_ANCHOR_FILE_BYTES: usize = 1024 * 1024; // 1 MiB cap
+
+#[derive(Debug, Clone)]
+pub struct AnchorExtract {
+    pub hash: String,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub compact_skeleton: Option<String>,
+    pub skeleton_truncated: bool,
+}
+
+#[derive(Debug)]
+struct CachedSource {
+    src: Arc<str>,
+    lang: Lang,
+    masked: OnceCell<Arc<[u8]>>,
+    java_types: OnceCell<Vec<JavaTypeSpan>>,
+    rust_impls: OnceCell<Vec<(String, usize, usize)>>,
+}
+
+impl CachedSource {
+    fn new(src: String, lang: Lang) -> Self {
+        Self {
+            src: Arc::from(src),
+            lang,
+            masked: OnceCell::new(),
+            java_types: OnceCell::new(),
+            rust_impls: OnceCell::new(),
+        }
+    }
+
+    fn masked(&self) -> &[u8] {
+        self.masked
+            .get_or_init(|| Arc::from(mask_non_code(&self.src, self.lang)))
+            .as_ref()
+    }
+
+    fn java_types(&self) -> &[JavaTypeSpan] {
+        self.java_types
+            .get_or_init(|| find_java_enclosing_types(self.masked()))
+            .as_slice()
+    }
+
+    fn rust_impls(&self) -> &[(String, usize, usize)] {
+        self.rust_impls
+            .get_or_init(|| find_rust_impl_blocks(self.masked()))
+            .as_slice()
+    }
+}
+
+/// Single-request stack-owned cache for source reads, symlink/stat checks, and lazy lexical parses.
+/// Ensures each file is read from disk and masked at most once per request/phase.
+#[derive(Debug, Default)]
+pub struct AnchorScanCache {
+    files: HashMap<String, Result<CachedSource, String>>,
+    disk_reads: usize,
+    mask_ops: usize,
+}
+
+impl AnchorScanCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn disk_reads(&self) -> usize {
+        self.disk_reads
+    }
+
+    pub fn mask_ops(&self) -> usize {
+        self.mask_ops
+    }
+
+    fn cache_key(root: &Path, rel: &str) -> String {
+        format!("{}::{}", root.display(), rel.trim())
+    }
+
+    fn load_file(&mut self, root: &Path, rel: &str) -> Result<&CachedSource, String> {
+        let key = Self::cache_key(root, rel);
+        if !self.files.contains_key(&key) {
+            self.disk_reads += 1;
+            let loaded = read_file_safe_utf8(root, rel).map(|s| {
+                let lang = Lang::from_path(rel);
+                CachedSource::new(s, lang)
+            });
+            self.files.insert(key.clone(), loaded);
+        }
+        match self.files.get(&key).expect("inserted above") {
+            Ok(cs) => Ok(cs),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    pub fn read_source(&mut self, root: &Path, rel: &str) -> Result<Arc<str>, String> {
+        self.load_file(root, rel).map(|cs| Arc::clone(&cs.src))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BuiltAnchors {
@@ -22,6 +119,12 @@ pub struct ModifiedAnchorInfo {
     pub stored_hash: String,
     pub live_hash: String,
     pub live_line: i64,
+    #[serde(default)]
+    pub end_line: i64,
+    #[serde(default)]
+    pub compact_skeleton: Option<String>,
+    #[serde(default)]
+    pub skeleton_truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +136,8 @@ pub struct AnchorVerifyReport {
     pub modified_symbols: Vec<String>,
     pub modified_files: Vec<String>,
     pub modified_entries: Vec<ModifiedAnchorInfo>,
+    /// Live `(anchor_id, start_line, end_line)` for unchanged precise anchors whose line numbers shifted.
+    pub shifted_spans: Vec<(i64, i64, i64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +159,7 @@ pub enum Lang {
 }
 
 impl Lang {
-    fn from_path(path: &str) -> Self {
+    pub(crate) fn from_path(path: &str) -> Self {
         let ext = Path::new(path)
             .extension()
             .and_then(|s| s.to_str())
@@ -87,8 +192,31 @@ impl Lang {
     }
 }
 
+fn path_has_symlink_component(root: &Path, rel: &str) -> bool {
+    let Some(norm) = crate::git_ctx::normalize_rel_path(rel, None) else {
+        return false;
+    };
+    if norm == "." {
+        return false;
+    }
+    let mut cur = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    for comp in Path::new(&norm).components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Safe read of a regular non-symlink file capped at `MAX_ANCHOR_FILE_BYTES`.
+/// Rejects symlinks at ANY component and post-canonicalization secret paths.
 fn read_file_safe_utf8(root: &Path, rel: &str) -> Result<String, String> {
+    if path_has_symlink_component(root, rel) {
+        return Err("symlink_rejected".to_string());
+    }
     let Some(full) = resolve_contained_path(root, rel) else {
         return Err("outside_or_escape".to_string());
     };
@@ -98,6 +226,14 @@ fn read_file_safe_utf8(root: &Path, rel: &str) -> Result<String, String> {
     }
     if !meta.is_file() {
         return Err("not_regular_file".to_string());
+    }
+    if let Ok(real_root) = std::fs::canonicalize(root) {
+        if let Ok(rel_real) = full.strip_prefix(&real_root) {
+            let rr = rel_real.to_string_lossy().replace('\\', "/");
+            if ag_mem_text::is_secret_path(&rr) {
+                return Err("secret_path".to_string());
+            }
+        }
     }
     if meta.len() as usize > MAX_ANCHOR_FILE_BYTES {
         return Err("exceeds_1mib_limit".to_string());
@@ -954,23 +1090,15 @@ fn extend_start_with_annotations(src: &str, masked: &[u8], mut decl_pos: usize, 
     decl_pos
 }
 
-/// Extract the enclosing Java/Rust/JS/TS/Vue symbol block(s) returning `(block_hash, line_hint)`.
-fn extract_symbol_anchor(src: &str, lang: Lang, raw_sym: &str) -> Option<(String, i64)> {
-    match lang {
-        Lang::Java => extract_java_symbol(src, raw_sym),
-        Lang::Rust => extract_rust_symbol(src, raw_sym),
-        Lang::JsTs => extract_jsts_symbol(src, raw_sym),
-        Lang::Vue => extract_vue_symbol(src, raw_sym),
-        Lang::Python => extract_python_symbol(src, raw_sym),
-        Lang::Properties => extract_properties_key(src, raw_sym),
-        Lang::Toml => extract_toml_key(src, raw_sym),
-        Lang::Json => extract_json_key(src, raw_sym),
-        Lang::Yaml => extract_yaml_key(src, raw_sym),
-        _ => None,
-    }
+#[derive(Debug, Clone)]
+struct JavaTypeSpan {
+    kw: &'static str,
+    name: String,
+    open_brace: usize,
+    end: usize,
 }
 
-fn find_java_enclosing_types(masked: &[u8]) -> Vec<(String, usize, usize)> {
+fn find_java_enclosing_types(masked: &[u8]) -> Vec<JavaTypeSpan> {
     let mut out = Vec::new();
     for kw in ["class", "interface", "enum", "record"] {
         for pos in contains_word_in_masked(masked, kw) {
@@ -993,7 +1121,12 @@ fn find_java_enclosing_types(masked: &[u8]) -> Vec<(String, usize, usize)> {
             }
             if k < masked.len() && masked[k] == b'{' {
                 if let Some(end) = find_matching_brace(masked, k) {
-                    out.push((name, k, end));
+                    out.push(JavaTypeSpan {
+                        kw,
+                        name,
+                        open_brace: k,
+                        end,
+                    });
                 }
             }
         }
@@ -1001,31 +1134,789 @@ fn find_java_enclosing_types(masked: &[u8]) -> Vec<(String, usize, usize)> {
     out
 }
 
-fn extract_java_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
-    let masked = mask_non_code(src, Lang::Java);
+/// Match a Java type by unqualified name (`Foo`) or qualified nested chain (`Outer.Inner`).
+fn java_type_matches(types: &[JavaTypeSpan], target: &JavaTypeSpan, qual: Option<&str>, name: &str) -> bool {
+    if target.name != name {
+        return false;
+    }
+    let Some(q) = qual.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let parts: Vec<&str> = q.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return true;
+    }
+    let mut cur_open = target.open_brace;
+    let mut cur_end = target.end;
+    for part in parts.iter().rev() {
+        let enclosing = types
+            .iter()
+            .filter(|t| t.open_brace < cur_open && t.end > cur_end)
+            .min_by_key(|t| t.end - t.open_brace);
+        let Some(enc) = enclosing else {
+            return false;
+        };
+        if enc.name != *part {
+            return false;
+        }
+        cur_open = enc.open_brace;
+        cur_end = enc.end;
+    }
+    true
+}
+
+/// True iff `header_masked` contains a top-level field initializer `=`
+/// (NOT inside annotation/method parameter parentheses `(...)` or brackets `[...]`,
+/// and NOT `==`/`!=`/`<=`/`>=`/`=>`, and NOT preceded by a top-level method `(...)` signature).
+fn header_has_top_level_field_assign(header_masked: &str) -> bool {
+    let b = header_masked.as_bytes();
+    let mut pdepth = 0usize;
+    let mut bdepth = 0usize;
+    let mut saw_top_paren_group = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'@' => {
+                // Skip annotation identifier; any `(...)` attached belongs to annotation args.
+                i += 1;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.')
+                {
+                    i += 1;
+                }
+                while i < b.len() && b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < b.len() && b[i] == b'(' {
+                    let mut ad = 0usize;
+                    while i < b.len() {
+                        if b[i] == b'(' {
+                            ad += 1;
+                        } else if b[i] == b')' {
+                            ad -= 1;
+                            if ad == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            b'(' => {
+                pdepth += 1;
+            }
+            b')' => {
+                if pdepth > 0 {
+                    pdepth -= 1;
+                    if pdepth == 0 {
+                        saw_top_paren_group = true;
+                    }
+                }
+            }
+            b'[' => bdepth += 1,
+            b']' => bdepth = bdepth.saturating_sub(1),
+            b'=' if pdepth == 0 && bdepth == 0 => {
+                let prev = if i > 0 { b[i - 1] } else { 0 };
+                let next = if i + 1 < b.len() { b[i + 1] } else { 0 };
+                let is_compound = matches!(prev, b'=' | b'!' | b'<' | b'>')
+                    || matches!(next, b'=' | b'>');
+                if !is_compound && !saw_top_paren_group {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Build a signature-only skeleton for a brace-delimited class/interface body (Java / TS / JS).
+/// Preserves annotations, headers, scalar/constant fields, method/constructor signatures, and nested
+/// type skeletons; collapses method/constructor/initializer bodies and anonymous class/lambda bodies to `{}`.
+fn build_brace_type_skeleton(src: &str, masked: &[u8], open_brace: usize, close_end: usize, lang: Lang) -> String {
+    let body_start = (open_brace + 1).min(src.len());
+    let body_end = close_end.saturating_sub(1).max(body_start).min(src.len());
+    let mut out = String::with_capacity((body_end - body_start).min(4096));
+    let mut i = body_start;
+    let mut seg_start = body_start;
+
+    while i < body_end {
+        match masked[i] {
+            b';' => {
+                out.push_str(&src[seg_start..=i]);
+                i += 1;
+                seg_start = i;
+            }
+            b'{' => {
+                let Some(block_end) = find_matching_brace(masked, i) else {
+                    break;
+                };
+                if block_end > close_end {
+                    break;
+                }
+                let header_masked = std::str::from_utf8(&masked[seg_start..i]).unwrap_or("");
+                let is_nested_type = !contains_word_in_masked(header_masked.as_bytes(), "class").is_empty()
+                    || !contains_word_in_masked(header_masked.as_bytes(), "interface").is_empty()
+                    || (lang == Lang::Java
+                        && (!contains_word_in_masked(header_masked.as_bytes(), "enum").is_empty()
+                            || !contains_word_in_masked(header_masked.as_bytes(), "record").is_empty()));
+                let is_field_init = header_has_top_level_field_assign(header_masked);
+                let is_lambda_or_anon = is_field_init
+                    && (!contains_word_in_masked(header_masked.as_bytes(), "new").is_empty()
+                        || header_masked.contains("->")
+                        || header_masked.contains("=>")
+                        || !contains_word_in_masked(header_masked.as_bytes(), "function").is_empty());
+
+                out.push_str(&src[seg_start..i]);
+                if is_nested_type {
+                    out.push('{');
+                    out.push_str(&build_brace_type_skeleton(src, masked, i, block_end, lang));
+                    out.push('}');
+                } else if is_field_init && !is_lambda_or_anon {
+                    // Scalar array/object literal initializer: keep verbatim so constant edits trigger drift.
+                    out.push_str(&src[i..block_end]);
+                } else {
+                    out.push_str("{}");
+                }
+                i = block_end;
+                seg_start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if seg_start < body_end {
+        out.push_str(&src[seg_start..body_end]);
+    }
+    out
+}
+
+/// Compact a type skeleton ONCE and truthfully report whether it was truncated.
+fn compact_skeleton_text(raw: &str, max_bytes: usize) -> (String, bool) {
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+            continue;
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    let joined = lines.join("\n");
+    if joined.len() <= max_bytes {
+        return (joined, false);
+    }
+    let mut end = max_bytes.saturating_sub(16);
+    while end > 0 && !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    (format!("{}\n/* ... */", &joined[..end]), true)
+}
+
+/// Extract a signature-level anchor (`TypeSignature`) for Java `class`/`interface`,
+/// TS/JS `class`/`interface`, Vue `<script>` classes/interfaces, or Python `class`.
+/// Java `enum`/`record` intentionally return `None` so they remain `SymbolBlock`.
+fn extract_type_signature_with_masked(
+    src: &str,
+    masked: &[u8],
+    lang: Lang,
+    raw_sym: &str,
+    java_types_opt: Option<&[JavaTypeSpan]>,
+) -> Option<AnchorExtract> {
     let (qual, name) = parse_qualified_symbol(raw_sym);
     if name.is_empty() {
         return None;
     }
-    let types = find_java_enclosing_types(&masked);
+    match lang {
+        Lang::Java => {
+            let owned_types;
+            let types = match java_types_opt {
+                Some(t) => t,
+                None => {
+                    owned_types = find_java_enclosing_types(masked);
+                    &owned_types
+                }
+            };
+            let mut matched = Vec::new();
+            for t in types {
+                if !matches!(t.kw, "class" | "interface") {
+                    continue;
+                }
+                if !java_type_matches(types, t, qual.as_deref(), &name) {
+                    continue;
+                }
+                let decl_start = src[..t.open_brace].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let start = extend_start_with_annotations(src, masked, decl_start, b'@');
+                let s_line = byte_to_line(src, start);
+                let e_line = byte_to_line(src, t.end.saturating_sub(1));
+                let header = &src[start..t.open_brace];
+                let body_skel = build_brace_type_skeleton(src, masked, t.open_brace, t.end, Lang::Java);
+                let full_skel = format!("{header}{{{body_skel}}}");
+                let h = token_fingerprint(&full_skel, Lang::Java);
+                matched.push((h, s_line, e_line, full_skel));
+            }
+            if matched.is_empty() {
+                return None;
+            }
+            matched.sort_by(|a, b| a.0.cmp(&b.0));
+            let start_line = matched.iter().map(|m| m.1).min().unwrap_or(1);
+            let end_line = matched.iter().map(|m| m.2).max().unwrap_or(start_line);
+            let combined = matched.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join("|");
+            let raw_joined = matched.iter().map(|m| m.3.as_str()).collect::<Vec<_>>().join("\n\n");
+            let (compact_skel, skeleton_truncated) = compact_skeleton_text(&raw_joined, 1400);
+            Some(AnchorExtract {
+                hash: short_hash(&combined),
+                start_line,
+                end_line,
+                compact_skeleton: Some(compact_skel),
+                skeleton_truncated,
+            })
+        }
+        Lang::JsTs => {
+            if qual.is_some() {
+                return None;
+            }
+            let mut matched = Vec::new();
+            for pos in contains_word_in_masked(masked, &name) {
+                let mut prev = pos;
+                while prev > 0 && masked[prev - 1].is_ascii_whitespace() {
+                    prev -= 1;
+                }
+                let prev_word = {
+                    let mut ps = prev;
+                    while ps > 0 && (masked[ps - 1].is_ascii_alphanumeric() || masked[ps - 1] == b'_') {
+                        ps -= 1;
+                    }
+                    &masked[ps..prev]
+                };
+                if !matches!(prev_word, b"class" | b"interface") {
+                    continue;
+                }
+                let mut k = pos + name.len();
+                // Allow multi-line class/interface headers (`extends`, `implements`, generics).
+                while k < masked.len() && masked[k] != b'{' && masked[k] != b';' {
+                    k += 1;
+                }
+                if k >= masked.len() || masked[k] != b'{' {
+                    continue;
+                }
+                let Some(end) = find_matching_brace(masked, k) else {
+                    continue;
+                };
+                let decl_start = src[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let start = extend_start_with_annotations(src, masked, decl_start, b'@');
+                let s_line = byte_to_line(src, start);
+                let e_line = byte_to_line(src, end.saturating_sub(1));
+                let full_skel = if prev_word == b"interface" {
+                    src[start..end].to_string()
+                } else {
+                    let header = &src[start..k];
+                    let body_skel = build_brace_type_skeleton(src, masked, k, end, Lang::JsTs);
+                    format!("{header}{{{body_skel}}}")
+                };
+                let h = token_fingerprint(&full_skel, Lang::JsTs);
+                matched.push((h, s_line, e_line, full_skel));
+            }
+            if matched.is_empty() {
+                return None;
+            }
+            matched.sort_by(|a, b| a.0.cmp(&b.0));
+            let start_line = matched.iter().map(|m| m.1).min().unwrap_or(1);
+            let end_line = matched.iter().map(|m| m.2).max().unwrap_or(start_line);
+            let combined = matched.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join("|");
+            let raw_joined = matched.iter().map(|m| m.3.as_str()).collect::<Vec<_>>().join("\n\n");
+            let (compact_skel, skeleton_truncated) = compact_skeleton_text(&raw_joined, 1400);
+            Some(AnchorExtract {
+                hash: short_hash(&combined),
+                start_line,
+                end_line,
+                compact_skeleton: Some(compact_skel),
+                skeleton_truncated,
+            })
+        }
+        Lang::Vue => {
+            let scripts = extract_vue_scripts(src);
+            let mut matched = Vec::new();
+            let mut any_child_trunc = false;
+            for (script_body, line_off) in scripts {
+                let sm = mask_non_code(&script_body, Lang::JsTs);
+                if let Some(ex) = extract_type_signature_with_masked(&script_body, &sm, Lang::JsTs, raw_sym, None) {
+                    any_child_trunc |= ex.skeleton_truncated;
+                    matched.push((
+                        ex.hash,
+                        ex.start_line + line_off,
+                        ex.end_line + line_off,
+                        ex.compact_skeleton.unwrap_or_default(),
+                    ));
+                }
+            }
+            if matched.is_empty() {
+                return None;
+            }
+            matched.sort_by(|a, b| a.0.cmp(&b.0));
+            let start_line = matched.iter().map(|m| m.1).min().unwrap_or(1);
+            let end_line = matched.iter().map(|m| m.2).max().unwrap_or(start_line);
+            let combined = matched.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join("|");
+            let raw_joined = matched.iter().map(|m| m.3.as_str()).collect::<Vec<_>>().join("\n\n");
+            let (compact_skel, trunc_now) = compact_skeleton_text(&raw_joined, 1400);
+            Some(AnchorExtract {
+                hash: short_hash(&combined),
+                start_line,
+                end_line,
+                compact_skeleton: Some(compact_skel),
+                skeleton_truncated: any_child_trunc || trunc_now,
+            })
+        }
+        Lang::Python => extract_python_class_signature(src, raw_sym),
+        _ => None,
+    }
+}
 
-    // Direct type match (`MyClass` or `Outer.Inner`)
-    if qual.is_none() || qual.as_deref() == Some("") {
+pub fn extract_type_signature(src: &str, lang: Lang, raw_sym: &str) -> Option<AnchorExtract> {
+    let masked = mask_non_code(src, lang);
+    extract_type_signature_with_masked(src, &masked, lang, raw_sym, None)
+}
+
+/// Update Python lexical state `(in_triple, paren_depth)` across one line.
+fn py_scan_line_state(line: &str, in_triple: &mut Option<&'static str>, paren_depth: &mut isize) {
+    let cb = line.as_bytes();
+    let mut k = 0usize;
+    while k < cb.len() {
+        if !line.is_char_boundary(k) {
+            k += 1;
+            continue;
+        }
+        if let Some(delim) = *in_triple {
+            if cb[k] == b'\\' && k + 1 < cb.len() {
+                k += 1 + line[k + 1..].chars().next().map_or(0, char::len_utf8);
+                continue;
+            }
+            if line[k..].starts_with(delim) {
+                *in_triple = None;
+                k += 3;
+                continue;
+            }
+            k += 1;
+            continue;
+        }
+        if cb[k] == b'#' {
+            break;
+        }
+        if line[k..].starts_with("\"\"\"") {
+            *in_triple = Some("\"\"\"");
+            k += 3;
+            continue;
+        }
+        if line[k..].starts_with("'''") {
+            *in_triple = Some("'''");
+            k += 3;
+            continue;
+        }
+        if cb[k] == b'"' || cb[k] == b'\'' {
+            let q = cb[k];
+            k += 1;
+            while k < cb.len() {
+                if cb[k] == b'\\' && k + 1 < cb.len() {
+                    k += 1 + line[k + 1..].chars().next().map_or(0, char::len_utf8);
+                    continue;
+                }
+                if cb[k] == q {
+                    k += 1;
+                    break;
+                }
+                k += 1;
+            }
+            continue;
+        }
+        match cb[k] {
+            b'(' | b'[' | b'{' => *paren_depth += 1,
+            b')' | b']' | b'}' => *paren_depth -= 1,
+            _ => {}
+        }
+        k += 1;
+    }
+}
+
+fn is_python_class_header(trimmed: &str, name: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("class ") else {
+        return false;
+    };
+    let Some(after_name) = rest.strip_prefix(name) else {
+        return false;
+    };
+    let first = after_name.trim_start().as_bytes().first().copied();
+    matches!(first, Some(b'(' | b'[' | b':'))
+}
+
+/// Build a Python class skeleton recursively, tracking triple-quoted docstrings,
+/// paren depth, single-line `def` bodies, PEP 695 generic classes, and nested classes.
+fn build_python_class_skeleton_lines(lines: &[&str], class_line_idx: usize, end_idx: usize) -> Vec<String> {
+    let mut skel_lines: Vec<String> = Vec::new();
+    let mut j = class_line_idx + 1;
+    let mut member_indent: Option<usize> = None;
+    let mut in_triple: Option<&'static str> = None;
+    let mut paren_depth: isize = 0;
+
+    while j < end_idx {
+        let cur = lines[j];
+        let ct = cur.trim();
+        if in_triple.is_some() {
+            py_scan_line_state(cur, &mut in_triple, &mut paren_depth);
+            j += 1;
+            continue;
+        }
+        if ct.is_empty() || ct.starts_with('#') {
+            j += 1;
+            continue;
+        }
+        let ind = cur.len() - cur.trim_start().len();
+        if member_indent.is_none() {
+            member_indent = Some(ind);
+        }
+        let mi = member_indent.unwrap_or(ind);
+        if ind > mi {
+            py_scan_line_state(cur, &mut in_triple, &mut paren_depth);
+            j += 1;
+            continue;
+        }
+        if ct.starts_with('@') {
+            skel_lines.push(cur.to_string());
+            py_scan_line_state(cur, &mut in_triple, &mut paren_depth);
+            j += 1;
+            continue;
+        }
+        if ct.starts_with("class ") {
+            // Find nested class end respecting docstrings and paren depth.
+            let mut n_end = j + 1;
+            let mut nt: Option<&'static str> = None;
+            let mut np: isize = 0;
+            py_scan_line_state(cur, &mut nt, &mut np);
+            while n_end < end_idx {
+                let nc = lines[n_end];
+                let nct = nc.trim();
+                if nt.is_none() && np <= 0 && !nct.is_empty() && !nct.starts_with('#') {
+                    let nind = nc.len() - nc.trim_start().len();
+                    if nind <= ind {
+                        break;
+                    }
+                }
+                py_scan_line_state(nc, &mut nt, &mut np);
+                n_end += 1;
+            }
+            skel_lines.push(cur.to_string());
+            skel_lines.extend(build_python_class_skeleton_lines(lines, j, n_end));
+            j = n_end;
+            continue;
+        }
+        if ct.starts_with("def ") || ct.starts_with("async def ") {
+            let mut sig = String::new();
+            let mut pdepth: isize = 0;
+            let mut d_triple: Option<&'static str> = None;
+            let mut found_colon_byte: Option<usize> = None;
+            let mut scan_line = j;
+            loop {
+                let s = lines[scan_line];
+                let sb = s.as_bytes();
+                let mut k = 0usize;
+                while k < sb.len() {
+                    if !s.is_char_boundary(k) {
+                        k += 1;
+                        continue;
+                    }
+                    if let Some(delim) = d_triple {
+                        if sb[k] == b'\\' && k + 1 < sb.len() {
+                            k += 1 + s[k + 1..].chars().next().map_or(0, char::len_utf8);
+                            continue;
+                        }
+                        if s[k..].starts_with(delim) {
+                            d_triple = None;
+                            k += 3;
+                            continue;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    if sb[k] == b'#' && pdepth == 0 {
+                        break;
+                    }
+                    if s[k..].starts_with("\"\"\"") {
+                        d_triple = Some("\"\"\"");
+                        k += 3;
+                        continue;
+                    }
+                    if s[k..].starts_with("'''") {
+                        d_triple = Some("'''");
+                        k += 3;
+                        continue;
+                    }
+                    if sb[k] == b'"' || sb[k] == b'\'' {
+                        let q = sb[k];
+                        k += 1;
+                        while k < sb.len() {
+                            if sb[k] == b'\\' && k + 1 < sb.len() {
+                                k += 1 + s[k + 1..].chars().next().map_or(0, char::len_utf8);
+                                continue;
+                            }
+                            if sb[k] == q {
+                                k += 1;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        continue;
+                    }
+                    match sb[k] {
+                        b'(' | b'[' | b'{' => pdepth += 1,
+                        b')' | b']' | b'}' => pdepth -= 1,
+                        b':' if pdepth == 0 => {
+                            found_colon_byte = Some(k);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if let Some(cb_idx) = found_colon_byte {
+                    // Cut off any inline single-line body (`def f(self): return 1` -> `def f(self): ...`)
+                    let head = &s[..=cb_idx];
+                    if scan_line == j {
+                        sig.push_str(head);
+                    } else {
+                        sig.push(' ');
+                        sig.push_str(head.trim());
+                    }
+                    break;
+                }
+                if scan_line == j {
+                    sig.push_str(s);
+                } else {
+                    sig.push(' ');
+                    sig.push_str(s.trim());
+                }
+                if scan_line + 1 >= end_idx {
+                    break;
+                }
+                scan_line += 1;
+            }
+            skel_lines.push(format!("{sig} ..."));
+            j = scan_line + 1;
+            continue;
+        }
+        skel_lines.push(cur.to_string());
+        py_scan_line_state(cur, &mut in_triple, &mut paren_depth);
+        j += 1;
+    }
+    skel_lines
+}
+
+fn extract_python_class_signature(src: &str, raw_sym: &str) -> Option<AnchorExtract> {
+    let (qual, name) = parse_qualified_symbol(raw_sym);
+    if qual.is_some() || name.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut matched = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if !is_python_class_header(trimmed, &name) {
+            i += 1;
+            continue;
+        }
+        let base_indent = line.len() - trimmed.len();
+        let mut start_idx = i;
+        while start_idx > 0 {
+            let prev = lines[start_idx - 1].trim();
+            if prev.starts_with('@') {
+                start_idx -= 1;
+                continue;
+            }
+            break;
+        }
+        // Find end of class block respecting triple-quoted strings and paren depth!
+        let mut end_idx = i + 1;
+        let mut in_triple: Option<&'static str> = None;
+        let mut paren_depth: isize = 0;
+        py_scan_line_state(line, &mut in_triple, &mut paren_depth);
+        while end_idx < lines.len() {
+            let cur = lines[end_idx];
+            let ct = cur.trim();
+            if in_triple.is_none() && paren_depth <= 0 && !ct.is_empty() && !ct.starts_with('#') {
+                let ind = cur.len() - cur.trim_start().len();
+                if ind <= base_indent {
+                    break;
+                }
+            }
+            py_scan_line_state(cur, &mut in_triple, &mut paren_depth);
+            end_idx += 1;
+        }
+        let mut skel_lines: Vec<String> = Vec::new();
+        for l in &lines[start_idx..i] {
+            skel_lines.push((*l).to_string());
+        }
+        skel_lines.push(line.to_string());
+        skel_lines.extend(build_python_class_skeleton_lines(&lines, i, end_idx));
+        let full_skel = skel_lines.join("\n");
+        let h = token_fingerprint(&full_skel, Lang::Python);
+        let s_line = (start_idx + 1) as i64;
+        let e_line = end_idx.max(start_idx + 1) as i64;
+        matched.push((h, s_line, e_line, full_skel));
+        i = end_idx;
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    let start_line = matched.iter().map(|m| m.1).min().unwrap_or(1);
+    let end_line = matched.iter().map(|m| m.2).max().unwrap_or(start_line);
+    let combined = matched.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join("|");
+    let raw_joined = matched.iter().map(|m| m.3.as_str()).collect::<Vec<_>>().join("\n\n");
+    let (compact_skel, skeleton_truncated) = compact_skeleton_text(&raw_joined, 1400);
+    Some(AnchorExtract {
+        hash: short_hash(&combined),
+        start_line,
+        end_line,
+        compact_skeleton: Some(compact_skel),
+        skeleton_truncated,
+    })
+}
+
+pub fn extract_symbol_anchor_ext_pub(src: &str, lang: Lang, raw_sym: &str) -> Option<AnchorExtract> {
+    extract_symbol_anchor_ext(src, lang, raw_sym)
+}
+
+fn extract_symbol_anchor_ext(src: &str, lang: Lang, raw_sym: &str) -> Option<AnchorExtract> {
+    let masked = if lang.is_code_block_lang() {
+        Some(mask_non_code(src, lang))
+    } else {
+        None
+    };
+    extract_symbol_anchor_with_masked(src, masked.as_deref(), lang, raw_sym, None, None)
+}
+
+fn extract_symbol_anchor_with_masked(
+    src: &str,
+    masked: Option<&[u8]>,
+    lang: Lang,
+    raw_sym: &str,
+    java_types_opt: Option<&[JavaTypeSpan]>,
+    rust_impls_opt: Option<&[(String, usize, usize)]>,
+) -> Option<AnchorExtract> {
+    match lang {
+        Lang::Java => {
+            let owned;
+            let m = match masked {
+                Some(v) => v,
+                None => {
+                    owned = mask_non_code(src, Lang::Java);
+                    &owned
+                }
+            };
+            extract_java_symbol_ext(src, m, java_types_opt, raw_sym)
+        }
+        Lang::Rust => {
+            let owned;
+            let m = match masked {
+                Some(v) => v,
+                None => {
+                    owned = mask_non_code(src, Lang::Rust);
+                    &owned
+                }
+            };
+            extract_rust_symbol_ext(src, m, rust_impls_opt, raw_sym)
+        }
+        Lang::JsTs => {
+            let owned;
+            let m = match masked {
+                Some(v) => v,
+                None => {
+                    owned = mask_non_code(src, Lang::JsTs);
+                    &owned
+                }
+            };
+            extract_jsts_symbol_ext(src, m, raw_sym)
+        }
+        Lang::Vue => extract_vue_symbol_ext(src, raw_sym),
+        Lang::Python => extract_python_symbol_ext(src, raw_sym),
+        Lang::Properties => extract_properties_key(src, raw_sym).map(|(h, l)| AnchorExtract {
+            hash: h,
+            start_line: l,
+            end_line: l,
+            compact_skeleton: None,
+            skeleton_truncated: false,
+        }),
+        Lang::Toml => extract_toml_key(src, raw_sym).map(|(h, l)| AnchorExtract {
+            hash: h,
+            start_line: l,
+            end_line: l,
+            compact_skeleton: None,
+            skeleton_truncated: false,
+        }),
+        Lang::Json => extract_json_key(src, raw_sym).map(|(h, l)| AnchorExtract {
+            hash: h,
+            start_line: l,
+            end_line: l,
+            compact_skeleton: None,
+            skeleton_truncated: false,
+        }),
+        Lang::Yaml => extract_yaml_key(src, raw_sym).map(|(h, l)| AnchorExtract {
+            hash: h,
+            start_line: l,
+            end_line: l,
+            compact_skeleton: None,
+            skeleton_truncated: false,
+        }),
+        _ => None,
+    }
+}
+
+fn extract_java_symbol_ext(
+    src: &str,
+    masked: &[u8],
+    java_types_opt: Option<&[JavaTypeSpan]>,
+    raw_sym: &str,
+) -> Option<AnchorExtract> {
+    let (qual, name) = parse_qualified_symbol(raw_sym);
+    if name.is_empty() {
+        return None;
+    }
+    let owned_types;
+    let types = match java_types_opt {
+        Some(t) => t,
+        None => {
+            owned_types = find_java_enclosing_types(masked);
+            &owned_types
+        }
+    };
+
+    // Direct type match (`MyClass` OR `Outer.Inner`!)
+    {
         let mut type_blocks = Vec::new();
-        for (tname, open_brace, end) in &types {
-            if tname == &name {
-                // Find declaration start before open_brace
-                let decl_start = src[..*open_brace].rfind('\n').map(|p| p + 1).unwrap_or(0);
-                let start = extend_start_with_annotations(src, &masked, decl_start, b'@');
-                let line = byte_to_line(src, start);
-                type_blocks.push((token_fingerprint(&src[start..*end], Lang::Java), line));
+        for t in types {
+            if java_type_matches(types, t, qual.as_deref(), &name) {
+                let decl_start = src[..t.open_brace].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let start = extend_start_with_annotations(src, masked, decl_start, b'@');
+                let s_line = byte_to_line(src, start);
+                let e_line = byte_to_line(src, t.end.saturating_sub(1));
+                type_blocks.push((token_fingerprint(&src[start..t.end], Lang::Java), s_line, e_line));
             }
         }
         if !type_blocks.is_empty() {
             type_blocks.sort_by(|a, b| a.0.cmp(&b.0));
             let line = type_blocks.iter().map(|b| b.1).min().unwrap_or(1);
+            let end_line = type_blocks.iter().map(|b| b.2).max().unwrap_or(line);
             let combined = type_blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-            return Some((short_hash(&combined), line));
+            return Some(AnchorExtract {
+                hash: short_hash(&combined),
+                start_line: line,
+                end_line,
+                compact_skeleton: None,
+                skeleton_truncated: false,
+            });
         }
     }
 
@@ -1033,9 +1924,9 @@ fn extract_java_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
     let mut allowed_ranges: Vec<(usize, usize)> = Vec::new();
     if let Some(ref q) = qual {
         let target_type = q.rsplit('.').next().unwrap_or(q);
-        for (tname, open_brace, end) in &types {
-            if tname == target_type {
-                allowed_ranges.push((*open_brace, *end));
+        for t in types {
+            if t.name == target_type {
+                allowed_ranges.push((t.open_brace, t.end));
             }
         }
         if allowed_ranges.is_empty() {
@@ -1047,23 +1938,23 @@ fn extract_java_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
         if allowed_ranges.is_empty() {
             return true;
         }
-        // Pick innermost enclosing type when checking qualifier
         let innermost = types
             .iter()
-            .filter(|(_, s, e)| pos > *s && pos < *e)
-            .min_by_key(|(_, s, e)| e - s);
-        if let Some((_, is, ie)) = innermost {
-            return allowed_ranges.iter().any(|(as_, ae)| *as_ == *is && *ae == *ie);
+            .filter(|t| pos > t.open_brace && pos < t.end)
+            .min_by_key(|t| t.end - t.open_brace);
+        if let Some(it) = innermost {
+            return allowed_ranges
+                .iter()
+                .any(|(as_, ae)| *as_ == it.open_brace && *ae == it.end);
         }
         allowed_ranges.iter().any(|(s, e)| pos > *s && pos < *e)
     };
 
-    let mut blocks: Vec<(String, i64)> = Vec::new();
-    for pos in contains_word_in_masked(&masked, &name) {
+    let mut blocks: Vec<(String, i64, i64)> = Vec::new();
+    for pos in contains_word_in_masked(masked, &name) {
         if !is_in_allowed(pos) {
             continue;
         }
-        // Exclude call sites like `obj.foo(` or `new foo(`
         let mut prev = pos;
         while prev > 0 && masked[prev - 1].is_ascii_whitespace() {
             prev -= 1;
@@ -1084,7 +1975,6 @@ fn extract_java_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
         ) {
             continue;
         }
-        // Must be followed by balanced `(...)` then optional throws/annotations then `{` or `;`
         let mut j = pos + name.len();
         while j < masked.len() && masked[j].is_ascii_whitespace() {
             j += 1;
@@ -1109,7 +1999,6 @@ fn extract_java_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
         if pdepth != 0 {
             continue;
         }
-        // Scan past optional `throws ...` to `{` or `;`
         let mut body_start = k;
         while body_start < masked.len() && masked[body_start] != b'{' && masked[body_start] != b';' {
             body_start += 1;
@@ -1118,33 +2007,38 @@ fn extract_java_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
             continue;
         }
         let end = if masked[body_start] == b'{' {
-            let Some(e) = find_matching_brace(&masked, body_start) else {
+            let Some(e) = find_matching_brace(masked, body_start) else {
                 continue;
             };
             e
         } else {
-            // Check it's actually a method declaration (not a call ending with `;`)
-            // Call sites have no preceding return type/modifier on the declaration line.
             if prev_word_start.is_empty() && (prev == 0 || masked[prev - 1] != b'>') {
                 continue;
             }
             body_start + 1
         };
 
-        let decl_line_start = find_decl_start(src, &masked, pos);
-        let start = extend_start_with_annotations(src, &masked, decl_line_start, b'@');
+        let decl_line_start = find_decl_start(src, masked, pos);
+        let start = extend_start_with_annotations(src, masked, decl_line_start, b'@');
         let line = byte_to_line(src, start);
-        blocks.push((token_fingerprint(&src[start..end], Lang::Java), line));
+        let e_line = byte_to_line(src, end.saturating_sub(1));
+        blocks.push((token_fingerprint(&src[start..end], Lang::Java), line, e_line));
     }
 
     if blocks.is_empty() {
         return None;
     }
-    // Sort overload block hashes deterministically so reordering overloads keeps hash identical!
     blocks.sort_by(|a, b| a.0.cmp(&b.0));
     let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
+    let max_end = blocks.iter().map(|b| b.2).max().unwrap_or(min_line);
     let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-    Some((short_hash(&combined), min_line))
+    Some(AnchorExtract {
+        hash: short_hash(&combined),
+        start_line: min_line,
+        end_line: max_end,
+        compact_skeleton: None,
+        skeleton_truncated: false,
+    })
 }
 
 fn find_rust_impl_blocks(masked: &[u8]) -> Vec<(String, usize, usize)> {
@@ -1201,14 +2095,25 @@ fn find_rust_impl_blocks(masked: &[u8]) -> Vec<(String, usize, usize)> {
     out
 }
 
-fn extract_rust_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
-    let masked = mask_non_code(src, Lang::Rust);
+fn extract_rust_symbol_ext(
+    src: &str,
+    masked: &[u8],
+    rust_impls_opt: Option<&[(String, usize, usize)]>,
+    raw_sym: &str,
+) -> Option<AnchorExtract> {
     let (qual, name) = parse_qualified_symbol(raw_sym);
     if name.is_empty() {
         return None;
     }
 
-    let impls = find_rust_impl_blocks(&masked);
+    let owned_impls;
+    let impls = match rust_impls_opt {
+        Some(v) => v,
+        None => {
+            owned_impls = find_rust_impl_blocks(masked);
+            &owned_impls
+        }
+    };
     let allowed_ranges: Vec<(usize, usize)> = if let Some(ref q) = qual {
         let target_type = q.rsplit("::").next().unwrap_or(q);
         let ranges: Vec<(usize, usize)> = impls
@@ -1224,10 +2129,10 @@ fn extract_rust_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
         Vec::new()
     };
 
-    let mut blocks: Vec<(String, i64)> = Vec::new();
+    let mut blocks: Vec<(String, i64, i64)> = Vec::new();
     let keywords = ["fn", "struct", "enum", "trait", "type", "const", "static", "mod", "macro_rules"];
     for kw in keywords {
-        for pos in contains_word_in_masked(&masked, kw) {
+        for pos in contains_word_in_masked(masked, kw) {
             if !allowed_ranges.is_empty() && !allowed_ranges.iter().any(|(s, e)| pos > *s && pos < *e)
             {
                 continue;
@@ -1243,7 +2148,6 @@ fn extract_rust_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
             if &masked[nstart..j] != name.as_bytes() {
                 continue;
             }
-            // Scan forward to `{` or `;`
             let mut k = j;
             while k < masked.len() && masked[k] != b'{' && masked[k] != b';' {
                 k += 1;
@@ -1252,17 +2156,18 @@ fn extract_rust_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
                 continue;
             }
             let end = if masked[k] == b'{' {
-                let Some(e) = find_matching_brace(&masked, k) else {
+                let Some(e) = find_matching_brace(masked, k) else {
                     continue;
                 };
                 e
             } else {
                 k + 1
             };
-            let decl_line_start = find_decl_start(src, &masked, pos);
-            let start = extend_start_with_annotations(src, &masked, decl_line_start, b'#');
+            let decl_line_start = find_decl_start(src, masked, pos);
+            let start = extend_start_with_annotations(src, masked, decl_line_start, b'#');
             let line = byte_to_line(src, start);
-            blocks.push((token_fingerprint(&src[start..end], Lang::Rust), line));
+            let e_line = byte_to_line(src, end.saturating_sub(1));
+            blocks.push((token_fingerprint(&src[start..end], Lang::Rust), line, e_line));
         }
     }
 
@@ -1271,18 +2176,24 @@ fn extract_rust_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
     }
     blocks.sort_by(|a, b| a.0.cmp(&b.0));
     let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
+    let max_end = blocks.iter().map(|b| b.2).max().unwrap_or(min_line);
     let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-    Some((short_hash(&combined), min_line))
+    Some(AnchorExtract {
+        hash: short_hash(&combined),
+        start_line: min_line,
+        end_line: max_end,
+        compact_skeleton: None,
+        skeleton_truncated: false,
+    })
 }
 
-fn extract_jsts_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
-    let masked = mask_non_code(src, Lang::JsTs);
+fn extract_jsts_symbol_ext(src: &str, masked: &[u8], raw_sym: &str) -> Option<AnchorExtract> {
     let (_qual, name) = parse_qualified_symbol(raw_sym);
     if name.is_empty() {
         return None;
     }
-    let mut blocks: Vec<(String, i64)> = Vec::new();
-    for pos in contains_word_in_masked(&masked, &name) {
+    let mut blocks: Vec<(String, i64, i64)> = Vec::new();
+    for pos in contains_word_in_masked(masked, &name) {
         let mut prev = pos;
         while prev > 0 && masked[prev - 1].is_ascii_whitespace() {
             prev -= 1;
@@ -1299,16 +2210,21 @@ fn extract_jsts_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
             j += 1;
         }
 
-        // Case 1: function / class / interface / type declaration
+    // Case 1: function / class / interface / type declaration (allow multi-line class/interface headers!)
         if matches!(prev_word, b"function" | b"class" | b"interface" | b"type") {
             let mut k = j;
-            while k < masked.len() && masked[k] != b'{' && masked[k] != b';' && masked[k] != b'\n' {
-                k += 1;
+            if matches!(prev_word, b"class" | b"interface") {
+                while k < masked.len() && masked[k] != b'{' && masked[k] != b';' {
+                    k += 1;
+                }
+            } else {
+                while k < masked.len() && masked[k] != b'{' && masked[k] != b';' && masked[k] != b'\n' {
+                    k += 1;
+                }
             }
             let end = if k < masked.len() && masked[k] == b'{' {
-                find_matching_brace(&masked, k)?
+                find_matching_brace(masked, k)?
             } else {
-                // type alias ending at `;` or newline
                 let mut e = k;
                 while e < masked.len() && masked[e] != b';' && masked[e] != b'\n' {
                     e += 1;
@@ -1319,6 +2235,7 @@ fn extract_jsts_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
             blocks.push((
                 token_fingerprint(&src[decl_start..end], Lang::JsTs),
                 byte_to_line(src, decl_start),
+                byte_to_line(src, end.saturating_sub(1)),
             ));
             continue;
         }
@@ -1336,9 +2253,8 @@ fn extract_jsts_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
                     a += 1;
                 }
                 let end = if a < masked.len() && masked[a] == b'{' {
-                    find_matching_brace(&masked, a)?
+                    find_matching_brace(masked, a)?
                 } else {
-                    // Single-expression arrow: stop at `;` or newline (ASI)
                     let mut e = a;
                     while e < masked.len() && masked[e] != b';' && masked[e] != b'\n' {
                         e += 1;
@@ -1349,19 +2265,20 @@ fn extract_jsts_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
                 blocks.push((
                     token_fingerprint(&src[decl_start..end], Lang::JsTs),
                     byte_to_line(src, decl_start),
+                    byte_to_line(src, end.saturating_sub(1)),
                 ));
                 continue;
             }
-            // Fallback for `const foo = function(...) { ... }`
             while k < masked.len() && masked[k] != b'{' && masked[k] != b'\n' {
                 k += 1;
             }
             if k < masked.len() && masked[k] == b'{' {
-                if let Some(end) = find_matching_brace(&masked, k) {
+                if let Some(end) = find_matching_brace(masked, k) {
                     let decl_start = src[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
                     blocks.push((
                         token_fingerprint(&src[decl_start..end], Lang::JsTs),
                         byte_to_line(src, decl_start),
+                        byte_to_line(src, end.saturating_sub(1)),
                     ));
                     continue;
                 }
@@ -1388,11 +2305,12 @@ fn extract_jsts_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
                 k += 1;
             }
             if k < masked.len() && masked[k] == b'{' {
-                if let Some(end) = find_matching_brace(&masked, k) {
+                if let Some(end) = find_matching_brace(masked, k) {
                     let decl_start = src[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
                     blocks.push((
                         token_fingerprint(&src[decl_start..end], Lang::JsTs),
                         byte_to_line(src, decl_start),
+                        byte_to_line(src, end.saturating_sub(1)),
                     ));
                 }
             }
@@ -1404,8 +2322,15 @@ fn extract_jsts_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
     }
     blocks.sort_by(|a, b| a.0.cmp(&b.0));
     let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
+    let max_end = blocks.iter().map(|b| b.2).max().unwrap_or(min_line);
     let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-    Some((short_hash(&combined), min_line))
+    Some(AnchorExtract {
+        hash: short_hash(&combined),
+        start_line: min_line,
+        end_line: max_end,
+        compact_skeleton: None,
+        skeleton_truncated: false,
+    })
 }
 
 /// Extract `<script...>` block contents from a Vue SFC (skipping HTML comments).
@@ -1431,12 +2356,13 @@ fn extract_vue_scripts(src: &str) -> Vec<(String, i64)> {
     blocks
 }
 
-fn extract_vue_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
+fn extract_vue_symbol_ext(src: &str, raw_sym: &str) -> Option<AnchorExtract> {
     let scripts = extract_vue_scripts(src);
     let mut found = Vec::new();
     for (script_body, line_off) in scripts {
-        if let Some((h, line)) = extract_jsts_symbol(&script_body, raw_sym) {
-            found.push((h, line + line_off));
+        let sm = mask_non_code(&script_body, Lang::JsTs);
+        if let Some(ex) = extract_jsts_symbol_ext(&script_body, &sm, raw_sym) {
+            found.push((ex.hash, ex.start_line + line_off, ex.end_line + line_off));
         }
     }
     if found.is_empty() {
@@ -1444,11 +2370,18 @@ fn extract_vue_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let line = found.iter().map(|x| x.1).min().unwrap_or(1);
+    let end_line = found.iter().map(|x| x.2).max().unwrap_or(line);
     let combined = found.into_iter().map(|x| x.0).collect::<Vec<_>>().join("|");
-    Some((short_hash(&combined), line))
+    Some(AnchorExtract {
+        hash: short_hash(&combined),
+        start_line: line,
+        end_line,
+        compact_skeleton: None,
+        skeleton_truncated: false,
+    })
 }
 
-fn extract_python_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
+fn extract_python_symbol_ext(src: &str, raw_sym: &str) -> Option<AnchorExtract> {
     let (_qual, name) = parse_qualified_symbol(raw_sym);
     if name.is_empty() {
         return None;
@@ -1570,7 +2503,9 @@ fn extract_python_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
             j += 1;
         }
         let block = lines[start_line..j].join("\n");
-        blocks.push((token_fingerprint(&block, Lang::Python), (start_line + 1) as i64));
+        let s_line = (start_line + 1) as i64;
+        let e_line = j.max(start_line + 1) as i64;
+        blocks.push((token_fingerprint(&block, Lang::Python), s_line, e_line));
         i = j;
     }
     if blocks.is_empty() {
@@ -1578,8 +2513,15 @@ fn extract_python_symbol(src: &str, raw_sym: &str) -> Option<(String, i64)> {
     }
     blocks.sort_by(|a, b| a.0.cmp(&b.0));
     let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
+    let max_end = blocks.iter().map(|b| b.2).max().unwrap_or(min_line);
     let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-    Some((short_hash(&combined), min_line))
+    Some(AnchorExtract {
+        hash: short_hash(&combined),
+        start_line: min_line,
+        end_line: max_end,
+        compact_skeleton: None,
+        skeleton_truncated: false,
+    })
 }
 
 fn extract_properties_key(src: &str, key: &str) -> Option<(String, i64)> {
@@ -1705,8 +2647,27 @@ pub fn file_stripped_hash(src: &str, lang: Lang) -> String {
     token_fingerprint(src, lang)
 }
 
+/// Return `COARSE_CLASS_ANCHOR:{sym}` warnings when a `gotcha`/`decision` memory binds
+/// only coarse `TypeSignature` anchors without any method-level `SymbolBlock` or `ConfigKey`.
+pub fn coarse_class_anchor_warnings(anchors: &[MemoryAnchorRecord]) -> Vec<String> {
+    let has_fine = anchors
+        .iter()
+        .any(|a| matches!(a.anchor_kind, AnchorKind::SymbolBlock | AnchorKind::ConfigKey));
+    if has_fine {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for a in anchors {
+        if a.anchor_kind == AnchorKind::TypeSignature && seen.insert(a.symbol_name.clone()) {
+            out.push(format!("COARSE_CLASS_ANCHOR:{}", a.symbol_name));
+        }
+    }
+    out
+}
+
 /// Build M paths × N symbols cross-bound `MemoryAnchorRecord`s for a memory.
-/// When `symbols` is non-empty and at least one `SymbolBlock` or `ConfigKey` binds,
+/// When `symbols` is non-empty and at least one precise symbol anchor binds,
 /// auxiliary files that do not define any declared symbol bind `AnchorKind::PathExists`
 /// instead of noisy `FileStripped`. Pure symbol-less memories preserve `FileStripped`.
 pub fn build_memory_anchors(
@@ -1714,6 +2675,17 @@ pub fn build_memory_anchors(
     root_path: &str,
     paths: &[String],
     symbols: &[String],
+) -> BuiltAnchors {
+    let mut cache = AnchorScanCache::new();
+    build_memory_anchors_cached(memory_id, root_path, paths, symbols, &mut cache)
+}
+
+pub fn build_memory_anchors_cached(
+    memory_id: &str,
+    root_path: &str,
+    paths: &[String],
+    symbols: &[String],
+    cache: &mut AnchorScanCache,
 ) -> BuiltAnchors {
     let now = now_ts();
     if root_path.is_empty() || paths.is_empty() {
@@ -1728,7 +2700,7 @@ pub fn build_memory_anchors(
     let root = Path::new(root_path);
     let mut anchors = Vec::new();
     let mut missing_paths = Vec::new();
-    let mut unmatched_files: Vec<(String, String, Lang)> = Vec::new();
+    let mut unmatched_files: Vec<(String, Arc<str>, Lang)> = Vec::new();
     let mut matched_symbols: HashSet<String> = HashSet::new();
     let mut warnings = Vec::new();
     let mut unique_paths: BTreeSet<String> = BTreeSet::new();
@@ -1740,14 +2712,10 @@ pub fn build_memory_anchors(
     }
 
     for rel in unique_paths.into_iter().take(24) {
-        if let Some(norm) = crate::git_ctx::normalize_rel_path(&rel, None) {
-            if let Ok(raw_meta) = std::fs::symlink_metadata(root.join(&norm)) {
-                if raw_meta.file_type().is_symlink() {
-                    missing_paths.push(rel.clone());
-                    warnings.push(format!("ANCHOR_SYMLINK_REJECTED:{rel}"));
-                    continue;
-                }
-            }
+        if path_has_symlink_component(root, &rel) {
+            missing_paths.push(rel.clone());
+            warnings.push(format!("ANCHOR_SYMLINK_REJECTED:{rel}"));
+            continue;
         }
         let Some(full) = resolve_contained_path(root, &rel) else {
             missing_paths.push(rel.clone());
@@ -1773,6 +2741,7 @@ pub fn build_memory_anchors(
                 anchor_kind: AnchorKind::DirListing,
                 block_hash: dir_listing_hash(&full),
                 line_hint: 0,
+                end_line: 0,
                 updated_at: now,
             });
             continue;
@@ -1781,8 +2750,11 @@ pub fn build_memory_anchors(
             missing_paths.push(rel.clone());
             continue;
         }
-        let src = match read_file_safe_utf8(root, &rel) {
-            Ok(s) => s,
+        let cs_res = cache
+            .load_file(root, &rel)
+            .map(|cs| (Arc::clone(&cs.src), cs.lang));
+        let (src, lang) = match cs_res {
+            Ok(pair) => pair,
             Err(reason) => {
                 if matches!(reason.as_str(), "missing" | "outside_or_escape" | "symlink_rejected") {
                     missing_paths.push(rel.clone());
@@ -1791,11 +2763,63 @@ pub fn build_memory_anchors(
                 continue;
             }
         };
-        let lang = Lang::from_path(&rel);
         let mut file_matched_any_sym = false;
         if (lang.is_code_block_lang() || lang.is_config_lang()) && !symbols.is_empty() {
+            let key = AnchorScanCache::cache_key(root, &rel);
+            let cs_ref = cache.files.get(&key).and_then(|r| r.as_ref().ok()).expect("loaded above");
+            let was_unmasked = lang.is_code_block_lang() && cs_ref.masked.get().is_none();
+            let masked_opt = if lang.is_code_block_lang() {
+                Some(cs_ref.masked())
+            } else {
+                None
+            };
+            let java_types_opt = if lang == Lang::Java {
+                Some(cs_ref.java_types())
+            } else {
+                None
+            };
+            let rust_impls_opt = if lang == Lang::Rust {
+                Some(cs_ref.rust_impls())
+            } else {
+                None
+            };
+            if was_unmasked {
+                cache.mask_ops += 1;
+            }
             for sym in symbols {
-                if let Some((hash, line)) = extract_symbol_anchor(&src, lang, sym) {
+                // Prefer `TypeSignature` for Java/TS/JS/Vue/Python classes & interfaces.
+                if let Some(masked) = masked_opt {
+                    if let Some(ex) = extract_type_signature_with_masked(
+                        &src,
+                        masked,
+                        lang,
+                        sym,
+                        java_types_opt,
+                    ) {
+                        file_matched_any_sym = true;
+                        matched_symbols.insert(sym.clone());
+                        anchors.push(MemoryAnchorRecord {
+                            anchor_id: 0,
+                            memory_id: memory_id.to_string(),
+                            rel_path: rel.clone(),
+                            symbol_name: sym.clone(),
+                            anchor_kind: AnchorKind::TypeSignature,
+                            block_hash: ex.hash,
+                            line_hint: ex.start_line,
+                            end_line: ex.end_line,
+                            updated_at: now,
+                        });
+                        continue;
+                    }
+                }
+                if let Some(ex) = extract_symbol_anchor_with_masked(
+                    &src,
+                    masked_opt,
+                    lang,
+                    sym,
+                    java_types_opt,
+                    rust_impls_opt,
+                ) {
                     file_matched_any_sym = true;
                     matched_symbols.insert(sym.clone());
                     let ak = if lang.is_config_lang() {
@@ -1809,8 +2833,9 @@ pub fn build_memory_anchors(
                         rel_path: rel.clone(),
                         symbol_name: sym.clone(),
                         anchor_kind: ak,
-                        block_hash: hash,
-                        line_hint: line,
+                        block_hash: ex.hash,
+                        line_hint: ex.start_line,
+                        end_line: ex.end_line,
                         updated_at: now,
                     });
                 }
@@ -1822,11 +2847,10 @@ pub fn build_memory_anchors(
     }
 
     let has_precise_symbol_anchor = !symbols.is_empty()
-        && anchors
-            .iter()
-            .any(|a| matches!(a.anchor_kind, AnchorKind::SymbolBlock | AnchorKind::ConfigKey));
+        && anchors.iter().any(|a| a.anchor_kind.is_precise_symbol());
 
     for (rel, src, lang) in unmatched_files {
+        let line_count = src.lines().count().max(1) as i64;
         if has_precise_symbol_anchor {
             anchors.push(MemoryAnchorRecord {
                 anchor_id: 0,
@@ -1836,6 +2860,7 @@ pub fn build_memory_anchors(
                 anchor_kind: AnchorKind::PathExists,
                 block_hash: "exists".to_string(),
                 line_hint: 1,
+                end_line: 1,
                 updated_at: now,
             });
         } else {
@@ -1847,6 +2872,7 @@ pub fn build_memory_anchors(
                 anchor_kind: AnchorKind::FileStripped,
                 block_hash: file_stripped_hash(&src, lang),
                 line_hint: 1,
+                end_line: line_count,
                 updated_at: now,
             });
         }
@@ -1871,11 +2897,21 @@ pub fn build_memory_anchors(
 /// Live verify existing `MemoryAnchorRecord`s against disk (zero git subprocesses!).
 /// Priority: `PathMissing > SymbolMissing > SymbolModified > FileModified > Ok`.
 pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) -> AnchorVerifyReport {
+    let mut cache = AnchorScanCache::new();
+    verify_memory_anchors_cached(root_path, anchors, &mut cache)
+}
+
+pub fn verify_memory_anchors_cached(
+    root_path: &str,
+    anchors: &[MemoryAnchorRecord],
+    cache: &mut AnchorScanCache,
+) -> AnchorVerifyReport {
     let mut missing_paths = Vec::new();
     let mut missing_symbols = Vec::new();
     let mut modified_symbols = Vec::new();
     let mut modified_files = Vec::new();
     let mut modified_entries = Vec::new();
+    let mut shifted_spans = Vec::new();
     let mut details = Vec::new();
 
     if root_path.is_empty() || anchors.is_empty() {
@@ -1887,11 +2923,19 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
             modified_symbols,
             modified_files,
             modified_entries,
+            shifted_spans,
         };
     }
 
     let root = Path::new(root_path);
     for a in anchors {
+        if path_has_symlink_component(root, &a.rel_path) {
+            if !missing_paths.contains(&a.rel_path) {
+                missing_paths.push(a.rel_path.clone());
+            }
+            details.push(format!("symlink_rejected:{}", a.rel_path));
+            continue;
+        }
         let Some(full) = resolve_contained_path(root, &a.rel_path) else {
             if !missing_paths.contains(&a.rel_path) {
                 missing_paths.push(a.rel_path.clone());
@@ -1939,19 +2983,23 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
                             stored_hash: a.block_hash.clone(),
                             live_hash: cur_hash,
                             live_line: 0,
+                            end_line: 0,
+                            compact_skeleton: None,
+                            skeleton_truncated: false,
                         });
                         details.push(format!("dir_modified:{}", a.rel_path));
                     }
                 }
             }
             AnchorKind::FileStripped => {
-                let Ok(src) = read_file_safe_utf8(root, &a.rel_path) else {
+                let Ok(src) = cache.read_source(root, &a.rel_path) else {
                     modified_files.push(a.rel_path.clone());
                     continue;
                 };
                 let lang = Lang::from_path(&a.rel_path);
                 let cur_hash = file_stripped_hash(&src, lang);
                 if cur_hash != a.block_hash {
+                    let line_count = src.lines().count().max(1) as i64;
                     modified_files.push(a.rel_path.clone());
                     modified_entries.push(ModifiedAnchorInfo {
                         rel_path: a.rel_path.clone(),
@@ -1960,33 +3008,119 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
                         stored_hash: a.block_hash.clone(),
                         live_hash: cur_hash,
                         live_line: 1,
+                        end_line: line_count,
+                        compact_skeleton: None,
+                        skeleton_truncated: false,
                     });
                     details.push(format!("file_modified:{}", a.rel_path));
                 }
             }
-            AnchorKind::SymbolBlock | AnchorKind::ConfigKey => {
-                let Ok(src) = read_file_safe_utf8(root, &a.rel_path) else {
+            AnchorKind::TypeSignature => {
+                if cache.load_file(root, &a.rel_path).is_err() {
                     modified_files.push(a.rel_path.clone());
                     continue;
+                }
+                let key = AnchorScanCache::cache_key(root, &a.rel_path);
+                let cs_ref = cache.files.get(&key).and_then(|r| r.as_ref().ok()).expect("loaded above");
+                let lang = cs_ref.lang;
+                let was_unmasked = cs_ref.masked.get().is_none();
+                let masked = cs_ref.masked();
+                let java_types_opt = if lang == Lang::Java {
+                    Some(cs_ref.java_types())
+                } else {
+                    None
                 };
-                let lang = Lang::from_path(&a.rel_path);
-                match extract_symbol_anchor(&src, lang, &a.symbol_name) {
+                if was_unmasked {
+                    cache.mask_ops += 1;
+                }
+                match extract_type_signature_with_masked(
+                    &cs_ref.src,
+                    masked,
+                    lang,
+                    &a.symbol_name,
+                    java_types_opt,
+                ) {
                     None => {
                         missing_symbols.push(format!("{}:{}", a.rel_path, a.symbol_name));
                         details.push(format!("symbol_missing:{}:{}", a.rel_path, a.symbol_name));
                     }
-                    Some((cur_hash, live_line)) => {
-                        if cur_hash != a.block_hash {
+                    Some(ex) => {
+                        if ex.hash != a.block_hash {
+                            modified_symbols.push(format!("{}:{}", a.rel_path, a.symbol_name));
+                            modified_entries.push(ModifiedAnchorInfo {
+                                rel_path: a.rel_path.clone(),
+                                symbol_name: a.symbol_name.clone(),
+                                anchor_kind: AnchorKind::TypeSignature,
+                                stored_hash: a.block_hash.clone(),
+                                live_hash: ex.hash,
+                                live_line: ex.start_line,
+                                end_line: ex.end_line,
+                                compact_skeleton: ex.compact_skeleton,
+                                skeleton_truncated: ex.skeleton_truncated,
+                            });
+                            details.push(format!("symbol_modified:{}:{}", a.rel_path, a.symbol_name));
+                        } else if a.anchor_id > 0
+                            && (ex.start_line != a.line_hint || ex.end_line != a.end_line)
+                        {
+                            shifted_spans.push((a.anchor_id, ex.start_line, ex.end_line));
+                        }
+                    }
+                }
+            }
+            AnchorKind::SymbolBlock | AnchorKind::ConfigKey => {
+                if cache.load_file(root, &a.rel_path).is_err() {
+                    modified_files.push(a.rel_path.clone());
+                    continue;
+                }
+                let key = AnchorScanCache::cache_key(root, &a.rel_path);
+                let cs_ref = cache.files.get(&key).and_then(|r| r.as_ref().ok()).expect("loaded above");
+                let lang = cs_ref.lang;
+                let masked_opt = if lang.is_code_block_lang() {
+                    Some(cs_ref.masked())
+                } else {
+                    None
+                };
+                let java_types_opt = if lang == Lang::Java {
+                    Some(cs_ref.java_types())
+                } else {
+                    None
+                };
+                let rust_impls_opt = if lang == Lang::Rust {
+                    Some(cs_ref.rust_impls())
+                } else {
+                    None
+                };
+                match extract_symbol_anchor_with_masked(
+                    &cs_ref.src,
+                    masked_opt,
+                    lang,
+                    &a.symbol_name,
+                    java_types_opt,
+                    rust_impls_opt,
+                ) {
+                    None => {
+                        missing_symbols.push(format!("{}:{}", a.rel_path, a.symbol_name));
+                        details.push(format!("symbol_missing:{}:{}", a.rel_path, a.symbol_name));
+                    }
+                    Some(ex) => {
+                        if ex.hash != a.block_hash {
                             modified_symbols.push(format!("{}:{}", a.rel_path, a.symbol_name));
                             modified_entries.push(ModifiedAnchorInfo {
                                 rel_path: a.rel_path.clone(),
                                 symbol_name: a.symbol_name.clone(),
                                 anchor_kind: a.anchor_kind,
                                 stored_hash: a.block_hash.clone(),
-                                live_hash: cur_hash,
-                                live_line,
+                                live_hash: ex.hash,
+                                live_line: ex.start_line,
+                                end_line: ex.end_line,
+                                compact_skeleton: ex.compact_skeleton,
+                                skeleton_truncated: ex.skeleton_truncated,
                             });
                             details.push(format!("symbol_modified:{}:{}", a.rel_path, a.symbol_name));
+                        } else if a.anchor_id > 0
+                            && (ex.start_line != a.line_hint || ex.end_line != a.end_line)
+                        {
+                            shifted_spans.push((a.anchor_id, ex.start_line, ex.end_line));
                         }
                     }
                 }
@@ -2014,5 +3148,6 @@ pub fn verify_memory_anchors(root_path: &str, anchors: &[MemoryAnchorRecord]) ->
         modified_symbols,
         modified_files,
         modified_entries,
+        shifted_spans,
     }
 }

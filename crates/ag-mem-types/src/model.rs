@@ -157,6 +157,7 @@ impl FromStr for DriftStatus {
 #[serde(rename_all = "snake_case")]
 pub enum AnchorKind {
     SymbolBlock,
+    TypeSignature,
     ConfigKey,
     FileStripped,
     DirListing,
@@ -167,11 +168,20 @@ impl AnchorKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::SymbolBlock => "symbol_block",
+            Self::TypeSignature => "type_signature",
             Self::ConfigKey => "config_key",
             Self::FileStripped => "file_stripped",
             Self::DirListing => "dir_listing",
             Self::PathExists => "path_exists",
         }
+    }
+
+    /// True for structural/symbol-level anchors (`symbol_block`, `type_signature`, `config_key`).
+    pub fn is_precise_symbol(&self) -> bool {
+        matches!(
+            self,
+            Self::SymbolBlock | Self::TypeSignature | Self::ConfigKey
+        )
     }
 }
 
@@ -180,6 +190,7 @@ impl FromStr for AnchorKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "symbol_block" => Ok(Self::SymbolBlock),
+            "type_signature" => Ok(Self::TypeSignature),
             "config_key" => Ok(Self::ConfigKey),
             "file_stripped" => Ok(Self::FileStripped),
             "dir_listing" => Ok(Self::DirListing),
@@ -198,6 +209,8 @@ pub struct MemoryAnchorRecord {
     pub anchor_kind: AnchorKind,
     pub block_hash: String,
     pub line_hint: i64,
+    #[serde(default)]
+    pub end_line: i64,
     pub updated_at: i64,
 }
 
@@ -514,9 +527,23 @@ pub struct GcLeaseRecord {
     pub event_ids: Vec<i64>,
     #[serde(default)]
     pub dispatch_run_id: String,
+    #[serde(default)]
+    pub batch_index: i64,
+    #[serde(default)]
+    pub pre_gov_digest: String,
+    #[serde(default = "default_empty_json_obj")]
+    pub evidence_ledger_json: String,
+    #[serde(default)]
+    pub committed_at: i64,
+    #[serde(default)]
+    pub read_slices_count: i64,
     pub status: String,
     pub created_at: i64,
     pub expires_at: i64,
+}
+
+fn default_empty_json_obj() -> String {
+    "{}".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -643,4 +670,24 @@ pub struct GcRunRecord {
     pub duration_ms: f64,
     pub readiness_json: String,
     pub error: String,
+    #[serde(default)]
+    pub settled_at: i64,
+    #[serde(default)]
+    pub settle_outcome: String,
+    #[serde(default)]
+    pub batches_committed: i64,
+    #[serde(default)]
+    pub distilled_events: i64,
+    #[serde(default)]
+    pub written_count: i64,
+    #[serde(default)]
+    pub verified_count: i64,
+    #[serde(default)]
+    pub rejected_count: i64,
+    #[serde(default)]
+    pub verification_rejected_count: i64,
+    #[serde(default)]
+    pub read_slices_count: i64,
+    #[serde(default)]
+    pub post_gov_digest: String,
 }

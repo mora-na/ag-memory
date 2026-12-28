@@ -41,12 +41,48 @@ fn mark_notice_emitted(layout: &DataLayout, notice_key: &str, now: i64) {
     }
 }
 
-fn is_root_covered_by_sidecar(root_path: &str, cfg: &Config) -> bool {
-    if root_path.is_empty() || cfg.gc.sidecar_read_only_paths.is_empty() {
+fn load_sidecar_read_only_paths_fallback(layout: &DataLayout) -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let home_path = Path::new(&home);
+    // Only inspect the host sidecar.json when operating on the host's default data directory,
+    // so isolated temp DataLayouts in tests never inherit host sandbox configuration.
+    let default_root = home_path.join(".local/share/ag-memory");
+    if layout.root != default_root {
+        return Vec::new();
+    }
+    let path = home_path.join(".gemini/config/sidecars/ag-memory-gc/sidecar.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    val.pointer("/sandbox/read_only_paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_root_covered_by_sidecar(layout: &DataLayout, root_path: &str, cfg: &Config) -> bool {
+    if root_path.is_empty() {
+        return true;
+    }
+    let configured = if cfg.gc.sidecar_read_only_paths.is_empty() {
+        load_sidecar_read_only_paths_fallback(layout)
+    } else {
+        cfg.gc.sidecar_read_only_paths.clone()
+    };
+    if configured.is_empty() {
         return true;
     }
     let root = Path::new(root_path);
-    cfg.gc.sidecar_read_only_paths.iter().any(|allowed| {
+    configured.iter().any(|allowed| {
         let a = allowed.trim();
         !a.is_empty() && (path_matches_prefix(root_path, a) || root.starts_with(a))
     })
@@ -211,7 +247,9 @@ fn build_index_and_notice(
             if let Some(syn_err) = synonyms.last_error() {
                 lines.push(format!("**ag-memory synonyms.toml error**: {syn_err}"));
             }
-            if !vaults.root_path.is_empty() && !is_root_covered_by_sidecar(&vaults.root_path, cfg) {
+            if !vaults.root_path.is_empty()
+                && !is_root_covered_by_sidecar(layout, &vaults.root_path, cfg)
+            {
                 lines.push(format!(
                     "**ag-memory sidecar sandbox**: `{}` not covered; run `ag-memory doctor --sync-sidecar`.",
                     vaults.root_path

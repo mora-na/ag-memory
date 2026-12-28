@@ -893,3 +893,51 @@ fn v7_stopwords_before_lemma_slash_strip_and_query_slots() {
     assert!(domain.iter().any(|s| s.token == "fortify" && s.kind == QueryTokenKind::Exact));
     assert!(domain.iter().any(|s| s.token == "文件" && s.kind == QueryTokenKind::SoftGeneric));
 }
+
+#[test]
+fn v12_ac5_tier2_word_boundary_and_structured_paths() {
+    // Real repo-relative Java paths + Java `private` modifier + `udsnew` containing substring `dsn`
+    // MUST NOT trigger Tier-2 false positives.
+    for benign in [
+        "udsnew.js.sgcc.com.cn src/main/java/com/syit/atom/web/config/OutboundEndpointGuard.java",
+        "private static String x src/test/java/com/syit/bdc/VueBzjdLrzxNormalizationTest.java",
+        "private final UserDTO d src/main/java/com/syit/bdc/UserDTO.java:L12-L48",
+        "private Controller c src/main/java/com/syit/bdc/Controller.java",
+        "private BdcFdcq2Entity e src/main/java/com/syit/bdc/BdcFdcq2Entity.java",
+        "opwd helper src/main/java/com/syit/bdc/fw/service/impl/HouseInfoServiceImpl.java",
+        "private_field = 1 src/main/java/com/syit/bdc/land/service/impl/LandMngServiceImpl.java",
+        "private static final String BASE = crates/ag-mem-engine/src/gc/prepare.rs",
+    ] {
+        let f = detect_secrets(benign);
+        assert!(
+            f.is_empty(),
+            "AC-5 false positive on benign input {benign:?}: {f:?}"
+        );
+    }
+
+    // Pseudo-paths, high-entropy Base64 with slashes, and explicit private_key MUST stay blocked!
+    for bad in [
+        "db_pwd=Ab3/Cd9Ef2Gh7Jk4Mn8Pq1Rs5Tu.java",
+        "api_token = Z9xK2mP7/qR4vT8wB1nL5sY3zA6cD0eF",
+        "private_key = Z9xK2mP7qR4vT8wB1nL5sY3zA6cD0eF",
+        "secret = Ab3Cd9Ef2Gh7/Jk4Mn8Pq1Rs5Tu.java",
+        "token = aB3dE5fG7hJ9kL1mN3pQ/rS5tU7vW9xY.java",
+    ] {
+        let findings = detect_secrets(bad);
+        assert!(
+            !findings.is_empty(),
+            "AC-5 missed secret in input: {bad:?}"
+        );
+        let first = &findings[0];
+        assert!(first.tier == 1 || first.tier == 2);
+        assert!(first.token_len >= 12);
+        // Rule / context metadata must never leak the raw token itself.
+        assert!(!first.rule.contains("Z9xK2mP7"));
+        assert!(!first.rule.contains("Ab3Cd9Ef"));
+    }
+
+    let t2 = detect_secrets("api_token = Z9xK2mP7/qR4vT8wB1nL5sY3zA6cD0eF");
+    assert_eq!(t2[0].tier, 2);
+    assert!(t2[0].context_keyword.is_some());
+    assert!(t2[0].token_len >= 20);
+}

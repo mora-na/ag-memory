@@ -3,14 +3,14 @@ use super::{
     DispatchTelemetryMeta, McpContext,
 };
 use ag_mem_engine::{
-    gc_commit_batch_with_policy, gc_prepare_batch_with_context, gc_prune_all, gc_release_lease,
+    gc_commit_batch_with_telemetry, gc_prepare_batch_with_context, gc_prune_all, gc_release_lease,
     gc_renew_lease, op_archive, op_feedback, op_propose_pin, op_record, op_resolve_conflict,
     op_restore, op_transfer_memory, op_update_with_policy, pick_ready_project_for_dream,
     read_code_slice, resolve_target, run_tier0_sweep_with_policy, AliasPatch, CommitUpsertItem,
     LowRiskMerge, PreparedBatch, RecordOutcome, RecordRequest, ResolutionFields, UpdatePatch,
     VerificationItem,
 };
-use ag_mem_store::{normalize_scope_branch, OpenProfile, RuntimeStore, VaultStore};
+use ag_mem_store::{normalize_scope_branch, OpenProfile, RuntimeStore, TelemetryStore, VaultStore};
 use ag_mem_types::{
     is_valid_gc_model, now_ts, AppError, AppResult, Config, FeedbackVerdict, MemoryKind,
     MemoryOrigin, MemoryStatus, ResolutionAction, Scope, ToolMetricRecord, GLOBAL_PROJECT_ID,
@@ -270,10 +270,21 @@ pub(super) fn tool_mutate(
                 .get("memory_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AppError::invalid("memory_id is required for update"))?;
-            let patch: UpdatePatch = match args.get("patch") {
+            let mut patch: UpdatePatch = match args.get("patch") {
                 Some(v) => serde_json::from_value(v.clone())?,
                 None => return Err(AppError::invalid("patch object is required for update")),
             };
+            if let Some(top_rev) = args.get("expected_revision").and_then(Value::as_i64) {
+                if let Some(patch_rev) = patch.expected_revision {
+                    if patch_rev != top_rev {
+                        return Err(AppError::invalid(format!(
+                            "conflicting expected_revision: top-level={top_rev}, patch.expected_revision={patch_rev}"
+                        )));
+                    }
+                } else {
+                    patch.expected_revision = Some(top_rev);
+                }
+            }
             let updated = op_update_with_policy(
                 &vault,
                 &pid,
@@ -497,6 +508,13 @@ pub(super) fn tool_gc_ops(
                 dispatch_run_id,
                 cfg,
             )?;
+            meta.lease_id = batch.lease_id.clone();
+            meta.dispatch_run_id = if batch.dispatch_run_id.is_empty() {
+                None
+            } else {
+                Some(batch.dispatch_run_id.clone())
+            };
+            meta.batch_index = Some(batch.batch_index as i64);
             Ok(serde_json::to_value(batch)?)
         }
         "read_code_slice" => {
@@ -518,13 +536,33 @@ pub(super) fn tool_gc_ops(
                 .unwrap_or(40) as usize;
             let (vp, proj_opt) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
             (meta.project_id, meta.slug) = resolved_pid_slug_from_proj(proj_opt.as_ref());
+            meta.lease_id = Some(lid.to_string());
+            meta.rel_path = Some(rel_path.to_string());
+            meta.start_line = Some(start_line);
             let root_path = proj_opt
                 .as_ref()
                 .map(|p| p.root_path.as_str())
                 .unwrap_or("");
-            let vault = VaultStore::open_with_profile_ro(&vp, OpenProfile::McpRo)?
-                .ok_or_else(|| AppError::invalid("vault not found for lease"))?;
-            read_code_slice(&vault, lid, root_path, rel_path, start_line, max_lines)
+            // Open McpRw so evidence range is recorded atomically inside `BEGIN IMMEDIATE`.
+            let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
+            let slice_val = read_code_slice(&vault, lid, root_path, rel_path, start_line, max_lines)?;
+            meta.end_line = slice_val
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            if let Some(run_id) = slice_val
+                .get("dispatch_run_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                meta.dispatch_run_id = Some(run_id.to_string());
+                TelemetryStore::record_gc_run_slice_best_effort(
+                    &ctx.layout.telemetry_db(),
+                    &cfg.telemetry,
+                    run_id,
+                );
+            }
+            Ok(slice_val)
         }
         "renew_lease" => {
             let lid = args
@@ -595,7 +633,7 @@ pub(super) fn tool_gc_ops(
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
             let rt =
                 RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
-            let res = gc_commit_batch_with_policy(
+            let res = gc_commit_batch_with_telemetry(
                 &vault,
                 Some(&rt),
                 lid,
@@ -609,12 +647,52 @@ pub(super) fn tool_gc_ops(
                 final_batch,
                 cfg,
                 &ctx.policy,
+                Some((&ctx.layout.telemetry_db(), &cfg.telemetry)),
+                Some(&ctx.layout),
             )?;
+            meta.dispatch_run_id = res
+                .get("dispatch_run_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            meta.batch_index = res.get("batch_index").and_then(Value::as_i64);
+            meta.final_batch = Some(final_batch);
+            meta.has_more_batches = res.get("has_more_batches").and_then(Value::as_bool);
+            meta.stop_reason = res
+                .get("stop_reason")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            meta.settle_outcome = res
+                .get("settle_outcome")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            meta.written_count = res
+                .get("written_ids")
+                .and_then(Value::as_array)
+                .map(Vec::len);
+            meta.verified_count = res
+                .get("verified_ids")
+                .and_then(Value::as_array)
+                .map(Vec::len);
+            meta.rejected_count = res
+                .get("rejected_items")
+                .and_then(Value::as_array)
+                .map(Vec::len);
+            meta.verification_rejected_count = res
+                .get("verification_rejected")
+                .and_then(Value::as_array)
+                .map(Vec::len);
+            meta.warnings_count = res
+                .get("warnings")
+                .and_then(Value::as_array)
+                .map(Vec::len);
             if let Some(rej) = res.get("rejected_items").and_then(Value::as_array) {
                 for item in rej {
                     let metric_type = match item.get("code").and_then(Value::as_str) {
                         Some("DROPPED_SCOPE_MISMATCH") => "scope_mismatch",
                         Some("REJECTED_FOREIGN_PROJECT") => "cross_project_reject",
+                        // SECRET_BLOCKED is already logged once inside gc_commit_batch_with_telemetry.
+                        Some("SECRET_BLOCKED") => continue,
                         _ => "quality_gate_reject",
                     };
                     ctx.telemetry.log_tool_metric(&ToolMetricRecord {
