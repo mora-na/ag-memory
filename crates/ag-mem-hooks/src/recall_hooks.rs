@@ -3,12 +3,13 @@ use crate::transcript::{
 };
 use ag_mem_engine::{compute_index_hash, render_index_map, RenderedIndexMap};
 use ag_mem_store::{
-    resolve_workspace_with_mode, OpenProfile, ResolveMode, RuntimeStore, VaultStore,
+    resolve_text_to_projects, resolve_workspace_with_mode, OpenProfile, ResolveMode, RuntimeStore,
+    VaultStore, WorkspacePolicy,
 };
 use ag_mem_text::{contains_secret, scrub_text, SynonymsStore};
 use ag_mem_types::{
     conv_hash, now_ts, path_matches_prefix, sha256_hex, AppResult, Config, DataLayout, HookOutput,
-    HookPayload, SessionSeenRecord, GLOBAL_PROJECT_ID,
+    HookPayload, SessionProjectRecord, SessionSeenRecord, GLOBAL_PROJECT_ID,
 };
 use std::path::Path;
 
@@ -67,12 +68,16 @@ struct BuiltIndexResult {
 fn resolve_primary_project(
     payload: &HookPayload,
     rt_ro: Option<&RuntimeStore>,
+    policy: &WorkspacePolicy,
 ) -> Option<(String, String, String, String)> {
     let ws_list = payload.workspace_list();
     for ws in &ws_list {
         let Ok(Some(ctx)) = resolve_workspace_with_mode(ws, Some(ws), ResolveMode::AutoHook) else {
             continue;
         };
+        if !policy.allows_path(&ctx.root_path) {
+            continue;
+        }
         if let Some(rt) = rt_ro {
             if let Ok(Some(proj)) = rt.find_existing_project_for_ctx(&ctx) {
                 return Some((proj.project_id, proj.slug, proj.vault_file, ctx.root_path));
@@ -81,6 +86,48 @@ fn resolve_primary_project(
         return Some((ctx.project_id, ctx.slug, ctx.vault_file, ctx.root_path));
     }
     None
+}
+
+fn resolve_dynamic_pivot_project(
+    payload: &HookPayload,
+    chash: &str,
+    inv_num: i64,
+    rt_ro: Option<&RuntimeStore>,
+    policy: &WorkspacePolicy,
+) -> Option<(String, String, String, String)> {
+    // On new user turn (inv_num == 0), explicit L1 path target in prompt wins
+    if inv_num == 0 {
+        let last_in = payload.last_user_input.as_deref().unwrap_or("");
+        if !last_in.trim().is_empty() {
+            let l1 = resolve_text_to_projects(last_in, rt_ro, policy);
+            if let Some(ctx) = l1.unique_project() {
+                return Some((
+                    ctx.project_id.clone(),
+                    ctx.slug.clone(),
+                    ctx.vault_file.clone(),
+                    ctx.root_path.clone(),
+                ));
+            }
+        }
+    }
+    // Most recently edited allowed project in session_projects
+    if let Some(rt) = rt_ro {
+        if let Ok(Some(sp)) = rt.get_most_recent_edited_session_project(chash) {
+            if sp.project_id != GLOBAL_PROJECT_ID {
+                if let Ok(Some(proj)) = rt.get_project_by_id(&sp.project_id) {
+                    if policy.allows_path(&proj.root_path) {
+                        return Some((
+                            proj.project_id,
+                            proj.slug,
+                            proj.vault_file,
+                            proj.root_path,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    resolve_primary_project(payload, rt_ro, policy)
 }
 
 fn read_epochs(
@@ -103,12 +150,10 @@ struct OpenedVaults {
 }
 
 fn open_hook_vaults(
-    payload: &HookPayload,
+    primary: Option<(String, String, String, String)>,
     layout: &DataLayout,
-    rt_ro: Option<&RuntimeStore>,
 ) -> AppResult<OpenedVaults> {
     let gv = VaultStore::open_with_profile_ro(&layout.global_vault_db(), OpenProfile::HookRo)?;
-    let primary = resolve_primary_project(payload, rt_ro);
     let (pv, project_id, slug, root_path) = if let Some((p_id, p_slug, p_vf, p_root)) = primary {
         let vp = layout.vaults_dir().join(&p_vf);
         let pv = VaultStore::open_with_profile_ro(&vp, OpenProfile::HookRo)?;
@@ -267,8 +312,10 @@ pub fn handle_session_start_with_issue(
         });
     }
 
+    let policy = WorkspacePolicy::from_env();
     let rt_ro = RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)?;
-    let vaults = open_hook_vaults(payload, layout, rt_ro.as_ref())?;
+    let primary = resolve_primary_project(payload, rt_ro.as_ref(), &policy);
+    let vaults = open_hook_vaults(primary, layout)?;
     let built = build_index_and_notice(
         &vaults,
         layout,
@@ -286,7 +333,7 @@ pub fn handle_session_start_with_issue(
         if let Ok(rt_rw) =
             RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
         {
-            let _ = rt_rw.record_session_index_injected(
+            let _ = rt_rw.record_session_project_index_injected(
                 &chash,
                 &built.project_id,
                 "root",
@@ -383,9 +430,25 @@ pub fn handle_pre_invocation_with_issue(
         conv_hash: chash.clone(),
         ..SessionSeenRecord::default()
     });
+    let policy = WorkspacePolicy::from_env();
 
-    // Open global & project vaults ONCE for the entire PreInvocation call.
-    let vaults = open_hook_vaults(payload, layout, rt_ro.as_ref())?;
+    // Dynamic Pivot: prefer L1 prompt target (inv_num == 0) or most recent edited allowed project
+    let pivot_primary =
+        resolve_dynamic_pivot_project(payload, &chash, inv_num, rt_ro.as_ref(), &policy);
+    let vaults = open_hook_vaults(pivot_primary, layout)?;
+    let target_pid_key = if vaults.project_id.is_empty() {
+        GLOBAL_PROJECT_ID.to_string()
+    } else {
+        vaults.project_id.clone()
+    };
+    let sp = rt_ro
+        .as_ref()
+        .and_then(|rt| rt.get_session_project(&chash, &target_pid_key).ok().flatten())
+        .unwrap_or(SessionProjectRecord {
+            conv_hash: chash.clone(),
+            project_id: target_pid_key.clone(),
+            ..SessionProjectRecord::default()
+        });
     let (cur_epoch, cur_crit) = read_epochs(vaults.pv.as_ref(), vaults.gv.as_ref());
 
     // Stream new complete transcript lines read-only for S2 (rollback) / S3 (structured CHECKPOINT).
@@ -396,14 +459,14 @@ pub fn handle_pre_invocation_with_issue(
     let s2_step_rollback =
         cur_steps_payload > 0 && s.last_initial_steps > 0 && cur_steps_payload < s.last_initial_steps;
     let s2_rollback = s2_step_rollback || scan.s2_rollback;
-    let backfill = iso.state == IsolationState::RootConfirmed && s.last_index_hash.is_empty();
+    let backfill = iso.state == IsolationState::RootConfirmed && sp.last_index_hash.is_empty();
     let s3_compact_event = scan.s3_compact_event;
 
     // Fast path for intra-turn tool continuation (`invocationNum > 0`):
-    // zero disk writes unless compaction/rollback fired or unread cursor grew >= 128 KiB.
+    // zero disk writes unless compaction/rollback/pivot-backfill fired or unread cursor grew >= 128 KiB.
     if inv_num > 0 {
         let mid_turn_compact = s2_rollback || s3_compact_event;
-        if !backfill && !mid_turn_compact && cur_crit <= s.last_critical_epoch {
+        if !backfill && !mid_turn_compact && cur_crit <= sp.last_critical_epoch {
             let cursor_grew_far = (scan.inode > 0 && scan.inode != s.compact_inode)
                 || scan.offset.saturating_sub(s.compact_offset) >= MID_TURN_CURSOR_FLUSH_BYTES;
             if cursor_grew_far {
@@ -416,7 +479,7 @@ pub fn handle_pre_invocation_with_issue(
             return Ok(HookRunMeta {
                 output: HookOutput::empty(),
                 outcome: "fast_noop".to_string(),
-                project_id: s.project_id,
+                project_id: vaults.project_id,
                 slug: String::new(),
                 conv_hash: chash,
                 skip_log: true,
@@ -463,14 +526,14 @@ pub fn handle_pre_invocation_with_issue(
         inv_num == 0 && is_new_turn && trimmed_in.to_ascii_lowercase().starts_with("/compact");
     let compact_cursor_dirty = scan.inode != s.compact_inode || scan.offset != s.compact_offset;
 
-    let step_delta = if effective_steps > 0 && s.last_index_step > 0 {
-        effective_steps - s.last_index_step
+    let step_delta = if effective_steps > 0 && sp.last_index_step > 0 {
+        effective_steps - sp.last_index_step
     } else {
         0
     };
-    let turn_delta = s.session_turn_seq - s.last_index_turn;
-    let time_delta = if s.last_index_ts > 0 {
-        now - s.last_index_ts
+    let turn_delta = s.session_turn_seq - sp.last_index_turn;
+    let time_delta = if sp.last_index_ts > 0 {
+        now - sp.last_index_ts
     } else {
         0
     };
@@ -501,8 +564,8 @@ pub fn handle_pre_invocation_with_issue(
         }
     };
 
-    let critical_changed = cur_crit > s.last_critical_epoch;
-    let epoch_changed = cur_epoch != s.last_index_epoch;
+    let critical_changed = cur_crit > sp.last_critical_epoch;
+    let epoch_changed = cur_epoch != sp.last_index_epoch;
 
     let should_render = force_reinject || critical_changed || epoch_changed;
     if !should_render {
@@ -516,7 +579,7 @@ pub fn handle_pre_invocation_with_issue(
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
             outcome: "noop".to_string(),
-            project_id: s.project_id,
+            project_id: vaults.project_id,
             slug: String::new(),
             conv_hash: chash,
             skip_log: true,
@@ -536,7 +599,7 @@ pub fn handle_pre_invocation_with_issue(
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
             outcome: "debounced".to_string(),
-            project_id: s.project_id,
+            project_id: vaults.project_id,
             slug: String::new(),
             conv_hash: chash,
             skip_log: true,
@@ -547,24 +610,26 @@ pub fn handle_pre_invocation_with_issue(
         });
     }
 
+    let include_notices = backfill && inv_num == 0;
     let built = build_index_and_notice(
         &vaults,
         layout,
         cfg,
         rt_ro.as_ref(),
         config_issue,
-        backfill,
+        include_notices,
         now,
     )?;
 
     // Even if epoch changed, skip re-inject when rendered hash is identical and not forced.
-    if !force_reinject && !critical_changed && built.index_hash == s.last_index_hash {
+    if !force_reinject && !critical_changed && built.index_hash == sp.last_index_hash {
         if let Ok(rt_rw) =
             RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
         {
             persist_turn_state(&rt_rw);
-            let _ = rt_rw.update_session_index_epoch_and_cursor(
+            let _ = rt_rw.update_session_project_index_epoch_and_cursor(
                 &chash,
+                &built.project_id,
                 built.index_epoch,
                 scan.inode,
                 scan.offset,
@@ -590,10 +655,12 @@ pub fn handle_pre_invocation_with_issue(
         "compact_s3_event"
     } else if s4_long_session {
         "compact_s4_long"
-    } else if critical_changed {
-        "critical_epoch"
+    } else if backfill && inv_num > 0 {
+        "dynamic_pivot_backfill"
     } else if backfill {
         "backfill"
+    } else if critical_changed {
+        "critical_epoch"
     } else {
         "index_epoch_changed"
     };
@@ -601,7 +668,7 @@ pub fn handle_pre_invocation_with_issue(
     if let Ok(rt_rw) = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
     {
         persist_turn_state(&rt_rw);
-        let _ = rt_rw.record_session_index_injected(
+        let _ = rt_rw.record_session_project_index_injected(
             &chash,
             &built.project_id,
             "",

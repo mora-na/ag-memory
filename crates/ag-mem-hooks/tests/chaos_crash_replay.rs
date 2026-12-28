@@ -80,7 +80,10 @@ fn chaos_1_user_why_crash_before_ack_replays_idempotently() {
     )
     .unwrap();
     assert!(did1);
-    assert!(rt.peek_pending_user_why(&chash).unwrap().is_some());
+    assert!(rt
+        .peek_pending_user_why_for_project(&chash, &ctx.project_id)
+        .unwrap()
+        .is_some());
 
     let did2 = flush_user_why_crash_ordered(
         &rt,
@@ -96,7 +99,10 @@ fn chaos_1_user_why_crash_before_ack_replays_idempotently() {
     )
     .unwrap();
     assert!(did2);
-    assert!(rt.peek_pending_user_why(&chash).unwrap().is_none());
+    assert!(rt
+        .peek_pending_user_why_for_project(&chash, &ctx.project_id)
+        .unwrap()
+        .is_none());
 
     let cnt: i64 = vault
         .conn()

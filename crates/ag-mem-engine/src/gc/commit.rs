@@ -9,7 +9,11 @@ use crate::ops::{
     merge_alias_strings, op_archive, op_record_with_options, op_verify_or_reanchor_in_tx,
     RecordRequest,
 };
-use ag_mem_store::{map_sqlite_err, normalize_scope_branch, RuntimeStore, VaultStore};
+use crate::ownership::{evaluate_project_ownership, OwnershipVerdict};
+use ag_mem_store::{
+    map_sqlite_err, normalize_scope_branch, RuntimeStore, VaultStore, WorkspaceContext,
+    WorkspacePolicy,
+};
 use ag_mem_text::{build_dedup_sig_blob, decode_dedup_sig_blob, RuleCorpus};
 use ag_mem_types::{
     now_ts, AppError, AppResult, Config, DriftStatus, ErrorCode, MemoryOrigin, MemoryStatus, Scope,
@@ -78,6 +82,43 @@ pub fn gc_commit_batch_with_opts(
     final_batch: bool,
     cfg: &Config,
 ) -> AppResult<serde_json::Value> {
+    let default_policy = WorkspacePolicy::from_paths(vec![]);
+    gc_commit_batch_with_policy(
+        vault,
+        runtime,
+        lease_id,
+        root_path,
+        default_branch,
+        upserts,
+        archive_ids,
+        alias_patches,
+        low_risk_merges,
+        verifications,
+        final_batch,
+        cfg,
+        &default_policy,
+    )
+}
+
+/// Commit a Dreaming lease with pre-TX cross-project ownership enforcement (`policy`).
+/// Evaluates S1/S2/S3 ownership for all `upserts` BEFORE opening `vault.with_write_tx`
+/// so sibling filesystem probing never holds the SQLite write lock.
+#[allow(clippy::too_many_arguments)]
+pub fn gc_commit_batch_with_policy(
+    vault: &VaultStore,
+    runtime: Option<&RuntimeStore>,
+    lease_id: &str,
+    root_path: &str,
+    default_branch: &str,
+    upserts: &[CommitUpsertItem],
+    archive_ids: &[String],
+    alias_patches: &[AliasPatch],
+    low_risk_merges: &[LowRiskMerge],
+    verifications: &[VerificationItem],
+    final_batch: bool,
+    cfg: &Config,
+    policy: &WorkspacePolicy,
+) -> AppResult<serde_json::Value> {
     let now = now_ts();
     for aid in archive_ids {
         let t = aid.trim();
@@ -143,6 +184,83 @@ pub fn gc_commit_batch_with_opts(
         None => String::new(),
     };
 
+    // Pre-TX S1/S2/S3 cross-project ownership gate (NEVER probes sibling repos inside write TX!)
+    let mut pre_rejected: Vec<(usize, serde_json::Value)> = Vec::new();
+    if let Some(pid) = pre_lease_pid.as_deref() {
+        if !root_path.is_empty() && pid != ag_mem_types::GLOBAL_PROJECT_ID {
+            let target_ctx = WorkspaceContext {
+                project_id: pid.to_string(),
+                slug: slug.to_string(),
+                root_path: root_path.to_string(),
+                ..WorkspaceContext::default()
+            };
+            for (idx, item) in upserts.iter().enumerate() {
+                let text = format!("{}\n{}\n{}", item.title, item.summary, item.why_context);
+                let verdict = evaluate_project_ownership(
+                    &item.paths,
+                    &item.symbols,
+                    &text,
+                    &target_ctx,
+                    runtime,
+                    policy,
+                );
+                match verdict {
+                    OwnershipVerdict::MatchTarget => {}
+                    OwnershipVerdict::UniqueForeign {
+                        target,
+                        signal,
+                        reason,
+                    } => {
+                        pre_rejected.push((
+                            idx,
+                            serde_json::json!({
+                                "title": item.title,
+                                "code": "REJECTED_FOREIGN_PROJECT",
+                                "signal": signal.as_str(),
+                                "suggested_project_id": target.project_id,
+                                "suggested_slug": target.slug,
+                                "warnings": [format!("REJECTED_FOREIGN_PROJECT: {reason}")],
+                            }),
+                        ));
+                    }
+                    OwnershipVerdict::AmbiguousForeign {
+                        candidates,
+                        signal,
+                        reason,
+                    } => {
+                        let cids: Vec<String> =
+                            candidates.iter().map(|c| c.project_id.clone()).collect();
+                        pre_rejected.push((
+                            idx,
+                            serde_json::json!({
+                                "title": item.title,
+                                "code": "REJECTED_FOREIGN_PROJECT",
+                                "signal": signal.as_str(),
+                                "candidates": cids,
+                                "warnings": [format!("REJECTED_FOREIGN_PROJECT: {reason}")],
+                            }),
+                        ));
+                    }
+                    OwnershipVerdict::BlockedForeign {
+                        blocked_paths,
+                        reason,
+                    } => {
+                        pre_rejected.push((
+                            idx,
+                            serde_json::json!({
+                                "title": item.title,
+                                "code": "REJECTED_FOREIGN_PROJECT",
+                                "blocked_paths": blocked_paths,
+                                "warnings": [format!("REJECTED_FOREIGN_PROJECT: {reason}")],
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let pre_rejected_idxs: BTreeSet<usize> = pre_rejected.iter().map(|(i, _)| *i).collect();
+
     let out = vault.with_write_tx("gc_commit_batch", |v| {
         let lease_row: Option<(String, String, i64, String)> = v
             .conn()
@@ -202,10 +320,14 @@ pub fn gc_commit_batch_with_opts(
         };
 
         let mut written_ids = Vec::new();
-        let mut rejected_items = Vec::new();
+        let mut rejected_items: Vec<serde_json::Value> =
+            pre_rejected.iter().map(|(_, v)| v.clone()).collect();
         let mut warnings = Vec::new();
 
-        for item in upserts {
+        for (idx, item) in upserts.iter().enumerate() {
+            if pre_rejected_idxs.contains(&idx) {
+                continue;
+            }
             let effective_branch = normalize_scope_branch(
                 Scope::Project,
                 item.scope_branch.as_deref(),

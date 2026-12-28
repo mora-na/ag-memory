@@ -1,16 +1,25 @@
 use ag_mem_store::{
     build_memory_anchors, detect_git_renames_batch, git_show_file_at_ref,
-    is_branch_merged_3layer, local_branch_exists, map_sqlite_err, verify_memory_anchors,
-    RuntimeStore, VaultStore,
+    is_branch_merged_3layer, is_root_readable, local_branch_exists, map_sqlite_err,
+    probe_sibling_projects_for_rel_paths, resolve_contained_path, verify_memory_anchors,
+    RuntimeStore, VaultStore, WorkspacePolicy,
 };
 use ag_mem_types::{
-    now_ts, AnchorKind, AppResult, Config, DriftStatus, MemoryFull, MemoryStatus, Scope,
-    GLOBAL_PROJECT_ID,
+    now_ts, AnchorKind, AppResult, Config, DataLayout, DriftStatus, MemoryFull, MemoryStatus,
+    Scope, GLOBAL_PROJECT_ID,
 };
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CrossProjectRelocateCandidate {
+    pub memory_id: String,
+    pub from_project_id: String,
+    pub to_project_id: String,
+    pub to_slug: String,
+    pub matched_paths: Vec<String>,
+}
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Tier0SweepReport {
@@ -22,16 +31,123 @@ pub struct Tier0SweepReport {
     pub cold_archived: usize,
     pub archived_stale_drift: usize,
     pub rename_hints: Vec<(String, String, String)>,
+    pub relocate_candidates: Vec<CrossProjectRelocateCandidate>,
     pub timed_out: bool,
     pub skipped_unreadable_root: bool,
 }
 
-fn is_root_readable(path: &str) -> bool {
-    if path.is_empty() {
-        return false;
+#[allow(clippy::too_many_arguments)]
+fn probe_cross_project_rescue(
+    m: &MemoryFull,
+    is_global_vault: bool,
+    root_readable: bool,
+    project_id: &str,
+    effective_root: &str,
+    runtime: Option<&RuntimeStore>,
+    policy: &WorkspacePolicy,
+    rename_cache: &mut Option<HashMap<String, (u8, String)>>,
+    deadline: Option<Instant>,
+) -> Option<CrossProjectRelocateCandidate> {
+    if is_global_vault || m.memory.pinned || !root_readable || m.memory.paths.is_empty() {
+        return None;
     }
-    let p = Path::new(path);
-    p.is_dir() && std::fs::read_dir(p).is_ok()
+    let root = std::path::Path::new(effective_root);
+    let all_missing = m.memory.paths.iter().all(|rel| {
+        resolve_contained_path(root, rel)
+            .is_some_and(|full| std::fs::symlink_metadata(&full).is_err())
+    });
+    if !all_missing {
+        return None;
+    }
+    let rmap = rename_cache.get_or_insert_with(|| detect_git_renames_batch(effective_root, 50));
+    if m.memory.paths.iter().any(|rel| rmap.contains_key(rel)) {
+        return None;
+    }
+    let probe = probe_sibling_projects_for_rel_paths(
+        &m.memory.paths,
+        &m.memory.symbols,
+        project_id,
+        runtime,
+        policy,
+        deadline,
+    );
+    probe.unique_match().map(|u| CrossProjectRelocateCandidate {
+        memory_id: m.memory.id.clone(),
+        from_project_id: project_id.to_string(),
+        to_project_id: u.project.project_id.clone(),
+        to_slug: u.project.slug.clone(),
+        matched_paths: u.matched_paths.clone(),
+    })
+}
+
+fn push_relocate_candidate_unique(
+    list: &mut Vec<CrossProjectRelocateCandidate>,
+    cand: CrossProjectRelocateCandidate,
+) {
+    if !list.iter().any(|c| c.memory_id == cand.memory_id) {
+        list.push(cand);
+    }
+}
+
+/// Read-only scan across registered, readable, policy-allowed projects for `path_missing`
+/// non-pinned active memories that uniquely match a sibling project (shared by `diagnose` and `doctor`).
+pub fn scan_cross_project_memory_candidates(
+    layout: &DataLayout,
+    rt: &RuntimeStore,
+    policy: &WorkspacePolicy,
+    project_id_filter: Option<&str>,
+) -> Vec<CrossProjectRelocateCandidate> {
+    let mut candidates = Vec::new();
+    for p in rt.list_projects().unwrap_or_default() {
+        if !policy.allows_path(&p.root_path)
+            || project_id_filter.is_some_and(|t| p.project_id != t)
+            || !is_root_readable(&p.root_path)
+        {
+            continue;
+        }
+        let vp = layout.vaults_dir().join(&p.vault_file);
+        let Ok(Some(v)) = VaultStore::open_ro(&vp) else {
+            continue;
+        };
+        let Ok(mems) = v.list_memories_by_status(Some(&p.project_id), MemoryStatus::Active, 1000)
+        else {
+            continue;
+        };
+        let root = std::path::Path::new(&p.root_path);
+        for m in mems {
+            if m.memory.pinned
+                || m.memory.paths.is_empty()
+                || m.state.drift_status != DriftStatus::PathMissing
+            {
+                continue;
+            }
+            let all_missing = m.memory.paths.iter().all(|rel| {
+                resolve_contained_path(root, rel)
+                    .is_some_and(|full| std::fs::symlink_metadata(&full).is_err())
+            });
+            if !all_missing {
+                continue;
+            }
+            let probe = probe_sibling_projects_for_rel_paths(
+                &m.memory.paths,
+                &m.memory.symbols,
+                &p.project_id,
+                Some(rt),
+                policy,
+                None,
+            );
+            if let Some(u) = probe.unique_match() {
+                candidates.push(CrossProjectRelocateCandidate {
+                    memory_id: m.memory.id,
+                    from_project_id: p.project_id.clone(),
+                    to_project_id: u.project.project_id.clone(),
+                    to_slug: u.project.slug.clone(),
+                    matched_paths: u.matched_paths.clone(),
+                });
+            }
+        }
+    }
+    candidates
 }
 
 /// Evaluate live code drift for a memory using pure-Rust lexical `code_anchor` verification.
@@ -116,7 +232,7 @@ pub fn run_tier0_sweep(
     deadline_ms: u64,
 ) -> AppResult<Tier0SweepReport> {
     let now = now_ts();
-    run_tier0_sweep_at(
+    run_tier0_sweep_at_with_policy(
         vault,
         runtime,
         project_id,
@@ -125,6 +241,32 @@ pub fn run_tier0_sweep(
         cfg,
         deadline_ms,
         now,
+        &WorkspacePolicy::Unrestricted,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_tier0_sweep_with_policy(
+    vault: &VaultStore,
+    runtime: Option<&RuntimeStore>,
+    project_id: &str,
+    root_path: &str,
+    default_branch: &str,
+    cfg: &Config,
+    deadline_ms: u64,
+    policy: &WorkspacePolicy,
+) -> AppResult<Tier0SweepReport> {
+    let now = now_ts();
+    run_tier0_sweep_at_with_policy(
+        vault,
+        runtime,
+        project_id,
+        root_path,
+        default_branch,
+        cfg,
+        deadline_ms,
+        now,
+        policy,
     )
 }
 
@@ -139,7 +281,33 @@ pub fn run_tier0_sweep_at(
     deadline_ms: u64,
     now: i64,
 ) -> AppResult<Tier0SweepReport> {
+    run_tier0_sweep_at_with_policy(
+        vault,
+        runtime,
+        project_id,
+        root_path,
+        default_branch,
+        cfg,
+        deadline_ms,
+        now,
+        &WorkspacePolicy::Unrestricted,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_tier0_sweep_at_with_policy(
+    vault: &VaultStore,
+    runtime: Option<&RuntimeStore>,
+    project_id: &str,
+    root_path: &str,
+    default_branch: &str,
+    cfg: &Config,
+    deadline_ms: u64,
+    now: i64,
+    policy: &WorkspacePolicy,
+) -> AppResult<Tier0SweepReport> {
     let t0 = Instant::now();
+    let deadline = (deadline_ms > 0).then(|| t0 + Duration::from_millis(deadline_ms));
     let mut report = Tier0SweepReport::default();
     let is_global_vault = project_id == GLOBAL_PROJECT_ID;
 
@@ -206,6 +374,7 @@ pub fn run_tier0_sweep_at(
         }
 
         // 1b. Auto-archive long-missing low/medium-importance non-pinned memories
+        // (Rescue check runs BEFORE auto-archive so cross-project memories are deferred, never deleted!)
         if !m.memory.pinned
             && m.memory.importance <= 3
             && !conflict_targets.contains(&m.memory.id)
@@ -216,6 +385,26 @@ pub fn run_tier0_sweep_at(
             && m.state.drifted_since > 0
             && m.state.drifted_since < stale_drift_cutoff
         {
+            if m.state.drift_status == DriftStatus::PathMissing {
+                if let Some(cand) = probe_cross_project_rescue(
+                    &m,
+                    is_global_vault,
+                    root_readable,
+                    project_id,
+                    &effective_root,
+                    runtime,
+                    policy,
+                    &mut rename_cache,
+                    deadline,
+                ) {
+                    push_relocate_candidate_unique(&mut report.relocate_candidates, cand);
+                    let _ = vault.conn().execute(
+                        "UPDATE memory_state SET last_checked_at = ?1 WHERE memory_id = ?2",
+                        params![now, m.memory.id],
+                    );
+                    continue;
+                }
+            }
             let _ = vault.conn().execute(
                 "UPDATE memories SET status = 'archived', revision = revision + 1, updated_at = ?1
                  WHERE id = ?2 AND pinned = 0",
@@ -411,6 +600,19 @@ pub fn run_tier0_sweep_at(
                         .push((m.memory.id.clone(), mp.clone(), new_path.clone()));
                 }
             }
+            if let Some(cand) = probe_cross_project_rescue(
+                &m,
+                is_global_vault,
+                root_readable,
+                project_id,
+                &effective_root,
+                runtime,
+                policy,
+                &mut rename_cache,
+                deadline,
+            ) {
+                push_relocate_candidate_unique(&mut report.relocate_candidates, cand);
+            }
             let new_since = if m.state.drifted_since > 0 {
                 m.state.drifted_since
             } else {
@@ -464,6 +666,19 @@ pub fn run_tier0_sweep_at(
                         .rename_hints
                         .push((m.memory.id.clone(), mp.clone(), new_path.clone()));
                 }
+            }
+            if let Some(cand) = probe_cross_project_rescue(
+                &m,
+                is_global_vault,
+                root_readable,
+                project_id,
+                &effective_root,
+                runtime,
+                policy,
+                &mut rename_cache,
+                deadline,
+            ) {
+                push_relocate_candidate_unique(&mut report.relocate_candidates, cand);
             }
         }
 

@@ -550,34 +550,44 @@ CREATE INDEX IF NOT EXISTS idx_project_roots_pid
 
 CREATE TABLE IF NOT EXISTS session_seen (
     conv_hash TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL DEFAULT '',
     is_isolated_gate INTEGER NOT NULL DEFAULT 0 CHECK (is_isolated_gate IN (0, 1)),
     isolation_state TEXT NOT NULL DEFAULT 'unknown',
-    has_file_edits INTEGER NOT NULL DEFAULT 0 CHECK (has_file_edits IN (0, 1)),
     user_why TEXT NOT NULL DEFAULT '',
     user_why_seq INTEGER NOT NULL DEFAULT 0,
-    flushed_why_seq INTEGER NOT NULL DEFAULT 0,
-    last_failed_cats_json TEXT NOT NULL DEFAULT '[]',
     transcript_inode INTEGER NOT NULL DEFAULT 0,
     transcript_offset INTEGER NOT NULL DEFAULT 0,
     compact_inode INTEGER NOT NULL DEFAULT 0,
     compact_offset INTEGER NOT NULL DEFAULT 0,
     session_turn_seq INTEGER NOT NULL DEFAULT 0,
     last_user_input_hash TEXT NOT NULL DEFAULT '',
-    last_index_epoch INTEGER NOT NULL DEFAULT 0,
-    last_critical_epoch INTEGER NOT NULL DEFAULT 0,
-    last_index_hash TEXT NOT NULL DEFAULT '',
-    last_index_turn INTEGER NOT NULL DEFAULT 0,
-    last_index_step INTEGER NOT NULL DEFAULT 0,
-    last_index_ts INTEGER NOT NULL DEFAULT 0,
     last_initial_steps INTEGER NOT NULL DEFAULT 0,
-    queried_paths_json TEXT NOT NULL DEFAULT '[]',
     last_conclusion_hash TEXT NOT NULL DEFAULT '',
     conclusion_emit_count INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_session_seen_updated ON session_seen(updated_at);
+
+CREATE TABLE IF NOT EXISTS session_projects (
+    conv_hash TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    edit_count INTEGER NOT NULL DEFAULT 0,
+    cmd_count INTEGER NOT NULL DEFAULT 0,
+    plan_count INTEGER NOT NULL DEFAULT 0,
+    flushed_why_seq INTEGER NOT NULL DEFAULT 0,
+    last_failed_cats_json TEXT NOT NULL DEFAULT '[]',
+    queried_paths_json TEXT NOT NULL DEFAULT '[]',
+    last_index_epoch INTEGER NOT NULL DEFAULT 0,
+    last_critical_epoch INTEGER NOT NULL DEFAULT 0,
+    last_index_hash TEXT NOT NULL DEFAULT '',
+    last_index_turn INTEGER NOT NULL DEFAULT 0,
+    last_index_step INTEGER NOT NULL DEFAULT 0,
+    last_index_ts INTEGER NOT NULL DEFAULT 0,
+    last_touched_at INTEGER NOT NULL,
+    PRIMARY KEY (conv_hash, project_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_session_projects_touched ON session_projects(last_touched_at);
 
 CREATE TABLE IF NOT EXISTS pending_cmds (
     cmd_key TEXT PRIMARY KEY,
@@ -707,26 +717,27 @@ enum SchemaCheck {
     Uninitialized,
 }
 
-fn check_schema_version_once(conn: &Connection, meta_table: &str) -> AppResult<SchemaCheck> {
+fn read_schema_version_u32(conn: &Connection, meta_table: &str) -> AppResult<Option<u32>> {
     let sql = format!("SELECT value FROM {meta_table} WHERE key = 'schema_version'");
     match conn.query_row(&sql, [], |r| r.get::<_, String>(0)) {
-        Ok(ver) => {
-            let parsed = ver.parse::<u32>().unwrap_or(0);
-            if parsed == SCHEMA_VERSION {
-                Ok(SchemaCheck::Match)
-            } else {
-                Ok(SchemaCheck::Incompatible(parsed))
-            }
-        }
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(SchemaCheck::Uninitialized),
+        Ok(ver) => Ok(Some(ver.parse::<u32>().unwrap_or(0))),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => {
             let msg = e.to_string().to_ascii_lowercase();
             if msg.contains("no such table") {
-                Ok(SchemaCheck::Uninitialized)
+                Ok(None)
             } else {
-                Err(map_sqlite_err(&format!("check_schema:{meta_table}"), e))
+                Err(map_sqlite_err(&format!("read_schema:{meta_table}"), e))
             }
         }
+    }
+}
+
+fn check_schema_version_once(conn: &Connection, meta_table: &str) -> AppResult<SchemaCheck> {
+    match read_schema_version_u32(conn, meta_table)? {
+        Some(parsed) if parsed == SCHEMA_VERSION => Ok(SchemaCheck::Match),
+        Some(parsed) => Ok(SchemaCheck::Incompatible(parsed)),
+        None => Ok(SchemaCheck::Uninitialized),
     }
 }
 
@@ -974,10 +985,10 @@ pub fn migrate_vault_v8_to_v9(path: &Path, project_root: Option<&str>) -> AppRes
     apply_common_pragmas(&conn, 3000, -8000, false)?;
     register_pin_udf(&conn)?;
 
-    match check_schema_version_once(&conn, "vault_meta")? {
-        SchemaCheck::Match | SchemaCheck::Incompatible(9) => return Ok(false),
-        SchemaCheck::Incompatible(8) => {}
-        SchemaCheck::Incompatible(other) => {
+    match read_schema_version_u32(&conn, "vault_meta")? {
+        Some(v) if v >= 9 => return Ok(false),
+        Some(8) => {}
+        Some(other) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
                 format!(
@@ -986,7 +997,7 @@ pub fn migrate_vault_v8_to_v9(path: &Path, project_root: Option<&str>) -> AppRes
                 ),
             ));
         }
-        SchemaCheck::Uninitialized => {
+        None => {
             init_vault_schema(&conn)?;
             return Ok(true);
         }
@@ -1479,10 +1490,10 @@ pub fn migrate_runtime_v8_to_v9(path: &Path) -> AppResult<bool> {
         .map_err(|e| map_sqlite_err("mig_rt_v9_open", e))?;
     apply_common_pragmas(&conn, 3000, -4000, false)?;
 
-    match check_schema_version_once(&conn, "runtime_meta")? {
-        SchemaCheck::Match | SchemaCheck::Incompatible(9) => return Ok(false),
-        SchemaCheck::Incompatible(8) => {}
-        SchemaCheck::Incompatible(other) => {
+    match read_schema_version_u32(&conn, "runtime_meta")? {
+        Some(v) if v >= 9 => return Ok(false),
+        Some(8) => {}
+        Some(other) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
                 format!(
@@ -1490,7 +1501,7 @@ pub fn migrate_runtime_v8_to_v9(path: &Path) -> AppResult<bool> {
                 ),
             ));
         }
-        SchemaCheck::Uninitialized => {
+        None => {
             init_runtime_schema(&conn)?;
             return Ok(true);
         }
@@ -1629,9 +1640,9 @@ pub fn migrate_telemetry_v8_to_v9(path: &Path) -> AppResult<bool> {
     let conn = Connection::open_with_flags(path, flags)
         .map_err(|e| map_sqlite_err("mig_tel_v9_open", e))?;
     apply_common_pragmas(&conn, 2000, -1000, false)?;
-    match check_schema_version_once(&conn, "telemetry_meta")? {
-        SchemaCheck::Match | SchemaCheck::Incompatible(9) => return Ok(false),
-        SchemaCheck::Incompatible(8) => {
+    match read_schema_version_u32(&conn, "telemetry_meta")? {
+        Some(v) if v >= 9 => return Ok(false),
+        Some(8) => {
             conn.execute_batch("BEGIN IMMEDIATE;")
                 .map_err(|e| map_sqlite_err("mig_tel_v9_begin", e))?;
             let res = (|| -> AppResult<()> {
@@ -1716,7 +1727,7 @@ pub fn migrate_telemetry_v8_to_v9(path: &Path) -> AppResult<bool> {
                 }
             }
         }
-        SchemaCheck::Incompatible(other) => {
+        Some(other) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
                 format!(
@@ -1724,7 +1735,7 @@ pub fn migrate_telemetry_v8_to_v9(path: &Path) -> AppResult<bool> {
                 ),
             ));
         }
-        SchemaCheck::Uninitialized => {
+        None => {
             init_telemetry_schema(&conn)?;
         }
     }
@@ -1748,10 +1759,10 @@ pub fn migrate_vault_v9_to_v10(path: &Path) -> AppResult<bool> {
     apply_common_pragmas(&conn, 3000, -8000, false)?;
     register_pin_udf(&conn)?;
 
-    match check_schema_version_once(&conn, "vault_meta")? {
-        SchemaCheck::Match => return Ok(false),
-        SchemaCheck::Incompatible(9) => {}
-        SchemaCheck::Incompatible(other) => {
+    match read_schema_version_u32(&conn, "vault_meta")? {
+        Some(v) if v >= 10 => return Ok(false),
+        Some(9) => {}
+        Some(other) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
                 format!(
@@ -1760,7 +1771,7 @@ pub fn migrate_vault_v9_to_v10(path: &Path) -> AppResult<bool> {
                 ),
             ));
         }
-        SchemaCheck::Uninitialized => {
+        None => {
             init_vault_schema(&conn)?;
             return Ok(true);
         }
@@ -1843,9 +1854,9 @@ pub fn migrate_vault_v9_to_v10(path: &Path) -> AppResult<bool> {
         .map_err(|e| map_sqlite_err("mig_v10_lease_run_idx", e))?;
 
         conn.execute(
-            "INSERT INTO vault_meta(key, value) VALUES ('schema_version', ?1)
+            "INSERT INTO vault_meta(key, value) VALUES ('schema_version', '10')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [SCHEMA_VERSION.to_string()],
+            [],
         )
         .map_err(|e| map_sqlite_err("mig_v10_ver", e))?;
 
@@ -1910,10 +1921,10 @@ pub fn migrate_runtime_v9_to_v10(path: &Path) -> AppResult<bool> {
         .map_err(|e| map_sqlite_err("mig_rt_v10_open", e))?;
     apply_common_pragmas(&conn, 3000, -4000, false)?;
 
-    match check_schema_version_once(&conn, "runtime_meta")? {
-        SchemaCheck::Match => return Ok(false),
-        SchemaCheck::Incompatible(9) => {}
-        SchemaCheck::Incompatible(other) => {
+    match read_schema_version_u32(&conn, "runtime_meta")? {
+        Some(v) if v >= 10 => return Ok(false),
+        Some(9) => {}
+        Some(other) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
                 format!(
@@ -1921,7 +1932,7 @@ pub fn migrate_runtime_v9_to_v10(path: &Path) -> AppResult<bool> {
                 ),
             ));
         }
-        SchemaCheck::Uninitialized => {
+        None => {
             init_runtime_schema(&conn)?;
             return Ok(true);
         }
@@ -2010,9 +2021,9 @@ pub fn migrate_runtime_v9_to_v10(path: &Path) -> AppResult<bool> {
             .map_err(|e| map_sqlite_err("mig_rt_v10_gc_state", e))?;
 
         conn.execute(
-            "INSERT INTO runtime_meta(key, value) VALUES ('schema_version', ?1)
+            "INSERT INTO runtime_meta(key, value) VALUES ('schema_version', '10')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [SCHEMA_VERSION.to_string()],
+            [],
         )
         .map_err(|e| map_sqlite_err("mig_rt_v10_ver", e))?;
 
@@ -2057,9 +2068,9 @@ pub fn migrate_telemetry_v9_to_v10(path: &Path) -> AppResult<bool> {
         .map_err(|e| map_sqlite_err("mig_tel_v10_open", e))?;
     apply_common_pragmas(&conn, 2000, -1000, false)?;
 
-    match check_schema_version_once(&conn, "telemetry_meta")? {
-        SchemaCheck::Match => return Ok(false),
-        SchemaCheck::Incompatible(9) => {
+    match read_schema_version_u32(&conn, "telemetry_meta")? {
+        Some(v) if v >= 10 => return Ok(false),
+        Some(9) => {
             conn.execute_batch("BEGIN IMMEDIATE;")
                 .map_err(|e| map_sqlite_err("mig_tel_v10_begin", e))?;
             let res = (|| -> AppResult<()> {
@@ -2113,9 +2124,9 @@ pub fn migrate_telemetry_v9_to_v10(path: &Path) -> AppResult<bool> {
                 )
                 .map_err(|e| map_sqlite_err("mig_tel_v10_ddl", e))?;
                 conn.execute(
-                    "INSERT INTO telemetry_meta(key, value) VALUES ('schema_version', ?1)
+                    "INSERT INTO telemetry_meta(key, value) VALUES ('schema_version', '10')
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    [SCHEMA_VERSION.to_string()],
+                    [],
                 )
                 .map_err(|e| map_sqlite_err("mig_tel_v10_ver", e))?;
                 Ok(())
@@ -2130,7 +2141,7 @@ pub fn migrate_telemetry_v9_to_v10(path: &Path) -> AppResult<bool> {
                 }
             }
         }
-        SchemaCheck::Incompatible(other) => {
+        Some(other) => {
             return Err(AppError::coded(
                 ErrorCode::SchemaMismatch,
                 format!(
@@ -2138,7 +2149,307 @@ pub fn migrate_telemetry_v9_to_v10(path: &Path) -> AppResult<bool> {
                 ),
             ));
         }
-        SchemaCheck::Uninitialized => {
+        None => {
+            init_telemetry_schema(&conn)?;
+        }
+    }
+    enforce_file_mode_0600(path);
+    Ok(true)
+}
+
+/// Safe SQLite migration for a Vault DB from Schema v10 -> v11:
+/// - Preserves `wal_events` schema & CHECK constraint unchanged (zero full-table rebuild).
+/// - Verifies foreign key integrity and FTS parity before bumping `schema_version = '11'`.
+pub fn migrate_vault_v10_to_v11(path: &Path) -> AppResult<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    assert_not_symlink(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn =
+        Connection::open_with_flags(path, flags).map_err(|e| map_sqlite_err("mig_v11_open", e))?;
+    apply_common_pragmas(&conn, 3000, -8000, false)?;
+    register_pin_udf(&conn)?;
+
+    match read_schema_version_u32(&conn, "vault_meta")? {
+        Some(v) if v >= 11 => return Ok(false),
+        Some(10) => {}
+        Some(other) => {
+            return Err(AppError::coded(
+                ErrorCode::SchemaMismatch,
+                format!(
+                    "cannot migrate vault {} from schema version {other} to 11 (expected 10)",
+                    path.display()
+                ),
+            ));
+        }
+        None => {
+            init_vault_schema(&conn)?;
+            return Ok(true);
+        }
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| map_sqlite_err("mig_v11_begin", e))?;
+    let res = (|| -> AppResult<()> {
+        let fk_violations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check;", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| map_sqlite_err("mig_v11_fk_check", e))?;
+        if fk_violations > 0 {
+            return Err(AppError::coded(
+                ErrorCode::IndexIntegrityError,
+                format!("v10->v11 vault migration found {fk_violations} foreign key violation(s)"),
+            ));
+        }
+        let active_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE status = 'active'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| map_sqlite_err("mig_v11_active_cnt", e))?;
+        let msi_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memory_search_index", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err("mig_v11_msi_cnt", e))?;
+        let docsize_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories_fts_docsize", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| map_sqlite_err("mig_v11_docsize_cnt", e))?;
+        if active_cnt != msi_cnt || msi_cnt != docsize_cnt {
+            return Err(AppError::coded(
+                ErrorCode::IndexIntegrityError,
+                format!(
+                    "v10->v11 FTS parity mismatch: active={active_cnt} msi={msi_cnt} docsize={docsize_cnt}"
+                ),
+            ));
+        }
+        conn.execute(
+            "INSERT INTO vault_meta(key, value) VALUES ('schema_version', '11')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(|e| map_sqlite_err("mig_v11_ver", e))?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| map_sqlite_err("mig_v11_commit", e))?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+    }
+    enforce_file_mode_0600(path);
+    Ok(true)
+}
+
+/// Safe SQLite migration for `runtime.db` from Schema v10 -> v11:
+/// - Creates normalized `session_projects` table (no FK on `project_id`/`conv_hash`).
+/// - Backfills per-project state from legacy `session_seen` columns.
+/// - Rebuilds `session_seen` with conversation-wide columns only.
+pub fn migrate_runtime_v10_to_v11(path: &Path) -> AppResult<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    assert_not_symlink(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|e| map_sqlite_err("mig_rt_v11_open", e))?;
+    apply_common_pragmas(&conn, 3000, -4000, false)?;
+
+    match read_schema_version_u32(&conn, "runtime_meta")? {
+        Some(v) if v >= 11 => return Ok(false),
+        Some(10) => {}
+        Some(other) => {
+            return Err(AppError::coded(
+                ErrorCode::SchemaMismatch,
+                format!(
+                    "cannot migrate runtime.db from schema version {other} to 11 (expected 10)"
+                ),
+            ));
+        }
+        None => {
+            init_runtime_schema(&conn)?;
+            return Ok(true);
+        }
+    }
+
+    conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = OFF;")
+        .map_err(|e| map_sqlite_err("mig_rt_v11_fk_off", e))?;
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| map_sqlite_err("mig_rt_v11_begin", e))?;
+
+    let res = (|| -> AppResult<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_projects (
+                conv_hash TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                edit_count INTEGER NOT NULL DEFAULT 0,
+                cmd_count INTEGER NOT NULL DEFAULT 0,
+                plan_count INTEGER NOT NULL DEFAULT 0,
+                flushed_why_seq INTEGER NOT NULL DEFAULT 0,
+                last_failed_cats_json TEXT NOT NULL DEFAULT '[]',
+                queried_paths_json TEXT NOT NULL DEFAULT '[]',
+                last_index_epoch INTEGER NOT NULL DEFAULT 0,
+                last_critical_epoch INTEGER NOT NULL DEFAULT 0,
+                last_index_hash TEXT NOT NULL DEFAULT '',
+                last_index_turn INTEGER NOT NULL DEFAULT 0,
+                last_index_step INTEGER NOT NULL DEFAULT 0,
+                last_index_ts INTEGER NOT NULL DEFAULT 0,
+                last_touched_at INTEGER NOT NULL,
+                PRIMARY KEY (conv_hash, project_id)
+            ) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_session_projects_touched ON session_projects(last_touched_at);",
+        )
+        .map_err(|e| map_sqlite_err("mig_rt_v11_sp_ddl", e))?;
+
+        let legacy_ss = has_column(&conn, "session_seen", "project_id")
+            && has_column(&conn, "session_seen", "has_file_edits");
+        if legacy_ss {
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO session_projects(
+                    conv_hash, project_id, edit_count, cmd_count, plan_count,
+                    flushed_why_seq, last_failed_cats_json, queried_paths_json,
+                    last_index_epoch, last_critical_epoch, last_index_hash,
+                    last_index_turn, last_index_step, last_index_ts, last_touched_at
+                )
+                SELECT
+                    conv_hash,
+                    CASE WHEN project_id != '' THEN project_id ELSE '__global__' END,
+                    CASE WHEN has_file_edits != 0 THEN 1 ELSE 0 END,
+                    0,
+                    0,
+                    flushed_why_seq,
+                    last_failed_cats_json,
+                    queried_paths_json,
+                    last_index_epoch,
+                    last_critical_epoch,
+                    last_index_hash,
+                    last_index_turn,
+                    last_index_step,
+                    last_index_ts,
+                    updated_at
+                FROM session_seen
+                WHERE project_id != ''
+                   OR has_file_edits != 0
+                   OR flushed_why_seq > 0
+                   OR last_failed_cats_json != '[]'
+                   OR queried_paths_json != '[]'
+                   OR last_index_epoch > 0
+                   OR last_critical_epoch > 0
+                   OR last_index_hash != ''
+                   OR last_index_ts > 0;
+
+                CREATE TABLE session_seen_v11 (
+                    conv_hash TEXT PRIMARY KEY,
+                    is_isolated_gate INTEGER NOT NULL DEFAULT 0 CHECK (is_isolated_gate IN (0, 1)),
+                    isolation_state TEXT NOT NULL DEFAULT 'unknown',
+                    user_why TEXT NOT NULL DEFAULT '',
+                    user_why_seq INTEGER NOT NULL DEFAULT 0,
+                    transcript_inode INTEGER NOT NULL DEFAULT 0,
+                    transcript_offset INTEGER NOT NULL DEFAULT 0,
+                    compact_inode INTEGER NOT NULL DEFAULT 0,
+                    compact_offset INTEGER NOT NULL DEFAULT 0,
+                    session_turn_seq INTEGER NOT NULL DEFAULT 0,
+                    last_user_input_hash TEXT NOT NULL DEFAULT '',
+                    last_initial_steps INTEGER NOT NULL DEFAULT 0,
+                    last_conclusion_hash TEXT NOT NULL DEFAULT '',
+                    conclusion_emit_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                ) STRICT;
+
+                INSERT INTO session_seen_v11(
+                    conv_hash, is_isolated_gate, isolation_state,
+                    user_why, user_why_seq,
+                    transcript_inode, transcript_offset, compact_inode, compact_offset,
+                    session_turn_seq, last_user_input_hash, last_initial_steps,
+                    last_conclusion_hash, conclusion_emit_count, updated_at
+                )
+                SELECT
+                    conv_hash, is_isolated_gate, isolation_state,
+                    user_why, user_why_seq,
+                    transcript_inode, transcript_offset, compact_inode, compact_offset,
+                    session_turn_seq, last_user_input_hash, last_initial_steps,
+                    last_conclusion_hash, conclusion_emit_count, updated_at
+                FROM session_seen;
+
+                DROP TABLE session_seen;
+                ALTER TABLE session_seen_v11 RENAME TO session_seen;
+                CREATE INDEX IF NOT EXISTS idx_session_seen_updated ON session_seen(updated_at);",
+            )
+            .map_err(|e| map_sqlite_err("mig_rt_v11_ss_rebuild", e))?;
+        }
+
+        conn.execute(
+            "INSERT INTO runtime_meta(key, value) VALUES ('schema_version', '11')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .map_err(|e| map_sqlite_err("mig_rt_v11_ver", e))?;
+
+        let fk_violations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check;", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| map_sqlite_err("mig_rt_v11_fk_check", e))?;
+        if fk_violations > 0 {
+            return Err(AppError::coded(
+                ErrorCode::IndexIntegrityError,
+                format!("v10->v11 runtime migration found {fk_violations} foreign key violation(s)"),
+            ));
+        }
+        Ok(())
+    })();
+
+    let commit_res = match res {
+        Ok(()) => conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| map_sqlite_err("mig_rt_v11_commit", e)),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    };
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    commit_res?;
+    enforce_file_mode_0600(path);
+    Ok(true)
+}
+
+/// Safe SQLite migration for `telemetry.db` from Schema v10 -> v11.
+pub fn migrate_telemetry_v10_to_v11(path: &Path) -> AppResult<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    assert_not_symlink(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|e| map_sqlite_err("mig_tel_v11_open", e))?;
+    apply_common_pragmas(&conn, 2000, -1000, false)?;
+
+    match read_schema_version_u32(&conn, "telemetry_meta")? {
+        Some(v) if v >= 11 => return Ok(false),
+        Some(10) => {
+            conn.execute(
+                "INSERT INTO telemetry_meta(key, value) VALUES ('schema_version', '11')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| map_sqlite_err("mig_tel_v11_ver", e))?;
+        }
+        Some(other) => {
+            return Err(AppError::coded(
+                ErrorCode::SchemaMismatch,
+                format!(
+                    "cannot migrate telemetry.db from schema version {other} to 11 (expected 10)"
+                ),
+            ));
+        }
+        None => {
             init_telemetry_schema(&conn)?;
         }
     }
@@ -2194,6 +2505,37 @@ pub fn migrate_all_to_v10(layout: &DataLayout) -> AppResult<Vec<String>> {
                 let v10 = migrate_vault_v9_to_v10(&p)?;
                 if v9 || v10 {
                     migrated.push(format!("vaults/{name}"));
+                }
+            }
+        }
+    }
+    Ok(migrated)
+}
+
+/// Idempotently migrate all databases in `layout` to Schema v11 (chained `v8 -> v9 -> v10 -> v11`).
+pub fn migrate_all_to_v11(layout: &DataLayout) -> AppResult<Vec<String>> {
+    let mut migrated = migrate_all_to_v10(layout)?;
+    if migrate_runtime_v10_to_v11(&layout.runtime_db())? && !migrated.contains(&"runtime.db".to_string()) {
+        migrated.push("runtime.db".to_string());
+    }
+    if migrate_vault_v10_to_v11(&layout.global_vault_db())?
+        && !migrated.contains(&"vaults/__global__.db".to_string())
+    {
+        migrated.push("vaults/__global__.db".to_string());
+    }
+    if migrate_telemetry_v10_to_v11(&layout.telemetry_db())?
+        && !migrated.contains(&"telemetry.db".to_string())
+    {
+        migrated.push("telemetry.db".to_string());
+    }
+    if let Ok(rd) = std::fs::read_dir(layout.vaults_dir()) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.ends_with(".db") && name != "__global__.db" && p.is_file() {
+                let key = format!("vaults/{name}");
+                if migrate_vault_v10_to_v11(&p)? && !migrated.contains(&key) {
+                    migrated.push(key);
                 }
             }
         }

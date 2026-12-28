@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_VERSION: u32 = 4;
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 pub const GLOBAL_PROJECT_ID: &str = "__global__";
 pub const GLOBAL_SLUG: &str = "__global__";
 
@@ -885,7 +885,7 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.config_version, CONFIG_VERSION);
         assert_eq!(CONFIG_VERSION, 4);
-        assert_eq!(SCHEMA_VERSION, 10);
+        assert_eq!(SCHEMA_VERSION, 11);
         assert_eq!(cfg.gc.governance_cooldown_hours, 24);
         assert_eq!(cfg.gc.symbol_modified_trigger_count, 3);
         assert_eq!(cfg.gc.periodic_audit_interval_days, 7);

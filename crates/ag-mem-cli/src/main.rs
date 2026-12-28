@@ -25,7 +25,7 @@ use std::str::FromStr;
 #[command(
     name = "ag-memory",
     version,
-    about = "ag-memory (Schema v10 / Config v4) — offline, zero-ML, 3-Zone Index Map SQLite project & global memory engine with lexical + PathExists code anchors, quality/scope gates, and run-keyed Dreaming"
+    about = "ag-memory (Schema v11 / Config v4) — offline, zero-ML, 3-Zone Index Map SQLite project & global memory engine with native cross-project attribution, lexical + PathExists code anchors, quality/scope gates, and run-keyed Dreaming"
 )]
 struct Cli {
     /// Override data directory (precedence: --data-dir > AG_MEMORY_DIR > $XDG_DATA_HOME/ag-memory > ~/.local/share/ag-memory)
@@ -91,6 +91,36 @@ enum ProjectCmd {
 }
 
 #[derive(Subcommand)]
+enum MemoryCmd {
+    /// Transfer a memory from one project vault to another (two-phase: create in dst, archive in src)
+    Transfer {
+        memory_id: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        /// Preserve pinned=1 (verified human TTY CLI only)
+        #[arg(long)]
+        keep_pin: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WalCmd {
+    /// Rehome split-brain pending WAL events from container project to owning project
+    Rehome {
+        #[arg(long)]
+        conv: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Execute an Antigravity lifecycle hook (session-start | pre-invocation | post-tool-use | stop)
     Hook { mode: String },
@@ -120,7 +150,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Show v10 diagnostics (zone3_blind_edit_rate, quality_gate_rejects, cold_archived_count, unverified_ttl_count, gc_runs)
+    /// Show Schema v11 diagnostics (zone3_blind_edit_rate, quality_gate_rejects, cross-project attribution metrics, cold_archived_count, unverified_ttl_count, gc_runs)
     Diagnose {
         #[arg(long)]
         workspace: Option<String>,
@@ -131,7 +161,7 @@ enum Commands {
         #[arg(long, default_value_t = 14)]
         days: i64,
     },
-    /// Initialize fresh 3-plane SQLite v10 data layout
+    /// Initialize fresh 3-plane SQLite Schema v11 data layout
     Init,
     /// Mark a directory as a qualified ag-memory project root (.ag-memory-root)
     InitProject { dir: Option<PathBuf> },
@@ -160,7 +190,17 @@ enum Commands {
         #[command(subcommand)]
         sub: ProjectCmd,
     },
-    /// Verify storage integrity, Schema v10, FTS parity, sidecar_sandbox, config v4, synonyms, MANIFEST, mcp_config, and optional gitleaks
+    /// Formal memory governance commands (transfer)
+    Memory {
+        #[command(subcommand)]
+        sub: MemoryCmd,
+    },
+    /// WAL governance commands (rehome)
+    Wal {
+        #[command(subcommand)]
+        sub: WalCmd,
+    },
+    /// Verify storage integrity, Schema v11, FTS parity, sidecar_sandbox, config v4, synonyms, MANIFEST, mcp_config, attribution, and optional gitleaks
     Doctor {
         #[arg(long)]
         fix: bool,
@@ -168,6 +208,8 @@ enum Commands {
         sync_sidecar: bool,
         #[arg(long)]
         gitleaks: bool,
+        #[arg(long)]
+        check_attribution: bool,
         #[arg(long)]
         plugin_dir: Option<PathBuf>,
         #[arg(long)]
@@ -495,6 +537,20 @@ fn main() {
     }
 }
 
+fn resolve_project_id_arg(layout: &DataLayout, raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid("project id or workspace path must be non-empty"));
+    }
+    if std::path::Path::new(trimmed).exists() {
+        let (_, _, _, pid) =
+            resolve_target(layout, Some(trimmed), None, Scope::Project, false)?;
+        return Ok(pid);
+    }
+    let (_, _, _, pid) = resolve_target(layout, None, Some(trimmed), Scope::Project, false)?;
+    Ok(pid)
+}
+
 fn parse_opt_scope(scope: Option<&str>) -> AppResult<Option<Scope>> {
     scope
         .map(|s| Scope::from_str(s).map_err(AppError::invalid))
@@ -789,10 +845,85 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                 }
             }
         }
+        Commands::Memory { sub } => {
+            let cfg = layout.load_config_strict()?;
+            match sub {
+                MemoryCmd::Transfer {
+                    memory_id,
+                    from,
+                    to,
+                    keep_pin,
+                } => {
+                    let src_pid = resolve_project_id_arg(layout, &from)?;
+                    let dst_pid = resolve_project_id_arg(layout, &to)?;
+                    let _pin_guard = if keep_pin {
+                        Some(ag_mem_store::HumanPinGuard::acquire_verified_human()?)
+                    } else {
+                        None
+                    };
+                    let out = ag_mem_engine::op_transfer_memory(
+                        layout,
+                        &src_pid,
+                        &dst_pid,
+                        &memory_id,
+                        keep_pin,
+                        &WorkspacePolicy::Unrestricted,
+                        &cfg,
+                    )?;
+                    Ok(serde_json::to_value(out)?)
+                }
+            }
+        }
+        Commands::Wal { sub } => {
+            let cfg = layout.load_config_strict()?;
+            match sub {
+                WalCmd::Rehome {
+                    conv,
+                    from,
+                    to,
+                    dry_run,
+                } => {
+                    let from_pid = from
+                        .as_deref()
+                        .map(|s| resolve_project_id_arg(layout, s))
+                        .transpose()?;
+                    let to_pid = to
+                        .as_deref()
+                        .map(|s| resolve_project_id_arg(layout, s))
+                        .transpose()?;
+                    let rt = if dry_run {
+                        RuntimeStore::open_with_profile_ro(
+                            &layout.runtime_db(),
+                            OpenProfile::AdminRo,
+                        )?
+                        .ok_or_else(|| AppError::invalid("runtime.db not found"))?
+                    } else {
+                        RuntimeStore::open_with_profile_rw(
+                            &layout.runtime_db(),
+                            OpenProfile::AdminRw,
+                        )?
+                    };
+                    let rep = ag_mem_engine::reconcile_split_wal_sessions(
+                        layout,
+                        &rt,
+                        &WorkspacePolicy::Unrestricted,
+                        &cfg,
+                        now_ts(),
+                        dry_run,
+                        false,
+                        from_pid.as_deref(),
+                        to_pid.as_deref(),
+                        conv.as_deref(),
+                    )?;
+                    Ok(serde_json::to_value(rep)?)
+                }
+            }
+        }
         Commands::Doctor {
             fix,
             sync_sidecar,
             gitleaks,
+            check_attribution,
             plugin_dir,
             source_dir,
             sidecar_dir,
@@ -801,6 +932,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
             fix,
             sync_sidecar,
             gitleaks,
+            check_attribution,
             plugin_dir.as_deref(),
             source_dir.as_deref(),
             sidecar_dir.as_deref(),

@@ -1,9 +1,12 @@
 use super::install::{effective_sidecar_cron, render_sidecar_value, sync_sidecar_json};
 use super::verify_manifest;
-use ag_mem_engine::extract_spawn_model;
+use ag_mem_engine::{
+    detect_split_wal_plans, extract_spawn_model, reconcile_split_wal_sessions,
+    scan_cross_project_memory_candidates,
+};
 use ag_mem_store::{
     assert_not_symlink, ensure_data_layout, map_sqlite_err, migrate_with_pre_backup,
-    move_to_trash, OpenProfile, RuntimeStore, VaultStore,
+    move_to_trash, OpenProfile, RuntimeStore, VaultStore, WorkspacePolicy,
 };
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{now_ts, AppResult, DataLayout, CONFIG_VERSION, SCHEMA_VERSION};
@@ -163,14 +166,18 @@ fn check_orphan_plugin_data(layout: &DataLayout) -> Option<String> {
     ))
 }
 
-/// Verify `ag-memory` v10 integrity, Schema v10, FTS parity, `sidecar_sandbox`, `config.toml` v4,
-/// `synonyms.toml`, orphan `-wal`/`-shm` files, bidirectional `MANIFEST.sha256`, `mcp_config.json`, and optional `gitleaks`.
-/// CRITICAL: `fix == true` NEVER writes to `~/.gemini/config/**` (only explicit `sync_sidecar == true` does).
+/// Verify `ag-memory` integrity, Schema v11, FTS parity, `sidecar_sandbox`, `config.toml` v4,
+/// `synonyms.toml`, orphan `-wal`/`-shm` files, bidirectional `MANIFEST.sha256`, `mcp_config.json`,
+/// optional cross-project attribution check (`--check-attribution`), and optional `gitleaks`.
+/// CRITICAL: `fix == true` NEVER writes to `~/.gemini/config/**` (only explicit `sync_sidecar == true` does)
+/// and NEVER auto-transfers formal memories (only rehomes split-brain WAL events when `check_attribution == true`).
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_doctor(
     layout: &DataLayout,
     fix: bool,
     sync_sidecar: bool,
     run_gitleaks: bool,
+    check_attribution: bool,
     plugin_dir: Option<&Path>,
     source_dir: Option<&Path>,
     sidecar_dir: Option<&Path>,
@@ -284,7 +291,7 @@ pub fn cmd_doctor(
         "error": syn_err,
     }));
 
-    // 3. Storage planes (Schema v10 + FTS parity)
+    // 3. Storage planes (Schema v11 + FTS parity)
     let mut rt_ver: Option<String> = None;
     let rt_ok = if layout.runtime_db().exists() {
         RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
@@ -822,7 +829,75 @@ pub fn cmd_doctor(
         checks.push(mcp_check);
     }
 
-    // 6. Optional offline gitleaks audit across ALL statuses (INCLUDING cold_archived!)
+    // 6. Optional cross-project attribution check (fix ONLY rehomes split WAL; never auto-transfers memories)
+    if check_attribution {
+        let policy = WorkspacePolicy::Unrestricted;
+        let mut rehome_report: Option<serde_json::Value> = None;
+        let (remaining_plans, mem_candidates) = if fix && layout.runtime_db().exists() {
+            let rt_rw =
+                RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::AdminRw)?;
+            let pre_plans = detect_split_wal_plans(layout, &rt_rw, &policy, None, None)?;
+            if !pre_plans.is_empty() {
+                let rep = reconcile_split_wal_sessions(
+                    layout,
+                    &rt_rw,
+                    &policy,
+                    &loaded_cfg.config,
+                    now_ts(),
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                )?;
+                if rep.events_inserted > 0 || rep.events_pruned > 0 {
+                    fixed_actions.push(format!(
+                        "wal_rehome: plans={} inserted={} pruned={} pending_cmds={}",
+                        rep.plans_count,
+                        rep.events_inserted,
+                        rep.events_pruned,
+                        rep.pending_cmds_rehomed
+                    ));
+                }
+                rehome_report = Some(serde_json::to_value(rep)?);
+            }
+            let post_plans = detect_split_wal_plans(layout, &rt_rw, &policy, None, None)?;
+            let cands = scan_cross_project_memory_candidates(layout, &rt_rw, &policy, None);
+            (post_plans, cands)
+        } else if let Ok(Some(rt_ro)) =
+            RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
+        {
+            let plans = detect_split_wal_plans(layout, &rt_ro, &policy, None, None)?;
+            let cands = scan_cross_project_memory_candidates(layout, &rt_ro, &policy, None);
+            (plans, cands)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let suggested_commands: Vec<String> = mem_candidates
+            .iter()
+            .map(|c| {
+                format!(
+                    "ag-memory memory transfer {} --from {} --to {}",
+                    c.memory_id, c.from_project_id, c.to_project_id
+                )
+            })
+            .collect();
+        let attr_ok = remaining_plans.is_empty() && mem_candidates.is_empty();
+        if !attr_ok {
+            ok_all = false;
+        }
+        checks.push(serde_json::json!({
+            "check": "attribution",
+            "ok": attr_ok,
+            "split_wal_count": remaining_plans.len(),
+            "split_wal_plans": remaining_plans,
+            "cross_project_memory_candidates": mem_candidates,
+            "suggested_commands": suggested_commands,
+            "rehome_report": rehome_report,
+        }));
+    }
+
+    // 7. Optional offline gitleaks audit across ALL statuses (INCLUDING cold_archived!)
     if run_gitleaks {
         let gl_status = run_offline_gitleaks_audit(layout)?;
         if !gl_status["ok"].as_bool().unwrap_or(false) {

@@ -5,6 +5,7 @@ mod wal;
 
 pub use index::FtsParityReport;
 pub use memories::{row_to_memory_full, NewMemoryInput, SELECT_MEMORY_FULL};
+pub use wal::RehomeWalEventInput;
 
 use crate::fs_sec::{assert_not_symlink, enforce_file_mode_0600, ensure_dir_secure};
 use crate::pin_guard::register_pin_udf;

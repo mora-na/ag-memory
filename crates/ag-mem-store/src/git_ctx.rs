@@ -9,7 +9,7 @@ pub enum ResolveMode {
     ExplicitMcp,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WorkspaceContext {
     pub project_id: String,
     pub slug: String,

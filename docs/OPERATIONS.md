@@ -1,4 +1,4 @@
-# `ag-memory` Operations Runbook (v10.0.0 / Schema v10 / Config v4 / Envelope v4)
+# `ag-memory` Operations Runbook (v10.0.0 / Schema v11 / Config v4 / Envelope v4)
 
 ## 1. Installation & PATH
 
@@ -12,7 +12,7 @@ cargo build --release
 Ensure `~/.gemini/config/plugins/ag-memory/bin` is on your shell `PATH`, or invoke the full binary path `~/.gemini/config/plugins/ag-memory/bin/ag-memory`.
 
 `install` automatically:
-1. Creates a full online SQLite Backup v2 (including `telemetry.db`) at `${DATA_DIR}/backups/pre-v10-<ts>/` before running the chained Schema v8/v9 → v10 migration and compacting `config.toml` v1/v2/v3 → sparse v4.
+1. Creates a full online SQLite Backup v2 (including `telemetry.db`) at `${DATA_DIR}/backups/pre-v11-<ts>/` before running the chained Schema v8/v9/v10 → v11 migration and compacting `config.toml` v1/v2/v3 → sparse v4.
 2. Preserves valid user overrides (such as `gc.sidecar_read_only_paths`, migrating `drift.auto_archive_days` → `drift.stale_drift_task_days`) while pruning removed legacy keys (`gc.spawn_guard_sec`, `drift.pathless_review_days`, etc.) and unchanged defaults.
 3. Renders installed `mcp_config.json` with canonical absolute binary path and `env.AG_MEMORY_DIR`.
 4. Updates `MANIFEST.sha256` and verifies it bidirectionally (moving untracked legacy files to `~/.Trash`).
@@ -89,8 +89,10 @@ Commands: `ag-memory synonyms check | show | init | test "<query>"`.
 ## 5. Observability, Sidecar Sync, Verification & Diagnostics
 
 ```bash
-~/.gemini/config/plugins/ag-memory/bin/ag-memory doctor --gitleaks --source-dir . --plugin-dir ~/.gemini/config/plugins/ag-memory
+~/.gemini/config/plugins/ag-memory/bin/ag-memory doctor --check-attribution --gitleaks --source-dir . --plugin-dir ~/.gemini/config/plugins/ag-memory
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory doctor --sync-sidecar
+~/.gemini/config/plugins/ag-memory/bin/ag-memory memory transfer <M-id> --from <src_pid_or_path> --to <dst_pid_or_path> [--keep-pin]
+~/.gemini/config/plugins/ag-memory/bin/ag-memory wal rehome [--conv <id>] [--from <src>] [--to <dst>] [--dry-run]
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory diagnose --workspace <repo> --days 14
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory gc-now --workspace <repo> --dry-run
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory verify <M-id> --workspace <repo>
@@ -98,36 +100,36 @@ Commands: `ag-memory synonyms check | show | init | test "<query>"`.
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory logs --component gc_gate --limit 20
 ```
 
-- **`doctor --fix` safety boundary**: `doctor --fix` repairs SQLite/FTS/schema state and trashes orphan `-wal`/`-shm` sidecar files under `${DATA_DIR}` only and **never** mutates `~/.gemini/config/**`. Run `doctor --sync-sidecar` (or `install`) explicitly when `sidecar_sandbox` or `sidecar_config` reports drift.
+- **`doctor --fix` safety boundary**: `doctor --fix` repairs SQLite/FTS/schema state and trashes orphan `-wal`/`-shm` sidecar files under `${DATA_DIR}` only, **never** mutates `~/.gemini/config/**`, and **never** auto-transfers formal memories (with `--check-attribution --fix` it only rehomes split-brain pending WAL events and prints suggested `memory transfer` commands). Run `doctor --sync-sidecar` (or `install`) explicitly when `sidecar_sandbox` or `sidecar_config` reports drift.
 - **`doctor --gitleaks`**: scans `active`, `cold_archived`, `conflict`, `archived`, `superseded`, and `wal_events` across all vaults.
 - **Dreaming & verification**: `gc-gate --trigger=cron|manual` runs priority-tiered readiness (`WalDue > DriftDue > PeriodicAuditDue`), independent governance cooldown, run-keyed settlement, and `bg_sweep_interval_sec` `__global__.db` sweep. `gc-now` performs lightweight local sweep & accurate `--dry-run` readiness evaluation; manual spawn dispatch uses `ag-memory gc-gate --trigger=manual -- ...`. Use `verify` to refresh lexical code anchors / clear `unverified_ttl`, and `unarchive` (or MCP `mutate(action="restore")`) to bring a `cold_archived` memory back to `active`.
 - **Sidecar logs**: `~/.gemini/antigravity/sidecar_data/ag-memory-gc/logs/sidecar.log`.
 
-## 6. Cross-Version Rollback Runbook (v10 → v9, 3-Plane)
+## 6. Cross-Version Rollback Runbook (v11 → v10, 3-Plane)
 
-v10 `ag-memory restore` intentionally fails closed (`SCHEMA_MISMATCH`) on a v9 snapshot so v9/v10 planes are never mixed. To roll back cleanly using the pre-migration backup created at `${DATA_DIR}/backups/pre-v10-<ts>/`:
+`ag-memory restore` intentionally fails closed (`SCHEMA_MISMATCH`) on an older snapshot so mismatched planes are never mixed. To roll back cleanly using the pre-migration backup created at `${DATA_DIR}/backups/pre-v11-<ts>/`:
 
-1. Move the live v10 data planes aside using `safe-trash` (never `rm`):
+1. Move the live v11 data planes aside using `safe-trash` (never `rm`):
    ```bash
    safe-trash "${DATA_DIR}/runtime.db" "${DATA_DIR}/runtime.db-wal" "${DATA_DIR}/runtime.db-shm" \
      "${DATA_DIR}/telemetry.db" "${DATA_DIR}/telemetry.db-wal" "${DATA_DIR}/telemetry.db-shm" \
      "${DATA_DIR}/config.toml" "${DATA_DIR}/vaults"/*.db "${DATA_DIR}/vaults"/*.db-wal "${DATA_DIR}/vaults"/*.db-shm
    ```
    *(Skip any `-wal`/`-shm` files that do not exist.)*
-2. Restore the full pre-v10 snapshot (all 3 planes + config):
+2. Restore the full pre-v11 snapshot (all 3 planes + config):
    ```bash
-   cp "${DATA_DIR}/backups/pre-v10-<ts>/runtime.db" "${DATA_DIR}/runtime.db"
-   cp "${DATA_DIR}/backups/pre-v10-<ts>/telemetry.db" "${DATA_DIR}/telemetry.db"
-   cp "${DATA_DIR}/backups/pre-v10-<ts>/config.toml" "${DATA_DIR}/config.toml"
-   cp "${DATA_DIR}/backups/pre-v10-<ts>/vaults/"*.db "${DATA_DIR}/vaults/"
+   cp "${DATA_DIR}/backups/pre-v11-<ts>/runtime.db" "${DATA_DIR}/runtime.db"
+   cp "${DATA_DIR}/backups/pre-v11-<ts>/telemetry.db" "${DATA_DIR}/telemetry.db"
+   cp "${DATA_DIR}/backups/pre-v11-<ts>/config.toml" "${DATA_DIR}/config.toml"
+   cp "${DATA_DIR}/backups/pre-v11-<ts>/vaults/"*.db "${DATA_DIR}/vaults/"
    ```
    *(Restore `synonyms.toml` from the backup directory if needed.)*
-3. Reinstall or switch back to the v9.0.0 binary and verify:
+3. Reinstall or switch back to the previous binary and verify:
    ```bash
    ag-memory doctor
    ```
-   Confirm `"ok": true`, `"schema_version": 9`, and `fts_parity_ok: true` across every vault.
-4. Restart Antigravity so the MCP process reloads the v9 binary.
+   Confirm `"ok": true`, `"schema_version": 10`, and `fts_parity_ok: true` across every vault.
+4. Restart Antigravity so the MCP process reloads the restored binary.
 
 ## 7. Human-Only Pin Approval Workflow
 
@@ -157,3 +159,27 @@ ag-memory resolve-conflict <id> --action supersede --keep-pin ...
   ag-memory export --workspace <repo> --out dump.json
   ag-memory import --workspace <repo> --file dump.json [--restore-pinned]
   ```
+
+## 9. Cross-Project Attribution, WAL Rehome & Memory Transfer (Schema v11)
+
+When a conversation opened in Container Project A actually edits Project B, `ag-memory` resolves ownership natively across hooks, MCP, Dreaming, and Tier-0 maintenance:
+
+- **Write-time ownership gate (`record`, `mutate(update)`, `commit_dream`)**:
+  - `record` auto-redirects S1/S2 `UniqueForeign` absolute/relative paths only when called with `workspace_path` only (no explicit `project_id`, no `supersedes_id`/`target_id`, `!pinned`, and `WorkspacePolicy` allows the target), emitting `PROJECT_AUTO_REDIRECTED`. All other foreign/ambiguous/blocked cases fail closed with `CROSS_PROJECT_MISMATCH`.
+  - `mutate(action="update")` rejects foreign S1/S2 paths before `clean_paths`.
+  - `commit_dream` rejects foreign S1/S2/S3 upserts pre-transaction as `REJECTED_FOREIGN_PROJECT`.
+  - `search` emits `FOREIGN_PATHS_DETECTED:<project_id>` when explicit absolute `paths` point to another registered repository.
+- **Audit & Split-WAL Rehoming**:
+  ```bash
+  ag-memory doctor --check-attribution                # read-only audit (split WAL + relocate candidates)
+  ag-memory doctor --check-attribution --fix          # rehomes split WAL only; NEVER auto-transfers formal memories
+  ag-memory wal rehome [--conv <id>] [--from <src>] [--to <dst>] [--dry-run]
+  ```
+- **Two-Phase Formal Memory Transfer** (create in destination B first; archive source A only when destination returns `created`; preserves `hit_count`, `useful_count`, `dismissed_count`, `last_hit_at`, `last_feedback_at`):
+  ```bash
+  ag-memory memory transfer <M-id> --from <src_pid_or_path> --to <dst_pid_or_path> [--keep-pin]
+  ```
+  - Via MCP: `mutate(action="transfer", workspace_path="<src>", target_workspace_path="<dst>", memory_id="<M-id>")` (uses sorted dual-vault locks to prevent `A->B` / `B->A` deadlocks). `keep_pin` is intentionally **not exposed on MCP**; transferring `pinned=1` memories requires verified human TTY CLI with `--keep-pin`.
+- **Attribution Diagnostics & Metrics** (`ag-memory diagnose` / `inspect(action="metrics|diagnose")`):
+  - Counters: `cross_project_redirects`, `cross_project_rejects`, `cross_project_rehomed_wal`, `cross_project_transfers`.
+  - Live read-only scan fields: `split_wal_conversations`, `cross_project_memory_candidates`.

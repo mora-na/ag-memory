@@ -1,12 +1,14 @@
 use super::{
-    check_project_allowed, find_vault_for_lease, json_str_vec, DispatchTelemetryMeta, McpContext,
+    check_project_allowed, find_vault_for_lease, json_str_vec, resolve_record_write_target,
+    DispatchTelemetryMeta, McpContext,
 };
 use ag_mem_engine::{
-    gc_commit_batch_with_opts, gc_prepare_batch_with_run_id, gc_prune_all, gc_release_lease,
+    gc_commit_batch_with_policy, gc_prepare_batch_with_context, gc_prune_all, gc_release_lease,
     gc_renew_lease, op_archive, op_feedback, op_propose_pin, op_record, op_resolve_conflict,
-    op_restore, op_update, pick_ready_project_for_dream, read_code_slice, resolve_target,
-    run_tier0_sweep, AliasPatch, CommitUpsertItem, LowRiskMerge, PreparedBatch, RecordOutcome,
-    RecordRequest, ResolutionFields, UpdatePatch, VerificationItem,
+    op_restore, op_transfer_memory, op_update_with_policy, pick_ready_project_for_dream,
+    read_code_slice, resolve_target, run_tier0_sweep_with_policy, AliasPatch, CommitUpsertItem,
+    LowRiskMerge, PreparedBatch, RecordOutcome, RecordRequest, ResolutionFields, UpdatePatch,
+    VerificationItem,
 };
 use ag_mem_store::{normalize_scope_branch, OpenProfile, RuntimeStore, VaultStore};
 use ag_mem_types::{
@@ -37,16 +39,11 @@ pub(super) fn tool_record(
     cfg: &Config,
     meta: &mut DispatchTelemetryMeta,
 ) -> AppResult<Value> {
-    let scope = Scope::from_str(
-        args.get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or("project"),
-    )
-    .map_err(AppError::invalid)?;
-    let ws = args.get("workspace_path").and_then(Value::as_str);
-    let pid_arg = args.get("project_id").and_then(Value::as_str);
-    let (resolved_scope, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, scope, true)?;
-    check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
+    let plan = resolve_record_write_target(ctx, args, true)?;
+    let resolved_scope = plan.scope;
+    let wctx = plan.wctx;
+    let vp = plan.vault_path;
+    let pid = plan.project_id;
 
     let kind = MemoryKind::from_str(
         args.get("kind")
@@ -138,15 +135,36 @@ pub(super) fn tool_record(
 
     let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
     let root_path = wctx.as_ref().map(|c| c.root_path.as_str()).unwrap_or("");
-    let out = op_record(&vault, &pid, root_path, def_branch, &req, cfg)?;
+    let mut out = op_record(&vault, &pid, root_path, def_branch, &req, cfg)?;
     let resolved_slug = wctx
         .as_ref()
         .map(|c| c.slug.clone())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| GLOBAL_SLUG.to_string());
+    let now = now_ts();
+    if let Some(ref from_pid) = plan.redirected_from_project_id {
+        out.resolved_project_id = Some(pid.clone());
+        out.redirected_from_project_id = Some(from_pid.clone());
+        out.warnings
+            .push(format!("PROJECT_AUTO_REDIRECTED:{from_pid}->{pid}"));
+        ctx.telemetry.log_tool_metric(&ToolMetricRecord {
+            ts: now,
+            project_id: pid.clone(),
+            slug: resolved_slug.clone(),
+            metric_type: "cross_project_redirect".to_string(),
+            detail_json: json!({
+                "from_project_id": from_pid,
+                "from_slug": plan.redirected_from_slug,
+                "to_project_id": pid,
+                "to_slug": resolved_slug,
+                "title": req.title,
+            })
+            .to_string(),
+            ..ToolMetricRecord::default()
+        });
+    }
     meta.project_id = pid.clone();
     meta.slug = resolved_slug.clone();
-    let now = now_ts();
     emit_record_outcome_metrics(ctx, now, &pid, &resolved_slug, &req.title, &out);
     Ok(serde_json::to_value(out)?)
 }
@@ -216,6 +234,34 @@ pub(super) fn tool_mutate(
         .as_ref()
         .map(|c| c.default_branch.as_str())
         .unwrap_or("main");
+
+    if action == "transfer" {
+        let mid = args
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::invalid("memory_id is required for transfer"))?;
+        let dst_ws = args
+            .get("target_workspace_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let dst_pid_arg = args
+            .get("target_project_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        if dst_ws.is_none() && dst_pid_arg.is_none() {
+            return Err(AppError::invalid(
+                "target_workspace_path or target_project_id is required for transfer",
+            ));
+        }
+        let (_, dst_wctx, _, dst_pid) =
+            resolve_target(&ctx.layout, dst_ws, dst_pid_arg, Scope::Project, false)?;
+        check_project_allowed(ctx, dst_wctx.as_ref().map(|c| c.root_path.as_str()))?;
+        // keep_pin is ALWAYS false on MCP; pinned transfers require verified human CLI --keep-pin.
+        let outcome =
+            op_transfer_memory(&ctx.layout, &pid, &dst_pid, mid, false, &ctx.policy, cfg)?;
+        return Ok(serde_json::to_value(outcome)?);
+    }
+
     let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
 
     match action {
@@ -228,7 +274,16 @@ pub(super) fn tool_mutate(
                 Some(v) => serde_json::from_value(v.clone())?,
                 None => return Err(AppError::invalid("patch object is required for update")),
             };
-            let updated = op_update(&vault, &pid, root_path, mid, &patch, cfg)?;
+            let updated = op_update_with_policy(
+                &vault,
+                &pid,
+                root_path,
+                mid,
+                &patch,
+                cfg,
+                Some(&ctx.layout),
+                Some(&ctx.policy),
+            )?;
             Ok(json!({
                 "action": "updated",
                 "memory_id": updated.memory.id,
@@ -365,7 +420,7 @@ pub(super) fn tool_gc_ops(
                     OpenProfile::McpRw,
                 )?)
             };
-            let rep = run_tier0_sweep(
+            let rep = run_tier0_sweep_with_policy(
                 &vault,
                 rt_opt.as_ref(),
                 &pid,
@@ -373,6 +428,7 @@ pub(super) fn tool_gc_ops(
                 def_br,
                 cfg,
                 cfg.drift.gc_sweep_deadline_sec * 1000,
+                &ctx.policy,
             )?;
             Ok(serde_json::to_value(rep)?)
         }
@@ -428,9 +484,11 @@ pub(super) fn tool_gc_ops(
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
             let rt =
                 RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
-            let batch = gc_prepare_batch_with_run_id(
+            let batch = gc_prepare_batch_with_context(
                 &vault,
                 Some(&rt),
+                Some(&ctx.layout),
+                Some(&ctx.policy),
                 &pid,
                 &slug,
                 &root_path,
@@ -537,7 +595,7 @@ pub(super) fn tool_gc_ops(
             let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
             let rt =
                 RuntimeStore::open_with_profile_rw(&ctx.layout.runtime_db(), OpenProfile::McpRw)?;
-            let res = gc_commit_batch_with_opts(
+            let res = gc_commit_batch_with_policy(
                 &vault,
                 Some(&rt),
                 lid,
@@ -550,15 +608,14 @@ pub(super) fn tool_gc_ops(
                 &verifications,
                 final_batch,
                 cfg,
+                &ctx.policy,
             )?;
             if let Some(rej) = res.get("rejected_items").and_then(Value::as_array) {
                 for item in rej {
-                    let metric_type = if item.get("code").and_then(Value::as_str)
-                        == Some("DROPPED_SCOPE_MISMATCH")
-                    {
-                        "scope_mismatch"
-                    } else {
-                        "quality_gate_reject"
+                    let metric_type = match item.get("code").and_then(Value::as_str) {
+                        Some("DROPPED_SCOPE_MISMATCH") => "scope_mismatch",
+                        Some("REJECTED_FOREIGN_PROJECT") => "cross_project_reject",
+                        _ => "quality_gate_reject",
                     };
                     ctx.telemetry.log_tool_metric(&ToolMetricRecord {
                         ts: now_ts(),
@@ -613,10 +670,7 @@ mod tests {
         let normal = RecordOutcome {
             action: "created".to_string(),
             memory_id: "M-ok".to_string(),
-            warnings: Vec::new(),
-            reconcile_token: None,
-            candidates: Vec::new(),
-            reject_code: None,
+            ..RecordOutcome::default()
         };
         emit_record_outcome_metrics(&ctx, now_ts(), "proj-123", "acme-svc", "Clean record", &normal);
 
@@ -624,19 +678,15 @@ mod tests {
             action: "created".to_string(),
             memory_id: "M-sm".to_string(),
             warnings: vec!["SCOPE_MISMATCH_SUGGEST_GLOBAL: host path".to_string()],
-            reconcile_token: None,
-            candidates: Vec::new(),
-            reject_code: None,
+            ..RecordOutcome::default()
         };
         emit_record_outcome_metrics(&ctx, now_ts(), "proj-123", "acme-svc", "Host path note", &mismatch);
 
         let rej = RecordOutcome {
             action: "rejected".to_string(),
-            memory_id: String::new(),
             warnings: vec!["REJECTED_TAUTOLOGICAL_WHY: test".to_string()],
-            reconcile_token: None,
-            candidates: Vec::new(),
             reject_code: Some("REJECTED_TAUTOLOGICAL_WHY".to_string()),
+            ..RecordOutcome::default()
         };
 
         emit_record_outcome_metrics(&ctx, now_ts(), "proj-123", "acme-svc", "Test reject", &rej);

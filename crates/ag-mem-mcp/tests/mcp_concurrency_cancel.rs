@@ -808,12 +808,12 @@ fn mcp_all_6_tools_trust_hit_buffer_ro_pool_and_canonical_scope_key() {
         .unwrap();
     let proj = rt.list_projects().unwrap().into_iter().next().unwrap();
     drop(rt);
-    let k_ws = ag_mem_mcp::dispatch::write_scope_key(
+    let k_ws = ag_mem_mcp::dispatch::write_scope_keys(
         &ctx_obj,
         "record",
         &json!({ "workspace_path": ws.to_string_lossy() }),
     );
-    let k_pid = ag_mem_mcp::dispatch::write_scope_key(
+    let k_pid = ag_mem_mcp::dispatch::write_scope_keys(
         &ctx_obj,
         "record",
         &json!({ "project_id": proj.project_id }),

@@ -2,9 +2,12 @@ pub mod commit;
 pub mod fsm;
 pub mod gate;
 pub mod prepare;
+pub mod rehome;
 pub mod work_plan;
 
-pub use commit::{gc_commit_batch, gc_commit_batch_with_opts, VerificationItem};
+pub use commit::{
+    gc_commit_batch, gc_commit_batch_with_opts, gc_commit_batch_with_policy, VerificationItem,
+};
 pub use fsm::{
     is_in_governance_cooldown, settle_dispatch_run, DispatchPriorityTier, SettleOutcome,
     SettleTrigger,
@@ -14,7 +17,12 @@ pub use gate::{
     pick_ready_project_for_dream, run_gc_gate, run_gc_gate_with_opts, ProjectReadiness,
 };
 pub use prepare::{
-    gc_prepare_batch, gc_prepare_batch_with_run_id, gc_release_lease, gc_renew_lease,
+    gc_prepare_batch, gc_prepare_batch_with_context, gc_prepare_batch_with_run_id,
+    gc_release_lease, gc_renew_lease,
+};
+pub use rehome::{
+    detect_split_wal_plans, reconcile_split_wal_sessions, split_conv_ids_for_project,
+    SplitWalEventRef, SplitWalRehomePlan, WalRehomeReport,
 };
 pub use work_plan::{
     build_compact_code_evidence, plan_project_dream_work, select_maintenance_tasks,

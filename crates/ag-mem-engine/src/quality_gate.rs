@@ -566,13 +566,18 @@ pub fn check_scope_mismatch(
     }
 
     let root = Path::new(root_path);
+    let root_readable = ag_mem_store::is_root_readable(root_path);
     let any_path_exists_in_repo = !root_path.is_empty()
-        && clean_paths.iter().any(|p| {
-            let trimmed = p.trim();
-            !trimmed.is_empty()
-                && trimmed != "."
-                && ag_mem_store::resolve_contained_path(root, trimmed).is_some()
-        });
+        && (!root_readable
+            || clean_paths.iter().any(|p| {
+                let trimmed = p.trim();
+                !trimmed.is_empty()
+                    && trimmed != "."
+                    && ag_mem_store::resolve_contained_path(root, trimmed).is_some_and(|full| {
+                        std::fs::symlink_metadata(&full)
+                            .is_ok_and(|m| !m.file_type().is_symlink())
+                    })
+            }));
 
     if !clean_paths.is_empty() && any_path_exists_in_repo {
         return ScopeMismatchReport {

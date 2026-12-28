@@ -65,9 +65,24 @@ fn v8_to_v9_migration_backup_compaction_and_rollback() {
 
     let rt = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::AdminRw).unwrap();
     rt.conn()
-        .execute(
-            "UPDATE runtime_meta SET value = '8' WHERE key = 'schema_version'",
-            [],
+        .execute_batch(
+            "DROP TABLE IF EXISTS session_projects;
+             DROP TABLE IF EXISTS session_seen;
+             CREATE TABLE session_seen (
+                 conv_hash TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL DEFAULT '',
+                 is_isolated_gate INTEGER NOT NULL DEFAULT 0 CHECK (is_isolated_gate IN (0, 1)),
+                 isolation_state TEXT NOT NULL DEFAULT 'unknown',
+                 has_file_edits INTEGER NOT NULL DEFAULT 0 CHECK (has_file_edits IN (0, 1)),
+                 user_why TEXT NOT NULL DEFAULT '',
+                 user_why_seq INTEGER NOT NULL DEFAULT 0,
+                 flushed_why_seq INTEGER NOT NULL DEFAULT 0,
+                 last_failed_cats_json TEXT NOT NULL DEFAULT '[]',
+                 transcript_inode INTEGER NOT NULL DEFAULT 0,
+                 transcript_offset INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL
+             ) STRICT;
+             UPDATE runtime_meta SET value = '8' WHERE key = 'schema_version';",
         )
         .unwrap();
     let gv =
@@ -145,9 +160,9 @@ min_score = 0.45
     assert_eq!(inst["migration"]["migrated"], true);
     assert_eq!(inst["migration"]["config_compacted"], true);
 
-    let bdir_str = inst["migration"]["pre_v10_backup"]
+    let bdir_str = inst["migration"]["pre_migration_backup"]
         .as_str()
-        .expect("expected pre_v10_backup path");
+        .expect("expected pre_migration_backup path");
     let bdir = std::path::Path::new(bdir_str);
     assert!(bdir.join("runtime.db").exists(), "pre-v10 backup must include runtime.db");
     assert!(bdir.join("telemetry.db").exists(), "pre-v10 backup must include telemetry.db");
@@ -1583,7 +1598,7 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
         "expected dreaming-and-v9.md trashed: {inst}"
     );
     assert!(!plugin_dir.join("skills/memory-ops/references/dreaming-and-v9.md").exists());
-    assert!(plugin_dir.join("skills/memory-ops/references/dreaming-and-v10.md").exists());
+    assert!(plugin_dir.join("skills/memory-ops/references/dreaming-and-v11.md").exists());
     let installed_plugin: Value =
         serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("plugin.json")).unwrap())
             .unwrap();
@@ -1650,7 +1665,7 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
     assert_eq!(doc["schema_version"], SCHEMA_VERSION);
 
     // Pre-v10 backup restore MUST fail closed with SCHEMA_MISMATCH
-    let bdir_str = inst["migration"]["pre_v10_backup"].as_str().unwrap();
+    let bdir_str = inst["migration"]["pre_migration_backup"].as_str().unwrap();
     let mismatch = Command::new(bin())
         .env("HOME", &fake_home)
         .arg("--data-dir")

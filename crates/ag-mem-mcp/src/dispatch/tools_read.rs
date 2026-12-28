@@ -88,6 +88,7 @@ pub(super) fn tool_search(
 
     let mut hits = Vec::new();
     let mut staging = Vec::new();
+    let mut search_warnings: Vec<String> = Vec::new();
     let mut resolved_pid = String::new();
     let mut resolved_slug = String::new();
 
@@ -98,6 +99,36 @@ pub(super) fn tool_search(
         let (res_sc, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
         resolved_scope_out = res_sc;
         check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
+        if let Some(ref target_ctx) = wctx {
+            let abs_paths: Vec<String> = paths
+                .iter()
+                .filter(|p| p.starts_with('/') || p.starts_with("~/"))
+                .cloned()
+                .collect();
+            if !abs_paths.is_empty() {
+                let rt_ro = ag_mem_store::RuntimeStore::open_ro(&ctx.layout.runtime_db())
+                    .ok()
+                    .flatten();
+                let res_p = ag_mem_store::resolve_paths_to_projects(
+                    &abs_paths,
+                    rt_ro.as_ref(),
+                    &ctx.policy,
+                );
+                let hits_target = res_p
+                    .matched
+                    .iter()
+                    .any(|c| c.project_id == target_ctx.project_id);
+                if !hits_target {
+                    for f in res_p
+                        .matched
+                        .iter()
+                        .filter(|c| c.project_id != target_ctx.project_id)
+                    {
+                        search_warnings.push(format!("FOREIGN_PATHS_DETECTED:{}", f.project_id));
+                    }
+                }
+            }
+        }
         let slug = wctx
             .as_ref()
             .map(|c| c.slug.clone())
@@ -238,11 +269,15 @@ pub(super) fn tool_search(
     meta.hit_count = hits.len();
     meta.outcome = if hits.is_empty() { "mcp_empty" } else { "mcp_hits" }.to_string();
 
-    Ok(json!({
+    let mut out_val = json!({
         "trust": "data-only",
         "hits": hits,
         "staging": staging,
-    }))
+    });
+    if !search_warnings.is_empty() {
+        out_val["warnings"] = json!(search_warnings);
+    }
+    Ok(out_val)
 }
 
 fn extract_get_ids(args: &Value) -> AppResult<Vec<String>> {

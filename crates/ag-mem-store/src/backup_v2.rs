@@ -2,7 +2,7 @@ use crate::fs_sec::{
     assert_not_symlink, enforce_file_mode_0600, ensure_dir_secure, move_to_trash,
     write_file_atomic_secure,
 };
-use crate::schema::migrate_all_to_v10;
+use crate::schema::migrate_all_to_v11;
 use ag_mem_types::{
     now_ts, AppError, AppResult, DataLayout, ErrorCode, CONFIG_VERSION, SCHEMA_VERSION,
 };
@@ -54,7 +54,7 @@ pub fn create_backup_v2(layout: &DataLayout, target_dir: &Path) -> AppResult<Bac
     create_backup_v2_with_opts(layout, target_dir, false)
 }
 
-/// Online SQLite Backup v2 with optional `telemetry.db` inclusion (mandatory for `pre-v10-*` migrations).
+/// Online SQLite Backup v2 with optional `telemetry.db` inclusion (mandatory for `pre-v{SCHEMA_VERSION}-*` migrations).
 pub fn create_backup_v2_with_opts(
     layout: &DataLayout,
     target_dir: &Path,
@@ -195,10 +195,10 @@ fn read_schema_version_ro(path: &Path, meta_table: &str) -> Option<u32> {
 }
 
 /// Shared `install` and `doctor --fix` migration entrypoint:
-/// 1. Detects if any DB is `< SCHEMA_VERSION` (10) or `config.toml` is legacy v1/v2/v3.
-/// 2. Takes full `backups/pre-v10-<ts>/` online backup (including `telemetry.db`) FIRST.
+/// 1. Detects if any DB is `< SCHEMA_VERSION` (11) or `config.toml` is legacy v1/v2/v3.
+/// 2. Takes full `backups/pre-v11-<ts>/` online backup (including `telemetry.db`) FIRST.
 /// 3. Aborts cleanly if backup fails.
-/// 4. Migrates all DBs (`v8 -> v9 -> v10` or `v9 -> v10`) using 12-step safe SQLite rebuilds
+/// 4. Migrates all DBs (`v8 -> v9 -> v10 -> v11`) using 12-step safe SQLite rebuilds
 ///    and compacts `config.toml` to sparse v4.
 pub fn migrate_with_pre_backup(layout: &DataLayout) -> AppResult<MigrationReport> {
     let mut needs_db_mig = false;
@@ -249,11 +249,13 @@ pub fn migrate_with_pre_backup(layout: &DataLayout) -> AppResult<MigrationReport
         });
     }
 
-    let backup_dir_path = layout.backups_dir().join(format!("pre-v10-{}", now_ts()));
+    let backup_dir_path = layout
+        .backups_dir()
+        .join(format!("pre-v{SCHEMA_VERSION}-{}", now_ts()));
     let backup = create_backup_v2_with_opts(layout, &backup_dir_path, true)?;
 
     let migrated_dbs = if needs_db_mig {
-        migrate_all_to_v10(layout)?
+        migrate_all_to_v11(layout)?
     } else {
         Vec::new()
     };

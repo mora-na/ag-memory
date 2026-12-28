@@ -447,34 +447,45 @@ pub struct ProjectRootRecord {
     pub last_seen_at: i64,
 }
 
+/// Conversation-wide session metadata (normalized; per-project state lives in `SessionProjectRecord`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionSeenRecord {
     pub conv_hash: String,
-    pub project_id: String,
     pub is_isolated_gate: bool,
     pub isolation_state: String,
-    pub has_file_edits: bool,
     pub user_why: String,
     pub user_why_seq: i64,
-    pub flushed_why_seq: i64,
-    pub last_failed_cats: Vec<String>,
     pub transcript_inode: i64,
     pub transcript_offset: i64,
     pub compact_inode: i64,
     pub compact_offset: i64,
     pub session_turn_seq: i64,
     pub last_user_input_hash: String,
+    pub last_initial_steps: i64,
+    pub last_conclusion_hash: String,
+    pub conclusion_emit_count: i64,
+    pub updated_at: i64,
+}
+
+/// Per-`(conv_hash, project_id)` session activity, recall prefetch, command-failure,
+/// and 3-Zone index injection state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionProjectRecord {
+    pub conv_hash: String,
+    pub project_id: String,
+    pub edit_count: i64,
+    pub cmd_count: i64,
+    pub plan_count: i64,
+    pub flushed_why_seq: i64,
+    pub last_failed_cats: Vec<String>,
+    pub queried_paths: Vec<String>,
     pub last_index_epoch: i64,
     pub last_critical_epoch: i64,
     pub last_index_hash: String,
     pub last_index_turn: i64,
     pub last_index_step: i64,
     pub last_index_ts: i64,
-    pub last_initial_steps: i64,
-    pub queried_paths: Vec<String>,
-    pub last_conclusion_hash: String,
-    pub conclusion_emit_count: i64,
-    pub updated_at: i64,
+    pub last_touched_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

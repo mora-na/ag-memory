@@ -325,14 +325,18 @@ fn ac10_compact_four_signals_and_debounce() {
 
     // S4: >= 40 steps AND >= 1800s elapsed triggers immediate reinject
     let srow = rt.get_session_seen(&chash).unwrap().unwrap();
-    rt.record_session_index_injected(
+    let sp = rt
+        .get_session_project(&chash, &ctx.project_id)
+        .unwrap()
+        .unwrap();
+    rt.record_session_project_index_injected(
         &chash,
-        &srow.project_id,
+        &sp.project_id,
         &srow.isolation_state,
-        srow.last_index_epoch,
-        srow.last_critical_epoch,
-        &srow.last_index_hash,
-        srow.last_index_turn,
+        sp.last_index_epoch,
+        sp.last_critical_epoch,
+        &sp.last_index_hash,
+        sp.last_index_turn,
         4,
         now - 1900,
         srow.last_initial_steps,
@@ -719,8 +723,9 @@ fn regression_compact_cursor_isolated_legacy_pid_synced_and_scoped_prefetch() {
         &cfg,
     )
     .unwrap();
-    let s_after = rt.get_session_seen(&ch).unwrap().unwrap();
-    assert_eq!(s_after.project_id, legacy_pid);
+    let sp_after = rt.get_session_project(&ch, &legacy_pid).unwrap().unwrap();
+    assert_eq!(sp_after.project_id, legacy_pid);
+    assert!(sp_after.plan_count >= 1);
 
     // 3. get(unrelated) & empty search({}) must NOT bless legacy-billing/ as prefetched
     handle_post_tool_use(
@@ -985,14 +990,18 @@ fn structured_compact_detection_mid_turn_s3_s1_gate_and_partial_ownership() {
 
     // 6. S4 via transcript step_index even when initial_num_steps is omitted
     let s_pre_s4 = rt.get_session_seen(&ch).unwrap().unwrap();
-    rt.record_session_index_injected(
+    let sp_pre_s4 = rt
+        .get_session_project(&ch, &wctx.project_id)
+        .unwrap()
+        .unwrap();
+    rt.record_session_project_index_injected(
         &ch,
-        &s_pre_s4.project_id,
+        &sp_pre_s4.project_id,
         "root",
-        s_pre_s4.last_index_epoch,
-        s_pre_s4.last_critical_epoch,
-        &s_pre_s4.last_index_hash,
-        s_pre_s4.last_index_turn,
+        sp_pre_s4.last_index_epoch,
+        sp_pre_s4.last_critical_epoch,
+        &sp_pre_s4.last_index_hash,
+        sp_pre_s4.last_index_turn,
         7,
         now_ts() - 2000,
         7,
@@ -1027,9 +1036,10 @@ fn structured_compact_detection_mid_turn_s3_s1_gate_and_partial_ownership() {
     assert_eq!(s4.outcome, "compact_s4_long");
 
     // 7. Partial ownership: capture_hooks columns survive recall_hooks updates
-    rt.mark_session_has_file_edits(&ch, now_ts()).unwrap();
+    rt.record_session_project_activity(&ch, &wctx.project_id, 1, 0, 0, now_ts())
+        .unwrap();
     rt.update_transcript_cursor(&ch, 99, 123, now_ts()).unwrap();
-    rt.record_session_conclusion(&ch, &wctx.project_id, "hash-conc", now_ts())
+    rt.record_session_conclusion(&ch, "hash-conc", now_ts())
         .unwrap();
     handle_pre_invocation(
         &HookPayload {
@@ -1045,7 +1055,7 @@ fn structured_compact_detection_mid_turn_s3_s1_gate_and_partial_ownership() {
     )
     .unwrap();
     let final_s = rt.get_session_seen(&ch).unwrap().unwrap();
-    assert!(final_s.has_file_edits);
+    assert!(rt.has_any_session_file_edits(&ch).unwrap());
     assert_eq!(final_s.transcript_inode, 99);
     assert_eq!(final_s.transcript_offset, 123);
     assert_eq!(final_s.last_conclusion_hash, "hash-conc");
@@ -1136,13 +1146,13 @@ fn subagent_edits_skip_zone3_metric_and_get_fallbacks_track_prefetch() {
         )
         .unwrap();
     assert_eq!(wal_cnt, 1, "subagent edit must still append WAL");
-    let sub_seen = rt
-        .get_session_seen(&conv_hash("sub-z3"))
+    let sub_sp = rt
+        .get_session_project(&conv_hash("sub-z3"), &ctx.project_id)
         .unwrap()
-        .expect("subagent session_seen row must exist after file_edit");
+        .expect("subagent session_projects row must exist after file_edit");
     assert!(
-        sub_seen.has_file_edits,
-        "subagent edit must still mark session_seen.has_file_edits == true"
+        sub_sp.edit_count > 0,
+        "subagent edit must still increment session_projects.edit_count"
     );
     // 1b. Read-only subagent (no file edits) is skipped on run_command and Stop
     let ro_cmd = handle_post_tool_use(
@@ -1255,7 +1265,11 @@ fn subagent_edits_skip_zone3_metric_and_get_fallbacks_track_prefetch() {
         .unwrap();
         assert_eq!(res.outcome, "mcp_prefetch_tracked");
         let ch = conv_hash(&cid);
-        let qp = rt.get_session_seen(&ch).unwrap().unwrap().queried_paths;
+        let qp = rt
+            .get_session_project(&ch, &ctx.project_id)
+            .unwrap()
+            .unwrap()
+            .queried_paths;
         assert!(
             qp.iter().any(|k| k == "mod:pay-core")
                 && qp.iter().any(|k| k == "src/pay-core/Settle.rs"),

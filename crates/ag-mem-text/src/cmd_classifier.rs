@@ -1,15 +1,37 @@
 use crate::security::redact_secrets;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TechStack {
+    Rust,
+    Java,
+    Node,
+    Python,
+    Go,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandClassification {
     pub category: String,
     pub skeleton: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandAnalysis {
+    pub classification: CommandClassification,
+    pub effective_cwd_hints: Vec<String>,
+    pub tech_stacks: Vec<TechStack>,
+}
+
 /// Quote/pipe/`rtk`-aware native command classifier.
 /// Returns `None` for pure read-only commands; returns `Some(CommandClassification)` for
 /// mutating/build/test/git-write/deploy/install commands.
 pub fn classify_command(cmd: &str) -> Option<CommandClassification> {
+    analyze_command(cmd).map(|a| a.classification)
+}
+
+/// Full command analysis returning classification, mutating-segment effective CWD hints,
+/// and strong ecosystem tech stacks (excludes generic scripting runtimes like `python3`/`node`).
+pub fn analyze_command(cmd: &str) -> Option<CommandAnalysis> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return None;
@@ -18,32 +40,100 @@ pub fn classify_command(cmd: &str) -> Option<CommandClassification> {
     let segments = split_shell_segments(trimmed);
     let mut chosen_cat: Option<&'static str> = None;
     let mut skeletons: Vec<String> = Vec::new();
+    let mut effective_cwd_hints: Vec<String> = Vec::new();
+    let mut tech_stacks: Vec<TechStack> = Vec::new();
+    let mut running_cwd: Option<String> = None;
+
+    let push_hint = |hints: &mut Vec<String>, raw: &str| {
+        let t = raw.trim().trim_end_matches('/');
+        if !t.is_empty() && t != "." && t != "-" && !hints.iter().any(|h| h == t) {
+            hints.push(t.to_string());
+        }
+    };
+    let push_stack = |stacks: &mut Vec<TechStack>, st: TechStack| {
+        if !stacks.contains(&st) {
+            stacks.push(st);
+        }
+    };
 
     for seg in &segments {
+        let mut seg_hints: Vec<String> = Vec::new();
         for subshell in extract_subshells(seg) {
-            if let Some(sub_cls) = classify_command(&subshell) {
-                let cat_static = intern_category(&sub_cls.category);
+            if let Some(sub_an) = analyze_command(&subshell) {
+                let cat_static = intern_category(&sub_an.classification.category);
                 chosen_cat = Some(higher_priority(chosen_cat, cat_static));
-                skeletons.push(sub_cls.skeleton);
+                skeletons.push(sub_an.classification.skeleton);
+                for h in sub_an.effective_cwd_hints {
+                    push_hint(&mut effective_cwd_hints, &h);
+                }
+                for s in sub_an.tech_stacks {
+                    push_stack(&mut tech_stacks, s);
+                }
             }
         }
         let has_redir = segment_has_output_redirect(seg);
         let tokens = tokenize_shell_segment(seg);
+        extract_wrapper_cwd_hints(&tokens, &mut seg_hints);
         let core = strip_wrappers(&tokens);
         if core.is_empty() {
             if has_redir {
                 chosen_cat = Some(higher_priority(chosen_cat, "file_op"));
                 skeletons.push("redirect".to_string());
+                for h in seg_hints {
+                    push_hint(&mut effective_cwd_hints, &h);
+                }
+                if let Some(ref rc) = running_cwd {
+                    push_hint(&mut effective_cwd_hints, rc);
+                }
             }
             continue;
         }
         let prog = basename_lower(&core[0]);
+        if matches!(prog.as_str(), "cd" | "pushd") && !has_redir {
+            if let Some(dir_arg) = core.get(1).map(|s| s.as_str()).filter(|s| !s.starts_with('-')) {
+                if dir_arg == "-" {
+                    running_cwd = None;
+                } else if dir_arg.starts_with('/') || dir_arg.starts_with('~') {
+                    running_cwd = Some(dir_arg.to_string());
+                } else if let Some(ref base) = running_cwd {
+                    running_cwd = Some(format!("{}/{}", base.trim_end_matches('/'), dir_arg));
+                } else {
+                    running_cwd = Some(dir_arg.to_string());
+                }
+            }
+            continue;
+        }
+        if prog == "popd" && !has_redir {
+            running_cwd = None;
+            continue;
+        }
+
+        // Extract runner/tool target directory hints BEFORE unwrapping runners like `uv --directory X run ...`
+        extract_tool_cwd_hints(&prog, &core, &mut seg_hints);
+
         // Recursive unwrapping for `sh -c "..."`, `bash -c "..."`, `uv run ...`, `npx ...`, `pnpx ...`, `bunx ...`
         if let Some(unwrapped) = try_unwrap_runner(&prog, &core) {
-            if let Some(inner_cls) = classify_command(&unwrapped) {
-                let cat_static = intern_category(&inner_cls.category);
+            if let Some(inner_an) = analyze_command(&unwrapped) {
+                let cat_static = intern_category(&inner_an.classification.category);
                 chosen_cat = Some(higher_priority(chosen_cat, cat_static));
-                skeletons.push(inner_cls.skeleton);
+                skeletons.push(inner_an.classification.skeleton);
+                if let Some(st) = infer_tech_stack(&prog) {
+                    push_stack(&mut tech_stacks, st);
+                }
+                for st in inner_an.tech_stacks {
+                    push_stack(&mut tech_stacks, st);
+                }
+                if !seg_hints.is_empty() {
+                    for h in seg_hints {
+                        push_hint(&mut effective_cwd_hints, &h);
+                    }
+                } else if !inner_an.effective_cwd_hints.is_empty() {
+                    for h in inner_an.effective_cwd_hints {
+                        push_hint(&mut effective_cwd_hints, &h);
+                    }
+                } else if let Some(ref rc) = running_cwd {
+                    push_hint(&mut effective_cwd_hints, rc);
+                }
                 continue;
             }
         }
@@ -53,16 +143,264 @@ pub fn classify_command(cmd: &str) -> Option<CommandClassification> {
         if let Some(cat) = seg_cat {
             chosen_cat = Some(higher_priority(chosen_cat, cat));
             skeletons.push(build_skeleton(&prog, &core[1..]));
+            if let Some(st) = infer_tech_stack(&prog) {
+                push_stack(&mut tech_stacks, st);
+            }
+            if !seg_hints.is_empty() {
+                for h in seg_hints {
+                    push_hint(&mut effective_cwd_hints, &h);
+                }
+            } else if let Some(ref rc) = running_cwd {
+                push_hint(&mut effective_cwd_hints, rc);
+            }
         }
     }
 
     let cat = chosen_cat?;
     let raw_skel = skeletons.join(" && ");
     let (safe_skel, _) = redact_secrets(&raw_skel, 240);
-    Some(CommandClassification {
-        category: cat.to_string(),
-        skeleton: safe_skel,
+    Some(CommandAnalysis {
+        classification: CommandClassification {
+            category: cat.to_string(),
+            skeleton: safe_skel,
+        },
+        effective_cwd_hints,
+        tech_stacks,
     })
+}
+
+fn infer_tech_stack(prog: &str) -> Option<TechStack> {
+    match prog {
+        "cargo" | "rustc" => Some(TechStack::Rust),
+        "mvn" | "mvnw" | "gradle" | "gradlew" | "javac" => Some(TechStack::Java),
+        "npm" | "pnpm" | "yarn" | "bun" | "vitest" | "jest" | "eslint" | "tsc" | "vue-tsc"
+        | "npx" | "pnpx" | "bunx" => Some(TechStack::Node),
+        "pytest" | "ruff" | "mypy" | "pyright" | "uv" | "pip" | "pip3" | "poetry" => {
+            Some(TechStack::Python)
+        }
+        "go" => Some(TechStack::Go),
+        _ => None,
+    }
+}
+
+fn parent_dir_hint(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((parent, _)) = trimmed.rsplit_once('/') {
+        if parent.is_empty() {
+            Some("/".to_string())
+        } else {
+            Some(parent.to_string())
+        }
+    } else {
+        None
+    }
+}
+
+fn extract_wrapper_cwd_hints(tokens: &[String], hints: &mut Vec<String>) {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let t = &tokens[idx];
+        if t.contains('=') && !t.starts_with('-') && !t.starts_with('/') {
+            let key = t.split('=').next().unwrap_or("");
+            if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                idx += 1;
+                continue;
+            }
+        }
+        let base = basename_lower(t);
+        match base.as_str() {
+            "env" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let a = tokens[idx].as_str();
+                    if a == "-C" || a == "--chdir" {
+                        if let Some(dir) = tokens.get(idx + 1) {
+                            hints.push(dir.clone());
+                        }
+                        idx += 2;
+                    } else if let Some(dir) = a.strip_prefix("--chdir=") {
+                        hints.push(dir.to_string());
+                        idx += 1;
+                    } else if matches!(a, "-u" | "-S") {
+                        idx += 2;
+                    } else if a.starts_with('-') || (a.contains('=') && !a.starts_with('/')) {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "sudo" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let fl = tokens[idx].as_str();
+                    if matches!(fl, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-U") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let fl = tokens[idx].as_str();
+                    if matches!(fl, "-n" | "--adjustment") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "nohup" | "command" | "time" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+            }
+            "rtk" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+                if tokens
+                    .get(idx)
+                    .map(|s| s.eq_ignore_ascii_case("bypass") || s.eq_ignore_ascii_case("proxy"))
+                    .unwrap_or(false)
+                {
+                    idx += 1;
+                }
+            }
+            "timeout" | "gtimeout" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let fl = tokens[idx].as_str();
+                    if matches!(fl, "-s" | "--signal" | "-k" | "--kill-after") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if idx < tokens.len() {
+                    idx += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+fn extract_tool_cwd_hints(prog: &str, core: &[String], hints: &mut Vec<String>) {
+    let mut i = 1usize;
+    while i < core.len() {
+        let a = core[i].as_str();
+        if a == "--" {
+            break;
+        }
+        match prog {
+            "git" => {
+                if a == "-C" {
+                    if let Some(d) = core.get(i + 1) {
+                        hints.push(d.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(d) = a.strip_prefix("--work-tree=") {
+                    hints.push(d.to_string());
+                } else if a == "--work-tree" {
+                    if let Some(d) = core.get(i + 1) {
+                        hints.push(d.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "cargo" => {
+                if a == "--manifest-path" {
+                    if let Some(p) = core.get(i + 1).and_then(|s| parent_dir_hint(s)) {
+                        hints.push(p);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(p) = a.strip_prefix("--manifest-path=").and_then(parent_dir_hint) {
+                    hints.push(p);
+                }
+            }
+            "mvn" | "mvnw" => {
+                if a == "-f" || a == "--file" {
+                    if let Some(p) = core.get(i + 1).and_then(|s| parent_dir_hint(s)) {
+                        hints.push(p);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(p) = a.strip_prefix("--file=").and_then(parent_dir_hint) {
+                    hints.push(p);
+                }
+            }
+            "gradle" | "gradlew" => {
+                if a == "-p" || a == "--project-dir" {
+                    if let Some(d) = core.get(i + 1) {
+                        hints.push(d.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(d) = a.strip_prefix("--project-dir=") {
+                    hints.push(d.to_string());
+                }
+            }
+            "pnpm" | "npm" | "yarn" | "bun" => {
+                if matches!(a, "-C" | "--dir" | "--prefix" | "--cwd") {
+                    if let Some(d) = core.get(i + 1) {
+                        hints.push(d.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                for pfx in ["--dir=", "--prefix=", "--cwd="] {
+                    if let Some(d) = a.strip_prefix(pfx) {
+                        hints.push(d.to_string());
+                    }
+                }
+            }
+            "uv" => {
+                if matches!(a, "--directory" | "--project") {
+                    if let Some(d) = core.get(i + 1) {
+                        hints.push(d.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                for pfx in ["--directory=", "--project="] {
+                    if let Some(d) = a.strip_prefix(pfx) {
+                        hints.push(d.to_string());
+                    }
+                }
+            }
+            "ag-memory" => {
+                if matches!(a, "--source" | "--source-dir") {
+                    if let Some(d) = core.get(i + 1) {
+                        hints.push(d.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                for pfx in ["--source=", "--source-dir="] {
+                    if let Some(d) = a.strip_prefix(pfx) {
+                        hints.push(d.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
 }
 
 fn higher_priority(cur: Option<&'static str>, next: &'static str) -> &'static str {
@@ -305,8 +643,22 @@ fn try_unwrap_runner(prog: &str, core: &[String]) -> Option<String> {
             Some(script.clone())
         }
         "uv" => {
-            if core.get(1).map(|s| s.eq_ignore_ascii_case("run")).unwrap_or(false) {
-                let mut i = 2;
+            let mut i = 1;
+            while i < core.len() {
+                let a = core[i].as_str();
+                if matches!(
+                    a,
+                    "--directory" | "--project" | "--python" | "-p" | "--config-file" | "--cache-dir"
+                ) {
+                    i += 2;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if core.get(i).map(|s| s.eq_ignore_ascii_case("run")).unwrap_or(false) {
+                i += 1;
                 while i < core.len() {
                     let a = core[i].as_str();
                     if matches!(a, "--with" | "--python" | "-p" | "--directory" | "--project" | "--group" | "--extra" | "--package") {

@@ -2,6 +2,7 @@ pub mod conflict;
 pub mod inspect;
 pub mod read;
 pub mod target;
+pub mod transfer;
 pub mod update;
 pub mod write;
 
@@ -12,9 +13,10 @@ pub use target::{
     check_alias_warnings, clean_paths, merge_alias_strings, resolve_target,
     resolve_target_with_mode, validate_no_secrets,
 };
+pub use transfer::{op_transfer_memory, TransferOutcome};
 pub use update::{
-    op_archive, op_feedback, op_propose_pin, op_restore, op_update, op_verify,
-    op_verify_or_reanchor_in_tx, VerifyReanchorOutcome,
+    op_archive, op_feedback, op_propose_pin, op_restore, op_update, op_update_with_policy,
+    op_verify, op_verify_or_reanchor_in_tx, VerifyReanchorOutcome,
 };
 pub use write::{op_record, op_record_with_options, seed_aliases_if_sparse};
 
@@ -145,7 +147,7 @@ impl Default for RecordRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RecordOutcome {
     /// `"created" | "duplicate_exact" | "conflict_created" | "duplicate_conflict" | "reconcile_required" | "reconcile_aborted_duplicate_retry" | "rejected"`
     pub action: String,
@@ -157,6 +159,10 @@ pub struct RecordOutcome {
     pub candidates: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reject_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirected_from_project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

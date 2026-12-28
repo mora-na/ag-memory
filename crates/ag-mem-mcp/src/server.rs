@@ -1,6 +1,6 @@
 use crate::dispatch::{
     dispatch_tool_with_meta, handle_resource_read, is_write_tool, resource_definitions,
-    tool_definitions, write_scope_key, CancelToken, McpContext, SERVER_INSTRUCTIONS,
+    tool_definitions, write_scope_keys, CancelToken, McpContext, SERVER_INSTRUCTIONS,
     SUPPORTED_PROTOCOLS,
 };
 use crate::framing::{write_frame, FrameDecoder, FrameMode};
@@ -611,15 +611,16 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let scope_mtx = if is_write {
-                let key = write_scope_key(&state.ctx, tool_name, &args);
-                Some(state.ctx.scope_locks.get(&key))
+            let scope_mtxs = if is_write {
+                let keys = write_scope_keys(&state.ctx, tool_name, &args);
+                state.ctx.scope_locks.acquire_sorted(keys)
             } else {
-                None
+                Vec::new()
             };
-            let _scope_guard = scope_mtx
-                .as_ref()
-                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            let _scope_guards: Vec<_> = scope_mtxs
+                .iter()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+                .collect();
 
             let res = dispatch_tool_with_meta(&state.ctx, tool_name, &args, &item.cancel);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

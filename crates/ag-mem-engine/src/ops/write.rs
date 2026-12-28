@@ -198,6 +198,7 @@ pub fn op_record_with_options(
                 reconcile_token: None,
                 candidates: Vec::new(),
                 reject_code: Some(code.to_string()),
+                ..RecordOutcome::default()
             });
         }
     };
@@ -222,6 +223,7 @@ pub fn op_record_with_options(
                 reconcile_token: None,
                 candidates: Vec::new(),
                 reject_code: Some("DROPPED_SCOPE_MISMATCH".to_string()),
+                ..RecordOutcome::default()
             });
         } else {
             warnings.push(format!(
@@ -392,9 +394,7 @@ pub fn op_record_with_options(
                     action: "duplicate_exact".to_string(),
                     memory_id: eid,
                     warnings: warnings.clone(),
-                    reconcile_token: None,
-                    candidates: Vec::new(),
-                    reject_code: None,
+                    ..RecordOutcome::default()
                 });
             }
         }
@@ -417,9 +417,7 @@ pub fn op_record_with_options(
                         action: "duplicate_conflict".to_string(),
                         memory_id: cid,
                         warnings: warnings.clone(),
-                        reconcile_token: None,
-                        candidates: Vec::new(),
-                        reject_code: None,
+                        ..RecordOutcome::default()
                     });
                 }
             }
@@ -484,9 +482,8 @@ pub fn op_record_with_options(
                                 action: "reconcile_aborted_duplicate_retry".to_string(),
                                 memory_id: String::new(),
                                 warnings: warnings.clone(),
-                                reconcile_token: None,
-                                candidates: Vec::new(),
                                 reject_code: Some("RECONCILE_DUPLICATE_RETRY".to_string()),
+                                ..RecordOutcome::default()
                             });
                         }
 
@@ -505,6 +502,7 @@ pub fn op_record_with_options(
                             reconcile_token: Some(ticket.token),
                             candidates: reconcile::snapshot_candidates(&cand_full),
                             reject_code: None,
+                            ..RecordOutcome::default()
                         });
                     }
                     Some(_) => {}
@@ -528,6 +526,7 @@ pub fn op_record_with_options(
                                         "similarity": (sim * 1000.0).round() / 1000.0,
                                     })],
                                     reject_code: Some("REJECTED_DREAM_NEAR_DUP".to_string()),
+                                    ..RecordOutcome::default()
                                 });
                             }
                         }
@@ -631,9 +630,7 @@ pub fn op_record_with_options(
             action: action.to_string(),
             memory_id: created.memory.id,
             warnings: warnings.clone(),
-            reconcile_token: None,
-            candidates: Vec::new(),
-            reject_code: None,
+            ..RecordOutcome::default()
         })
     })
 }

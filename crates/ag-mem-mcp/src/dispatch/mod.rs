@@ -11,8 +11,8 @@ pub use pool::{PooledVault, ScopeLockTable, VaultRoPool, MAX_RO_VAULT_POOL};
 pub use resources::handle_resource_read;
 pub use schema::{resource_definitions, tool_definitions, SERVER_INSTRUCTIONS, SUPPORTED_PROTOCOLS};
 
-use ag_mem_engine::resolve_target;
-use ag_mem_store::{ConfigStore, RuntimeStore, TelemetryWriter, VaultStore, WorkspacePolicy};
+use ag_mem_engine::{evaluate_project_ownership, resolve_target, OwnershipSignal, OwnershipVerdict};
+use ag_mem_store::{ConfigStore, RuntimeStore, TelemetryWriter, VaultStore, WorkspaceContext, WorkspacePolicy};
 use ag_mem_text::SynonymsStore;
 use ag_mem_types::{AppError, AppResult, DataLayout, ErrorCode, Scope};
 use serde_json::{json, Value};
@@ -148,26 +148,214 @@ pub(super) fn find_vault_for_lease(
     ))
 }
 
-pub fn write_scope_key(ctx: &McpContext, tool_name: &str, args: &Value) -> String {
+pub(super) struct RecordTargetPlan {
+    pub scope: Scope,
+    pub wctx: Option<WorkspaceContext>,
+    pub vault_path: PathBuf,
+    pub project_id: String,
+    pub redirected_from_project_id: Option<String>,
+    pub redirected_from_slug: Option<String>,
+}
+
+/// Shared Pre-Lock target resolver used by BOTH `write_scope_keys` and `tool_record`
+/// so `ScopeLockTable` always locks the exact vault written to (including S1/S2 auto-redirect).
+pub(super) fn resolve_record_write_target(
+    ctx: &McpContext,
+    args: &Value,
+    create_project_if_missing: bool,
+) -> AppResult<RecordTargetPlan> {
+    use std::str::FromStr;
+    let scope = Scope::from_str(
+        args.get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("project"),
+    )
+    .map_err(AppError::invalid)?;
+    let ws = args
+        .get("workspace_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let pid_arg = args
+        .get("project_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let (resolved_scope, wctx, vp, pid) =
+        resolve_target(&ctx.layout, ws, pid_arg, scope, create_project_if_missing)?;
+    check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
+
+    if resolved_scope == Scope::Project {
+        if let Some(ref target_ctx) = wctx {
+            let raw_paths = json_str_vec(args.get("paths"));
+            if !raw_paths.is_empty() {
+                let symbols = json_str_vec(args.get("symbols"));
+                let rt_ro = RuntimeStore::open_ro(&ctx.layout.runtime_db()).ok().flatten();
+                let verdict = evaluate_project_ownership(
+                    &raw_paths,
+                    &symbols,
+                    "",
+                    target_ctx,
+                    rt_ro.as_ref(),
+                    &ctx.policy,
+                );
+                let has_supersede = args
+                    .get("supersedes_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || args
+                        .get("target_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                let pinned = args.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                let can_auto_redirect =
+                    ws.is_some() && pid_arg.is_none() && !has_supersede && !pinned;
+
+                match verdict {
+                    OwnershipVerdict::MatchTarget => {}
+                    OwnershipVerdict::UniqueForeign {
+                        target,
+                        signal,
+                        reason,
+                    } if signal != OwnershipSignal::S3TextHeuristic => {
+                        if can_auto_redirect && ctx.policy.allows_path(&target.root_path) {
+                            let (_, new_wctx, new_vp, new_pid) = resolve_target(
+                                &ctx.layout,
+                                Some(&target.root_path),
+                                None,
+                                Scope::Project,
+                                create_project_if_missing,
+                            )?;
+                            check_project_allowed(
+                                ctx,
+                                new_wctx.as_ref().map(|c| c.root_path.as_str()),
+                            )?;
+                            return Ok(RecordTargetPlan {
+                                scope: Scope::Project,
+                                wctx: new_wctx,
+                                vault_path: new_vp,
+                                project_id: new_pid,
+                                redirected_from_project_id: Some(pid),
+                                redirected_from_slug: Some(target_ctx.slug.clone()),
+                            });
+                        }
+                        return Err(AppError::coded(
+                            ErrorCode::CrossProjectMismatch,
+                            format!(
+                                "paths belong to project '{}' ({}): {reason}",
+                                target.slug, target.project_id
+                            ),
+                        ));
+                    }
+                    OwnershipVerdict::AmbiguousForeign {
+                        candidates,
+                        signal,
+                        reason,
+                    } if signal != OwnershipSignal::S3TextHeuristic => {
+                        let ids: Vec<String> = candidates
+                            .iter()
+                            .map(|c| format!("{}({})", c.slug, c.project_id))
+                            .collect();
+                        return Err(AppError::coded(
+                            ErrorCode::CrossProjectMismatch,
+                            format!(
+                                "paths match multiple projects [{}]: {reason}",
+                                ids.join(", ")
+                            ),
+                        ));
+                    }
+                    OwnershipVerdict::BlockedForeign {
+                        blocked_paths,
+                        reason,
+                    } => {
+                        return Err(AppError::coded(
+                            ErrorCode::CrossProjectMismatch,
+                            format!(
+                                "paths blocked by WorkspacePolicy [{}]: {reason}",
+                                blocked_paths.join(", ")
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(RecordTargetPlan {
+        scope: resolved_scope,
+        wctx,
+        vault_path: vp,
+        project_id: pid,
+        redirected_from_project_id: None,
+        redirected_from_slug: None,
+    })
+}
+
+fn resolve_single_vault_lock_key(
+    ctx: &McpContext,
+    ws: Option<&str>,
+    pid_arg: Option<&str>,
+    scope: Scope,
+) -> Option<String> {
+    if scope == Scope::Global {
+        return Some("__global__".to_string());
+    }
+    if ws.is_some_and(|s| !s.trim().is_empty()) || pid_arg.is_some_and(|s| !s.trim().is_empty()) {
+        if let Ok((_, _, vp, _)) = resolve_target(&ctx.layout, ws, pid_arg, scope, false) {
+            if let Some(fname) = vp.file_name().and_then(|n| n.to_str()) {
+                return Some(fname.to_string());
+            }
+        }
+        if let Some(p) = pid_arg.filter(|s| !s.trim().is_empty()) {
+            return Some(format!("proj:{}", p.trim()));
+        }
+        if let Some(w) = ws.filter(|s| !s.trim().is_empty()) {
+            return Some(format!("ws:{}", w.trim()));
+        }
+    }
+    None
+}
+
+pub fn write_scope_keys(ctx: &McpContext, tool_name: &str, args: &Value) -> Vec<String> {
+    if tool_name == "record" {
+        if let Ok(plan) = resolve_record_write_target(ctx, args, false) {
+            if plan.scope == Scope::Global {
+                return vec!["__global__".to_string()];
+            }
+            if let Some(fname) = plan.vault_path.file_name().and_then(|n| n.to_str()) {
+                return vec![fname.to_string()];
+            }
+        }
+    }
+    if tool_name == "mutate"
+        && args.get("action").and_then(Value::as_str) == Some("transfer")
+    {
+        let ws = args.get("workspace_path").and_then(Value::as_str);
+        let pid_arg = args.get("project_id").and_then(Value::as_str);
+        let dst_ws = args.get("target_workspace_path").and_then(Value::as_str);
+        let dst_pid = args.get("target_project_id").and_then(Value::as_str);
+        let mut keys = Vec::new();
+        if let Some(k) = resolve_single_vault_lock_key(ctx, ws, pid_arg, Scope::Project) {
+            keys.push(k);
+        }
+        if let Some(k) = resolve_single_vault_lock_key(ctx, dst_ws, dst_pid, Scope::Project) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        if !keys.is_empty() {
+            keys.sort();
+            return keys;
+        }
+    }
     if let Some(s) = args.get("scope").and_then(Value::as_str) {
         if s.eq_ignore_ascii_case("global") {
-            return "__global__".to_string();
+            return vec!["__global__".to_string()];
         }
     }
     let ws = args.get("workspace_path").and_then(Value::as_str);
     let pid_arg = args.get("project_id").and_then(Value::as_str);
-    if ws.is_some_and(|s| !s.trim().is_empty()) || pid_arg.is_some_and(|s| !s.trim().is_empty()) {
-        if let Ok((_, _, vp, _)) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false) {
-            if let Some(fname) = vp.file_name().and_then(|n| n.to_str()) {
-                return fname.to_string();
-            }
-        }
-        if let Some(p) = pid_arg.filter(|s| !s.trim().is_empty()) {
-            return format!("proj:{}", p.trim());
-        }
-        if let Some(w) = ws.filter(|s| !s.trim().is_empty()) {
-            return format!("ws:{}", w.trim());
-        }
+    if let Some(k) = resolve_single_vault_lock_key(ctx, ws, pid_arg, Scope::Project) {
+        return vec![k];
     }
     if tool_name == "gc_ops" {
         if let Some(lid) = args
@@ -177,14 +365,14 @@ pub fn write_scope_key(ctx: &McpContext, tool_name: &str, args: &Value) -> Strin
         {
             if let Ok((vp, _)) = find_vault_for_lease(ctx, None, None, lid) {
                 if let Some(fname) = vp.file_name().and_then(|n| n.to_str()) {
-                    return fname.to_string();
+                    return vec![fname.to_string()];
                 }
             }
-            return format!("lease:{}", lid.trim());
+            return vec![format!("lease:{}", lid.trim())];
         }
-        return "__gc_autopick__".to_string();
+        return vec!["__gc_autopick__".to_string()];
     }
-    "__default__".to_string()
+    vec!["__default__".to_string()]
 }
 
 pub fn dispatch_tool(

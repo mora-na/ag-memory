@@ -547,6 +547,79 @@ pub fn op_update(
     patch: &UpdatePatch,
     cfg: &Config,
 ) -> AppResult<MemoryFull> {
+    op_update_with_policy(vault, project_id, root_path, memory_id, patch, cfg, None, None)
+}
+
+/// Incremental patch update with optional cross-project ownership enforcement BEFORE `clean_paths`.
+#[allow(clippy::too_many_arguments)]
+pub fn op_update_with_policy(
+    vault: &VaultStore,
+    project_id: &str,
+    root_path: &str,
+    memory_id: &str,
+    patch: &UpdatePatch,
+    cfg: &Config,
+    layout: Option<&ag_mem_types::DataLayout>,
+    policy: Option<&ag_mem_store::WorkspacePolicy>,
+) -> AppResult<MemoryFull> {
+    if let (Some(raw_paths), Some(pol)) = (&patch.paths, policy) {
+        if !raw_paths.is_empty() && !root_path.is_empty() && project_id != ag_mem_types::GLOBAL_PROJECT_ID {
+            let rt_ro = layout
+                .and_then(|l| ag_mem_store::RuntimeStore::open_ro(&l.runtime_db()).ok().flatten());
+            let target_ctx = ag_mem_store::WorkspaceContext {
+                project_id: project_id.to_string(),
+                slug: std::path::Path::new(root_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+                root_path: root_path.to_string(),
+                ..ag_mem_store::WorkspaceContext::default()
+            };
+            let syms = patch.symbols.as_deref().unwrap_or(&[]);
+            let verdict = crate::ownership::evaluate_project_ownership(
+                raw_paths,
+                syms,
+                "",
+                &target_ctx,
+                rt_ro.as_ref(),
+                pol,
+            );
+            match verdict {
+                crate::ownership::OwnershipVerdict::MatchTarget => {}
+                crate::ownership::OwnershipVerdict::UniqueForeign { target, signal, reason }
+                    if signal != crate::ownership::OwnershipSignal::S3TextHeuristic =>
+                {
+                    return Err(AppError::coded(
+                        ErrorCode::CrossProjectMismatch,
+                        format!(
+                            "update paths belong to project '{}' ({}): {reason}; use mutate(action='transfer') to relocate this memory",
+                            target.slug, target.project_id
+                        ),
+                    ));
+                }
+                crate::ownership::OwnershipVerdict::AmbiguousForeign { candidates, signal, reason }
+                    if signal != crate::ownership::OwnershipSignal::S3TextHeuristic =>
+                {
+                    let ids: Vec<&str> = candidates.iter().map(|c| c.project_id.as_str()).collect();
+                    return Err(AppError::coded(
+                        ErrorCode::CrossProjectMismatch,
+                        format!(
+                            "update paths span multiple projects ({}): {reason}; use mutate(action='transfer') or split memories",
+                            ids.join(", ")
+                        ),
+                    ));
+                }
+                crate::ownership::OwnershipVerdict::BlockedForeign { blocked_paths, reason } => {
+                    return Err(AppError::coded(
+                        ErrorCode::CrossProjectMismatch,
+                        format!("update paths blocked ({}): {reason}", blocked_paths.join(", ")),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
     vault.with_write_tx("op_update", |v| {
         op_update_in_tx(v, project_id, root_path, memory_id, patch, cfg)
     })

@@ -87,6 +87,10 @@ pub fn op_metrics(
     };
     let quality_gate_rejects = counts.get("quality_gate_reject").copied().unwrap_or(0);
     let scope_mismatches = counts.get("scope_mismatch").copied().unwrap_or(0);
+    let cross_project_redirects = counts.get("cross_project_redirect").copied().unwrap_or(0);
+    let cross_project_rejects = counts.get("cross_project_reject").copied().unwrap_or(0);
+    let cross_project_rehomed_wal = counts.get("wal_rehomed").copied().unwrap_or(0);
+    let cross_project_transfers = counts.get("memory_transferred").copied().unwrap_or(0);
     let mcp_searches = counts.get("mcp_search").copied().unwrap_or(0);
     let mcp_gets = counts.get("mcp_get").copied().unwrap_or(0);
     let cold_hits = counts.get("cold_hit").copied().unwrap_or(0);
@@ -103,6 +107,10 @@ pub fn op_metrics(
         "zone3_blind_edit_rate": zone3_blind_edit_rate,
         "quality_gate_rejects": quality_gate_rejects,
         "scope_mismatches": scope_mismatches,
+        "cross_project_redirects": cross_project_redirects,
+        "cross_project_rejects": cross_project_rejects,
+        "cross_project_rehomed_wal": cross_project_rehomed_wal,
+        "cross_project_transfers": cross_project_transfers,
         "by_metric_type": counts,
     }))
 }
@@ -212,6 +220,22 @@ pub fn op_diagnose(
     }
 
     let loaded = layout.load_config_full();
+    let split_wal_conversations = rt
+        .as_ref()
+        .and_then(|r| crate::gc::detect_split_wal_plans(layout, r, policy, None, None).ok())
+        .map(|plans| {
+            plans
+                .into_iter()
+                .filter(|p| {
+                    project_id.is_none_or(|t| p.src_project_id == t || p.dst_project_id == t)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let cross_project_memory_candidates = rt
+        .as_ref()
+        .map(|r| crate::drift::scan_cross_project_memory_candidates(layout, r, policy, project_id).len())
+        .unwrap_or(0);
     Ok(json!({
         "trust": "data-only",
         "action": "diagnose",
@@ -223,6 +247,10 @@ pub fn op_diagnose(
         "quality_gate_rejects": metrics["quality_gate_rejects"],
         "cold_archived_count": cold_archived_total,
         "unverified_ttl_count": unverified_ttl_total,
+        "split_wal_conversations": split_wal_conversations,
+        "cross_project_memory_candidates": cross_project_memory_candidates,
+        "cross_project_redirects": metrics["cross_project_redirects"],
+        "cross_project_rehomed_wal": metrics["cross_project_rehomed_wal"],
         "unqualified_project_vaults": unqualified_project_vaults,
         "metrics": metrics,
         "recent_gc_runs": gc_runs["runs"],

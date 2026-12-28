@@ -1,17 +1,19 @@
 pub mod cmd_classifier;
 pub mod concept_graph;
 pub mod module_scope;
+pub mod path_extract;
 pub mod rule_corpus;
 pub mod security;
 pub mod synonyms;
 pub mod tokenizer;
 
-pub use cmd_classifier::{classify_command, CommandClassification};
+pub use cmd_classifier::{analyze_command, classify_command, CommandAnalysis, CommandClassification, TechStack};
 pub use concept_graph::{expand_concepts, expand_concepts_by_slot, ConceptExpansion};
 pub use module_scope::{
     assign_module_scopes, derive_path_module, ModuleScopeAssignment, MAX_SCOPES_PER_MEMORY,
     SCOPE_CROSS_MODULE, SCOPE_GLOBAL, SCOPE_PROJECT,
 };
+pub use path_extract::extract_explicit_paths_from_text;
 pub use rule_corpus::{RuleCorpus, RuleShadowCheck};
 pub use security::{
     clip_escaped_safe, clip_utf8_safe, contains_secret, detect_secrets, escape_card_field,

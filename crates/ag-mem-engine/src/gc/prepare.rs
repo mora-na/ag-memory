@@ -1,4 +1,5 @@
 use super::fsm::{settle_dispatch_run, SettleTrigger};
+use super::rehome::split_conv_ids_for_project;
 use super::work_plan::{
     build_compact_code_evidence, plan_project_dream_work, select_maintenance_tasks,
 };
@@ -8,10 +9,10 @@ use super::{
     ENVELOPE_VERSION, MAX_ENVELOPE_BYTES, MAX_NARRATIVE_BUDGET_BYTES, MAX_RELATED_MEMORIES,
     MAX_RELATED_MEMORIES_BYTES,
 };
-use ag_mem_store::{map_sqlite_err, proc_start_us, RuntimeStore, VaultStore};
+use ag_mem_store::{map_sqlite_err, proc_start_us, RuntimeStore, VaultStore, WorkspacePolicy};
 use ag_mem_text::{clip_utf8_safe, tokenize_query};
 use ag_mem_types::{
-    now_ts, path_matches_prefix, AppError, AppResult, Config, ErrorCode, WalEventRecord,
+    now_ts, path_matches_prefix, AppError, AppResult, Config, DataLayout, ErrorCode, WalEventRecord,
 };
 use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, HashSet};
@@ -56,8 +57,46 @@ pub fn gc_prepare_batch_with_run_id(
     dispatch_run_id: Option<&str>,
     cfg: &Config,
 ) -> AppResult<PreparedBatch> {
+    gc_prepare_batch_with_context(
+        vault,
+        runtime,
+        None,
+        None,
+        project_id,
+        slug,
+        root_path,
+        model_tier,
+        limit,
+        dispatch_run_id,
+        cfg,
+    )
+}
+
+/// Prepare a Dreaming lease with full cross-vault split-WAL filtering:
+/// when `layout` and `policy` are supplied, un-rehomed split conversations are filtered out
+/// BEFORE `partition_pending_wal_sessions` / `prune_noise_sessions_in_tx` so their pending rows
+/// remain intact for the next `gc-gate` rehome pass.
+#[allow(clippy::too_many_arguments)]
+pub fn gc_prepare_batch_with_context(
+    vault: &VaultStore,
+    runtime: Option<&RuntimeStore>,
+    layout: Option<&DataLayout>,
+    policy: Option<&WorkspacePolicy>,
+    project_id: &str,
+    slug: &str,
+    root_path: &str,
+    model_tier: &str,
+    limit: usize,
+    dispatch_run_id: Option<&str>,
+    cfg: &Config,
+) -> AppResult<PreparedBatch> {
     let now = now_ts();
     let _ = reclaim_expired_leases(vault, now)?;
+
+    let skip_split_convs: HashSet<String> = match (layout, runtime, policy) {
+        (Some(lay), Some(rt), Some(pol)) => split_conv_ids_for_project(lay, rt, pol, project_id),
+        _ => HashSet::new(),
+    };
 
     let run_id_clean = dispatch_run_id.unwrap_or("").trim().to_string();
     let last_audit_at = runtime
@@ -79,7 +118,10 @@ pub fn gc_prepare_batch_with_run_id(
     let (leased_events, auto_pruned, issued_lease, blocked_by_gov_mutex) =
         vault.with_write_tx("gc_prepare_batch", |v| {
             let fetch_cap = (raw_cap * 4).clamp(raw_cap, 1000) as i64;
-            let raw_events = load_pending_wal_events(v, project_id, fetch_cap)?;
+            let mut raw_events = load_pending_wal_events(v, project_id, fetch_cap)?;
+            if !skip_split_convs.is_empty() {
+                raw_events.retain(|e| !skip_split_convs.contains(&e.conversation_id));
+            }
             let part = partition_pending_wal_sessions(raw_events, cfg, now, false);
             let pruned_count = prune_noise_sessions_in_tx(v, project_id, &part.trivial_noise, now)?;
 

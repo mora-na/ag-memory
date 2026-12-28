@@ -1,3 +1,4 @@
+pub mod attribution;
 pub mod backup_v2;
 pub mod code_anchor;
 pub mod config_store;
@@ -10,6 +11,12 @@ pub mod schema;
 pub mod telemetry;
 pub mod vault;
 
+pub use attribution::{
+    canonicalize_or_normalize, detect_repo_tech_stacks, is_root_readable,
+    probe_sibling_projects_for_rel_paths, resolve_command_target, resolve_paths_to_projects,
+    resolve_text_to_projects, tech_stacks_compatible, PathResolutionResult, ResolvedCommandTarget,
+    SiblingProbeResult,
+};
 pub use backup_v2::{
     create_backup_v2, create_backup_v2_with_opts, migrate_with_pre_backup, BackupV2Report,
     MigrationReport,
@@ -41,12 +48,13 @@ pub use proc_info::{
 };
 pub use runtime::{CoordLeaseGuard, GcStateRecord, RuntimeStore};
 pub use schema::{
-    migrate_all_to_v10, migrate_runtime_v8_to_v9, migrate_runtime_v9_to_v10,
-    migrate_telemetry_v8_to_v9, migrate_telemetry_v9_to_v10, migrate_vault_v8_to_v9,
+    migrate_all_to_v10, migrate_all_to_v11, migrate_runtime_v10_to_v11, migrate_runtime_v8_to_v9,
+    migrate_runtime_v9_to_v10, migrate_telemetry_v10_to_v11, migrate_telemetry_v8_to_v9,
+    migrate_telemetry_v9_to_v10, migrate_vault_v10_to_v11, migrate_vault_v8_to_v9,
     migrate_vault_v9_to_v10, OpenProfile,
 };
 pub use telemetry::{TelemetryStore, TelemetryWriter};
 pub use vault::{
     ensure_data_layout, map_sqlite_err, row_to_memory_full, FtsParityReport, NewMemoryInput,
-    VaultStore, SELECT_MEMORY_FULL,
+    RehomeWalEventInput, VaultStore, SELECT_MEMORY_FULL,
 };

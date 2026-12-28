@@ -8,7 +8,7 @@ use super::{
     partition_pending_wal_sessions, prune_noise_sessions_in_tx, reclaim_expired_leases,
     PartitionedWal, MAX_SPAWN_CAPTURE_BYTES,
 };
-use crate::drift::run_tier0_sweep;
+use crate::drift::run_tier0_sweep_with_policy;
 use ag_mem_store::{
     create_backup_v2, evict_old_backups, RuntimeStore, TelemetryStore, VaultStore, WorkspacePolicy,
 };
@@ -707,6 +707,21 @@ pub fn run_gc_gate_with_opts(
         let settled_dispatches =
             settle_dispatched_projects(layout, &rt, cfg, &policy, target_project_id, now);
 
+        // Loop 2.5: Crash-safe split-WAL reconciliation before Tier-0 sweeps & Loop 4 readiness
+        // (uses its own non-blocking `coord_leases("wal_rehome")` guard).
+        let _ = super::rehome::reconcile_split_wal_sessions(
+            layout,
+            &rt,
+            &policy,
+            cfg,
+            now,
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+
         // Loop 3: Tier-0 sweeps (honors target_project_id + policy + cfg.drift.bg_sweep_interval_sec)
         let bg_interval = cfg.drift.bg_sweep_interval_sec.max(60);
         let sweep_deadline_ms = cfg.drift.gc_sweep_deadline_sec.max(1) * 1000;
@@ -718,8 +733,17 @@ pub fn run_gc_gate_with_opts(
                 || trigger_mode == GcTriggerMode::Manual)
         {
             if let Ok(gv) = VaultStore::open_rw(&layout.global_vault_db()) {
-                if run_tier0_sweep(&gv, None, GLOBAL_PROJECT_ID, "", "*", cfg, sweep_deadline_ms)
-                    .is_ok()
+                if run_tier0_sweep_with_policy(
+                    &gv,
+                    None,
+                    GLOBAL_PROJECT_ID,
+                    "",
+                    "*",
+                    cfg,
+                    sweep_deadline_ms,
+                    &policy,
+                )
+                .is_ok()
                 {
                     let _ = rt.set_meta_i64("gc_gate.global_last_sweep_at", now);
                     global_swept = true;
@@ -746,7 +770,7 @@ pub fn run_gc_gate_with_opts(
                 let mut sweep_outcome = "ok".to_string();
                 if vp.exists() {
                     if let Ok(pv) = VaultStore::open_rw(&vp) {
-                        if let Ok(rep) = run_tier0_sweep(
+                        if let Ok(rep) = run_tier0_sweep_with_policy(
                             &pv,
                             Some(&rt),
                             &p.project_id,
@@ -754,6 +778,7 @@ pub fn run_gc_gate_with_opts(
                             &p.default_branch,
                             cfg,
                             sweep_deadline_ms,
+                            &policy,
                         ) {
                             swept_projects += 1;
                             if rep.timed_out {

@@ -3,7 +3,142 @@ use ag_mem_text::{fts_match_terms, tokenize_text};
 use ag_mem_types::{AppResult, WalEpisodeRecord, WalEventRecord};
 use rusqlite::{params, OptionalExtension};
 
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Input record for batch crash-safe WAL rehoming across vaults.
+#[derive(Debug, Clone)]
+pub struct RehomeWalEventInput {
+    pub idempotency_key: String,
+    pub conversation_id: String,
+    pub scope_branch: String,
+    pub event_type: String,
+    pub tool_name: String,
+    pub target_paths_json: String,
+    pub payload_json: String,
+    pub original_created_at: i64,
+}
+
 impl VaultStore {
+    /// Batch crash-safe WAL rehome into this vault in a SINGLE write transaction.
+    /// Separates `original_created_at` (stored on `wal_events.created_at`) from `now`
+    /// (used for `wal_idempotency.{created_at, expires_at}` and `wal_episodes.updated_at`),
+    /// and recomputes each distinct affected `conversation_id`'s episode ONCE.
+    pub fn rehome_wal_events_in_tx(
+        &self,
+        project_id: &str,
+        events: &[RehomeWalEventInput],
+        now: i64,
+        idempotency_ttl_days: i64,
+    ) -> AppResult<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let exp = now + idempotency_ttl_days.max(1) * 86_400;
+        self.with_write_tx("wal_rehome_dst", |v| {
+            let mut inserted_count = 0usize;
+            // conv_id -> (scope_branch, has_meaningful, has_turn_stop)
+            let mut touched_convs: BTreeMap<String, (String, bool, bool)> = BTreeMap::new();
+            for ev in events {
+                let inserted = v
+                    .conn()
+                    .execute(
+                        "INSERT INTO wal_idempotency(idempotency_key, event_type, created_at, expires_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(idempotency_key) DO NOTHING",
+                        params![ev.idempotency_key, ev.event_type, now, exp],
+                    )
+                    .map_err(|e| map_sqlite_err("wal_rehome_idem", e))?;
+                if inserted == 0 {
+                    continue;
+                }
+                v.conn()
+                    .execute(
+                        "INSERT INTO wal_events(
+                            project_id, conversation_id, scope_branch, event_type,
+                            tool_name, target_paths_json, payload_json, processed_state, created_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                        params![
+                            project_id,
+                            ev.conversation_id,
+                            ev.scope_branch,
+                            ev.event_type,
+                            ev.tool_name,
+                            ev.target_paths_json,
+                            ev.payload_json,
+                            ev.original_created_at,
+                        ],
+                    )
+                    .map_err(|e| map_sqlite_err("wal_rehome_insert", e))?;
+                inserted_count += 1;
+
+                let is_meaningful = matches!(
+                    ev.event_type.as_str(),
+                    "file_edit" | "cmd_fail" | "cmd_fix" | "plan_why"
+                );
+                let is_turn_stop = ev.event_type == "turn_stop";
+                let entry = touched_convs
+                    .entry(ev.conversation_id.clone())
+                    .or_insert_with(|| (ev.scope_branch.clone(), false, false));
+                entry.1 |= is_meaningful;
+                entry.2 |= is_turn_stop;
+            }
+            for (conv_id, (br, has_meaningful, has_turn_stop)) in touched_convs {
+                v.recompute_wal_episode_in_tx(
+                    project_id,
+                    &conv_id,
+                    &br,
+                    has_meaningful,
+                    has_turn_stop,
+                    now,
+                )?;
+            }
+            Ok(inserted_count)
+        })
+    }
+
+    /// Mark pending WAL rows as `'pruned'` (Phase 2 of rehome) and recompute affected episodes ONCE each.
+    /// Preserves the existing `wal_events` `CHECK` constraint without rebuilding Vault tables.
+    pub fn mark_wal_events_pruned_and_recompute(
+        &self,
+        project_id: &str,
+        event_ids: &[i64],
+        conv_ids: &[String],
+        now: i64,
+    ) -> AppResult<usize> {
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        self.with_write_tx("wal_rehome_src_prune", |v| {
+            let mut pruned = 0usize;
+            for eid in event_ids {
+                pruned += v
+                    .conn()
+                    .execute(
+                        "UPDATE wal_events SET processed_state = 'pruned'
+                         WHERE id = ?1 AND project_id = ?2 AND processed_state = 'pending'",
+                        params![eid, project_id],
+                    )
+                    .map_err(|e| map_sqlite_err("wal_rehome_prune", e))?;
+            }
+            let unique_convs: BTreeSet<&str> = conv_ids.iter().map(String::as_str).collect();
+            for conv_id in unique_convs {
+                let branch: String = v
+                    .conn()
+                    .query_row(
+                        "SELECT scope_branch FROM wal_episodes
+                         WHERE project_id = ?1 AND conversation_id = ?2",
+                        params![project_id, conv_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_err("wal_rehome_src_br", e))?
+                    .unwrap_or_else(|| "*".to_string());
+                v.recompute_wal_episode_in_tx(project_id, conv_id, &branch, false, false, now)?;
+            }
+            Ok(pruned)
+        })
+    }
+
     /// Idempotent WAL append guarded by `wal_idempotency` (14-day TTL) in a SINGLE vault transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn append_wal_idempotent(
@@ -90,7 +225,7 @@ impl VaultStore {
                  FROM wal_events
                  WHERE project_id = ?1 AND conversation_id = ?2
                    AND processed_state IN ('pending', 'leased')
-                 ORDER BY id DESC",
+                 ORDER BY created_at DESC, id DESC",
             )
             .map_err(|e| map_sqlite_err("recompute_ep_prep", e))?;
 

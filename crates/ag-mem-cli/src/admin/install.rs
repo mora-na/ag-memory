@@ -302,7 +302,7 @@ pub fn cmd_install_plugin(
     let migration_info = serde_json::json!({
         "migrated": !mig_report.migrated_dbs.is_empty() || mig_report.config_compacted,
         "files": mig_report.migrated_dbs,
-        "pre_v10_backup": mig_report.backup_dir,
+        "pre_migration_backup": mig_report.backup_dir,
         "config_compacted": mig_report.config_compacted,
         "config_pruned_keys_count": mig_report.config_pruned_defaults.len(),
     });
@@ -314,7 +314,7 @@ pub fn cmd_install_plugin(
         "hooks.json",
         "rules/AGENTS.md",
         "skills/memory-ops/SKILL.md",
-        "skills/memory-ops/references/dreaming-and-v10.md",
+        "skills/memory-ops/references/dreaming-and-v11.md",
         "templates/sidecar.json.tmpl",
         "assets/logo.svg",
         "README.md",
