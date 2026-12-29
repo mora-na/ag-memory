@@ -15,6 +15,7 @@ struct PendingEntry {
     delta: i64,
     last_ts: i64,
     retries: u8,
+    has_get: bool,
 }
 
 struct HitBufferInner {
@@ -52,6 +53,9 @@ impl HitBuffer {
         }
     }
 
+    /// Record explicit `mcp.get` hits. Coalesces with an immediately preceding `record_search`
+    /// entry in the same flush window so `search -> get` counts as 1 retrieval instead of 2,
+    /// while repeated `get` calls still accumulate `delta += 1`.
     pub fn record(&self, targets: Vec<(PathBuf, String)>, now: i64) {
         if targets.is_empty() {
             return;
@@ -63,10 +67,44 @@ impl HitBuffer {
                 delta: 0,
                 last_ts: now,
                 retries: 0,
+                has_get: false,
             });
-            entry.delta += 1;
+            if entry.delta == 0 || entry.has_get {
+                entry.delta += 1;
+            }
+            entry.has_get = true;
             if now > entry.last_ts {
                 entry.last_ts = now;
+            }
+        }
+        if g.pending.len() >= HIT_BUFFER_FLUSH_DIRTY_LIMIT {
+            cvar.notify_one();
+        }
+    }
+
+    /// Record high-confidence `mcp.search` retrieval hits without double-counting when the same
+    /// memory was already retrieved via `get` or `search` within the current flush window.
+    pub fn record_search(&self, targets: Vec<(PathBuf, String)>, now: i64) {
+        if targets.is_empty() {
+            return;
+        }
+        let (lock, cvar) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (vp, mid) in targets {
+            match g.pending.entry((vp, mid)) {
+                std::collections::hash_map::Entry::Occupied(mut occ) => {
+                    if now > occ.get().last_ts {
+                        occ.get_mut().last_ts = now;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    vac.insert(PendingEntry {
+                        delta: 1,
+                        last_ts: now,
+                        retries: 0,
+                        has_get: false,
+                    });
+                }
             }
         }
         if g.pending.len() >= HIT_BUFFER_FLUSH_DIRTY_LIMIT {
@@ -223,6 +261,7 @@ impl HitBuffer {
                     delta: 0,
                     last_ts: ts,
                     retries: r,
+                    has_get: true,
                 });
                 entry.delta += d;
                 if ts > entry.last_ts {

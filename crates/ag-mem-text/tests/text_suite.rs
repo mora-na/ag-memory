@@ -957,3 +957,64 @@ fn v12_ac5_tier2_word_boundary_and_structured_paths() {
     assert!(t2[0].context_keyword.is_some());
     assert!(t2[0].token_len >= 20);
 }
+
+#[test]
+fn v12_arch_refactor_security_heredoc_path_negation_and_module_scope() {
+    use ag_mem_text::{derive_path_module, extract_explicit_paths_from_text, normalize_module_scope_query};
+
+    // P1-2: generic_password_kv MUST NOT false-positive on policy-flag hyphenated keys or CJK prose
+    for benign in [
+        "allow-plaintext-password=true",
+        "spring.security.allow-plaintext-password=false",
+        "enable-password=false",
+        "require_password=true",
+        "min-password-length=12",
+        "password=true，生产环境禁止明文配置",
+        "password:用于校验登录密码的字段说明，不允许明文存储",
+        "passwd=false；仅测试环境开启",
+    ] {
+        let f = detect_secrets(benign);
+        assert!(f.is_empty(), "false positive on benign password prose {benign:?}: {f:?}");
+    }
+    // Real passwords (ASCII + hyphenated credential keys + CJK) MUST remain blocked
+    for real_pw in [
+        "passwd=12345678",
+        "db_password=superSecret99",
+        "redis-password=MySuperSecret123",
+        "mysql-password=P@ssword99",
+        "admin-password=SecretPass123",
+        "spring-datasource-password=TopSecret99",
+        "passwd=密码测试九八七六",
+    ] {
+        assert!(contains_secret(real_pw), "missed real secret {real_pw:?}");
+    }
+
+    // P1-7: cmd_classifier heredoc + arrow operators (`=>`, `->`, `>=`) MUST NOT false-trigger file_op
+    let py_heredoc = "python3 - <<'PY'\nimport sqlite3\nif a > b and c >= d:\n    fn = lambda x: x\n    print('a => b')\nPY";
+    assert_eq!(classify_command(py_heredoc), None);
+    assert_eq!(classify_command("echo 'a => b' && test 5 >= 3"), None);
+    assert_eq!(
+        classify_command("echo hello > out.txt").map(|c| c.category),
+        Some("file_op".to_string())
+    );
+
+    // P1-7: path_extract negation (preceding & trailing Chinese/English cues + CJK punctuation)
+    let plan = "修改 /Users/dev/work/proj-a/src/a.rs，/Users/dev/work/proj-b/src/b.rs 仅参考不做修改；不要改动 /Users/dev/work/proj-c/src/c.rs";
+    assert_eq!(
+        extract_explicit_paths_from_text(plan),
+        vec!["/Users/dev/work/proj-a/src/a.rs"]
+    );
+
+    // P2-5 & P0-5④: module_scope duplicate segment collapse + query normalization
+    assert_eq!(
+        derive_path_module("billing-biz/billing-biz/src/main/java/com/acme/Foo.java").as_deref(),
+        Some("billing-biz")
+    );
+    assert_eq!(
+        derive_path_module("billing-biz/billing-biz/Foo.java").as_deref(),
+        Some("billing-biz")
+    );
+    assert_eq!(normalize_module_scope_query("crates/ag-mem-store/"), "ag-mem-store");
+    assert_eq!(normalize_module_scope_query("./src/billing-biz/billing-biz"), "billing-biz");
+    assert_eq!(normalize_module_scope_query("_project"), "_project");
+}

@@ -1189,6 +1189,14 @@ impl RuntimeStore {
                 params![now, cut_bg],
             )
             .map_err(|e| map_sqlite_err("expire_all_bg_cmds", e))?;
+        // Prune terminal acked/expired rows older than 24h so pending_cmds never accumulates unboundedly.
+        let term_cut = now - 86_400;
+        let _ = self.conn.execute(
+            "DELETE FROM pending_cmds
+             WHERE status IN ('acked', 'expired')
+               AND COALESCE(NULLIF(acked_at, 0), created_at) < ?1",
+            [term_cut],
+        );
         Ok(n1 + n2)
     }
 
@@ -1341,9 +1349,29 @@ impl RuntimeStore {
     }
 
     // === gc_state ===
+    // `__global__` is intentionally not a row in `projects` (so `gc_state.project_id` FK cannot hold it);
+    // persist its `GcStateRecord` transactionally in `runtime_meta` under `gc_state.__global__`.
+    const GLOBAL_GC_STATE_META_KEY: &'static str = "gc_state.__global__";
+
     pub fn get_gc_state(&self, project_id: &str) -> AppResult<GcStateRecord> {
+        if project_id == ag_mem_types::GLOBAL_PROJECT_ID {
+            if let Some(raw) = self.get_meta(Self::GLOBAL_GC_STATE_META_KEY)? {
+                if let Ok(mut st) = serde_json::from_str::<GcStateRecord>(&raw) {
+                    st.project_id = ag_mem_types::GLOBAL_PROJECT_ID.to_string();
+                    if st.dispatch_state.is_empty() {
+                        st.dispatch_state = "idle".to_string();
+                    }
+                    return Ok(st);
+                }
+            }
+            return Ok(GcStateRecord {
+                project_id: ag_mem_types::GLOBAL_PROJECT_ID.to_string(),
+                dispatch_state: "idle".to_string(),
+                ..GcStateRecord::default()
+            });
+        }
         let row = self
-            .conn
+            .conn()
             .query_row(
                 "SELECT project_id, last_gc_at, last_audit_at, last_sweep_at, last_sweep_outcome,
                         fail_count, next_retry_at, last_outcome,
@@ -1386,6 +1414,10 @@ impl RuntimeStore {
         for r in rows {
             out.push(r.map_err(|e| map_sqlite_err("list_dispatched_row", e))?);
         }
+        let gst = self.get_gc_state(ag_mem_types::GLOBAL_PROJECT_ID)?;
+        if gst.dispatch_state == "dispatched" {
+            out.push(gst);
+        }
         Ok(out)
     }
 
@@ -1396,6 +1428,15 @@ impl RuntimeStore {
             }
             _ => "idle",
         };
+        if st.project_id == ag_mem_types::GLOBAL_PROJECT_ID {
+            let mut norm = st.clone();
+            norm.project_id = ag_mem_types::GLOBAL_PROJECT_ID.to_string();
+            norm.dispatch_state = ds.to_string();
+            norm.fail_count = norm.fail_count.max(0);
+            norm.gov_no_progress_count = norm.gov_no_progress_count.max(0);
+            let encoded = serde_json::to_string(&norm)?;
+            return self.set_meta(Self::GLOBAL_GC_STATE_META_KEY, &encoded);
+        }
         self.conn
             .execute(
                 "INSERT INTO gc_state(
@@ -1508,8 +1549,31 @@ impl RuntimeStore {
         }
     }
 
+    pub fn delete_gc_state(&self, project_id: &str) -> AppResult<usize> {
+        if project_id == ag_mem_types::GLOBAL_PROJECT_ID {
+            return self
+                .conn
+                .execute(
+                    "DELETE FROM runtime_meta WHERE key = ?1",
+                    [Self::GLOBAL_GC_STATE_META_KEY],
+                )
+                .map_err(|e| map_sqlite_err("delete_global_gc_state", e));
+        }
+        self.conn
+            .execute("DELETE FROM gc_state WHERE project_id = ?1", [project_id])
+            .map_err(|e| map_sqlite_err("delete_gc_state", e))
+    }
+
+    pub fn checkpoint_wal_truncate(&self) -> AppResult<()> {
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+        Ok(())
+    }
+
     pub fn prune_old_runtime(&self, session_seen_days: i64, now: i64) -> AppResult<(usize, usize)> {
         let cutoff = now - session_seen_days.max(1) * 86_400;
+        let term_cmd_cutoff = now - 86_400;
         let ss = self
             .conn
             .execute("DELETE FROM session_seen WHERE updated_at < ?1", [cutoff])
@@ -1521,11 +1585,20 @@ impl RuntimeStore {
                 [cutoff],
             )
             .map_err(|e| map_sqlite_err("prune_session_projects", e))?;
-        let pc = self
+        let pc_term = self
+            .conn
+            .execute(
+                "DELETE FROM pending_cmds
+                 WHERE status IN ('acked', 'expired')
+                   AND COALESCE(NULLIF(acked_at, 0), created_at) < ?1",
+                [term_cmd_cutoff],
+            )
+            .map_err(|e| map_sqlite_err("prune_terminal_pending_cmds", e))?;
+        let pc_old = self
             .conn
             .execute("DELETE FROM pending_cmds WHERE created_at < ?1", [cutoff])
             .map_err(|e| map_sqlite_err("prune_pending_cmds", e))?;
-        Ok((ss, pc))
+        Ok((ss, pc_term + pc_old))
     }
 
     pub fn check_integrity(&self) -> AppResult<bool> {

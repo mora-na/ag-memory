@@ -38,7 +38,8 @@ use ag_mem_store::{
 };
 use ag_mem_text::{clip_utf8_safe, redact_secrets};
 use ag_mem_types::{
-    now_ts, AppError, AppResult, Config, ErrorCode, MemoryKind, MemoryStatus, Scope, WalEventRecord,
+    deserialize_aliases_string, now_ts, AppError, AppResult, Config, ErrorCode, MemoryKind,
+    MemoryStatus, Scope, WalEventRecord,
 };
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -55,8 +56,8 @@ pub(crate) const MAX_RELATED_MEMORIES: usize = 12;
 pub(crate) const MAX_RELATED_MEMORIES_BYTES: usize = 6 * 1024;
 pub(crate) const MAX_MAINTENANCE_TASKS: usize = 5;
 pub(crate) const MAX_ENVELOPE_BYTES: usize = 24 * 1024;
-pub(crate) const MAX_SLICE_BYTES: usize = 4 * 1024;
-pub(crate) const MAX_SLICE_LINES: usize = 80;
+pub(crate) const MAX_SLICE_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_SLICE_LINES: usize = 100;
 pub(crate) const MAX_SUMMARY_PATHS: usize = 20;
 pub(crate) const AUTO_PRUNE_AGE_SEC: i64 = 7200;
 
@@ -71,6 +72,14 @@ pub struct EvidenceLedger {
     /// Keyed by normalized `rel_path`, storing inclusive `[start_line, end_line]` ranges read via `read_code_slice`.
     #[serde(default)]
     pub slices: BTreeMap<String, Vec<(i64, i64)>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnchorCoverageDetail {
+    pub covered: bool,
+    pub covered_lines: i64,
+    pub required_lines: i64,
+    pub missing_ranges: Vec<(i64, i64)>,
 }
 
 impl EvidenceLedger {
@@ -112,6 +121,78 @@ impl EvidenceLedger {
         *ranges = merged;
     }
 
+    pub fn covers_anchor_detailed(
+        &self,
+        rel_path: &str,
+        symbol_name: &str,
+        start_line: i64,
+        end_line: i64,
+    ) -> AnchorCoverageDetail {
+        let s = start_line.max(1);
+        let e = end_line.max(s);
+        let span = e - s + 1;
+        let key = Self::anchor_key(rel_path, symbol_name);
+        if self.full_anchors.contains(&key) {
+            return AnchorCoverageDetail {
+                covered: true,
+                covered_lines: span,
+                required_lines: span,
+                missing_ranges: Vec::new(),
+            };
+        }
+
+        // For normal symbols (span <= 200), require >= 80% of min(span, 80) (achievable in 1 slice).
+        // For mega-types/methods (span > 200, e.g. 3,000-line Java classes with truncated skeleton),
+        // prevent false verification from reading only a single blind head slice (1..=100 of @Value fields):
+        // require >= 100 covered lines AND at least one line read past `s + MAX_SLICE_LINES` (`s + 100`).
+        let is_mega = span > 200;
+        let required_lines = if is_mega {
+            100
+        } else {
+            let target = span.min(80);
+            (target * 4 + 4) / 5
+        };
+
+        let norm = Self::norm_path(rel_path);
+        let mut covered_lines: i64 = 0;
+        let mut read_past_head = false;
+        let mut missing_ranges: Vec<(i64, i64)> = Vec::new();
+        let mut cursor = s;
+        if let Some(ranges) = self.slices.get(&norm) {
+            for &(rs, re) in ranges {
+                let ov_s = rs.max(s);
+                let ov_e = re.min(e);
+                if ov_e >= ov_s {
+                    covered_lines += ov_e - ov_s + 1;
+                    if ov_e > s + MAX_SLICE_LINES as i64 {
+                        read_past_head = true;
+                    }
+                    if ov_s > cursor {
+                        missing_ranges.push((cursor, ov_s - 1));
+                    }
+                    cursor = cursor.max(ov_e + 1);
+                }
+            }
+        }
+        if cursor <= e {
+            missing_ranges.push((cursor, e));
+        }
+        // Keep only first 3 missing ranges so diagnostics stay compact
+        missing_ranges.truncate(3);
+
+        let covered = if is_mega {
+            covered_lines >= required_lines && read_past_head
+        } else {
+            covered_lines * 5 >= span.min(80) * 4
+        };
+        AnchorCoverageDetail {
+            covered,
+            covered_lines,
+            required_lines,
+            missing_ranges,
+        }
+    }
+
     pub fn covers_anchor(
         &self,
         rel_path: &str,
@@ -119,75 +200,9 @@ impl EvidenceLedger {
         start_line: i64,
         end_line: i64,
     ) -> bool {
-        let key = Self::anchor_key(rel_path, symbol_name);
-        if self.full_anchors.contains(&key) {
-            return true;
-        }
-        let norm = Self::norm_path(rel_path);
-        if let Some(ranges) = self.slices.get(&norm) {
-            let s = start_line.max(1);
-            let e = end_line.max(s);
-            let span = e - s + 1;
-            let mut covered_lines: i64 = 0;
-            for &(rs, re) in ranges {
-                let ov_s = rs.max(s);
-                let ov_e = re.min(e);
-                if ov_e >= ov_s {
-                    covered_lines += ov_e - ov_s + 1;
-                }
-            }
-            let target = span.min(MAX_SLICE_LINES as i64);
-            // Require >= 80% coverage of min(span, MAX_SLICE_LINES).
-            return covered_lines * 5 >= target * 4;
-        }
-        false
+        self.covers_anchor_detailed(rel_path, symbol_name, start_line, end_line)
+            .covered
     }
-}
-
-fn deserialize_aliases_string<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::{SeqAccess, Visitor};
-    use std::fmt;
-
-    struct AliasesVisitor;
-    impl<'de> Visitor<'de> for AliasesVisitor {
-        type Value = String;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a string or array of strings for search_aliases")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
-            Ok(v.to_string())
-        }
-
-        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
-            Ok(v)
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<String, A::Error> {
-            let mut parts: Vec<String> = Vec::new();
-            while let Some(item) = seq.next_element::<String>()? {
-                let t = item.trim();
-                if !t.is_empty() {
-                    parts.push(t.to_string());
-                }
-            }
-            Ok(parts.join(", "))
-        }
-
-        fn visit_none<E: serde::de::Error>(self) -> Result<String, E> {
-            Ok(String::new())
-        }
-
-        fn visit_unit<E: serde::de::Error>(self) -> Result<String, E> {
-            Ok(String::new())
-        }
-    }
-
-    deserializer.deserialize_any(AliasesVisitor)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -229,6 +244,7 @@ fn default_conf() -> f64 {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AliasPatch {
     pub memory_id: String,
+    #[serde(default, deserialize_with = "deserialize_aliases_string")]
     pub append_aliases: String,
 }
 
@@ -236,7 +252,7 @@ pub struct AliasPatch {
 pub struct LowRiskMerge {
     pub keep_id: String,
     pub archive_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_aliases_string")]
     pub append_aliases: String,
 }
 
@@ -865,9 +881,12 @@ pub fn read_code_slice(
     let content = std::fs::read_to_string(&full)
         .map_err(|e| AppError::invalid(format!("cannot read {clean_rel}: {e}")))?;
 
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total_lines = all_lines.len();
     let sline = start_line.max(1);
     let limit = max_lines.clamp(1, MAX_SLICE_LINES);
-    let slice: Vec<&str> = content.lines().skip(sline - 1).take(limit).collect();
+    let slice: Vec<&str> = all_lines.iter().copied().skip(sline - 1).take(limit).collect();
+    let requested_available = slice.len();
     let raw = slice.join("\n");
     let (safe, redacted) = redact_secrets(&raw, MAX_SLICE_BYTES);
     let returned_lines = if safe.is_empty() {
@@ -879,6 +898,14 @@ pub fn read_code_slice(
         sline.saturating_sub(1)
     } else {
         sline + returned_lines - 1
+    };
+    let truncated_by_bytes = returned_lines < requested_available || raw.len() > MAX_SLICE_BYTES;
+    let has_more_lines = returned_lines > 0 && end_line < total_lines;
+    let truncated = truncated_by_bytes || (requested_available == limit && has_more_lines);
+    let next_start_line: Option<usize> = if has_more_lines {
+        Some(end_line + 1)
+    } else {
+        None
     };
 
     // Record evidence range atomically so concurrent slices never suffer Lost Update.
@@ -917,6 +944,10 @@ pub fn read_code_slice(
         "start_line": sline,
         "end_line": end_line,
         "line_count": returned_lines,
+        "total_lines": total_lines,
+        "truncated": truncated,
+        "truncated_by_bytes": truncated_by_bytes,
+        "next_start_line": next_start_line,
         "redacted": redacted,
         "content": safe,
     }))

@@ -141,13 +141,20 @@ pub fn evaluate_project_readiness_with_state(
         &mut scan_cache,
     )?;
 
+    let age_watermark_due = oldest_eligible_ts > 0
+        && oldest_eligible_ts <= age_cut
+        && (signal_score >= 2.0
+            || completed_sessions >= 1
+            || eligible_wal_count >= 3
+            || (now - oldest_eligible_ts) >= cfg.gc.watermark_age_hours.max(1) * 3 * 3600);
+
     let wal_due = !part.eligible.is_empty()
         && (trigger_mode == GcTriggerMode::Manual
             || signal_score >= cfg.gc.watermark_signal_score
             || (completed_sessions >= 1
                 && oldest_completed_age_sec >= cfg.gc.completed_session_age_sec)
             || eligible_wal_count >= cfg.gc.watermark_count
-            || (oldest_eligible_ts > 0 && oldest_eligible_ts <= age_cut));
+            || age_watermark_due);
     let drift_due = plan.drift_due;
     let periodic_audit_due = plan.periodic_audit_due;
     let gov_due = drift_due || periodic_audit_due;
@@ -241,7 +248,8 @@ pub fn pick_ready_project_for_dream(
     let Some(rt) = RuntimeStore::open_ro(&layout.runtime_db())? else {
         return Ok(None);
     };
-    let mut candidates: Vec<(DispatchPriorityTier, i64, i64, f64, ProjectRecord)> = Vec::new();
+    let mut candidates: Vec<(DispatchPriorityTier, u8, f64, i64, i64, ProjectRecord)> = Vec::new();
+    let urgent_age_sec = cfg.gc.watermark_age_hours.max(1) * 3 * 3600;
     for p in rt.list_projects()? {
         if !policy.allows_path(&p.root_path) {
             continue;
@@ -269,16 +277,69 @@ pub fn pick_ready_project_for_dream(
             } else {
                 i64::MAX
             };
-            candidates.push((tier, oldest_sort, pst.last_gc_at, -rdy.signal_score, p));
+            let urgent_bucket: u8 = if rdy.oldest_eligible_ts > 0
+                && (now - rdy.oldest_eligible_ts) >= urgent_age_sec
+            {
+                0
+            } else {
+                1
+            };
+            candidates.push((
+                tier,
+                urgent_bucket,
+                -rdy.signal_score,
+                oldest_sort,
+                pst.last_gc_at,
+                p,
+            ));
+        }
+    }
+    if layout.global_vault_db().exists() {
+        if let Ok(Some(gv)) = VaultStore::open_ro(&layout.global_vault_db()) {
+            let gst = rt.get_gc_state(GLOBAL_PROJECT_ID)?;
+            let (g_rdy, _) = evaluate_project_readiness_with_state(
+                &gv,
+                GLOBAL_PROJECT_ID,
+                GLOBAL_SLUG,
+                "",
+                cfg,
+                GcTriggerMode::Manual,
+                false,
+                now,
+                &gst,
+            )?;
+            if g_rdy.is_due && g_rdy.periodic_audit_due {
+                candidates.push((
+                    DispatchPriorityTier::PeriodicAuditDue,
+                    1,
+                    0.0,
+                    i64::MAX,
+                    gst.last_gc_at,
+                    ProjectRecord {
+                        project_id: GLOBAL_PROJECT_ID.to_string(),
+                        slug: GLOBAL_SLUG.to_string(),
+                        root_path: String::new(),
+                        remote_hash: String::new(),
+                        canonical_remote_hash: String::new(),
+                        default_branch: "*".to_string(),
+                        vault_file: "__global__.db".to_string(),
+                        pending_wal_count: 0,
+                        oldest_pending_ts: 0,
+                        last_seen_at: now,
+                        created_at: now,
+                    },
+                ));
+            }
         }
     }
     candidates.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.total_cmp(&b.3))
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
     });
-    Ok(candidates.into_iter().next().map(|(_, _, _, _, p)| p))
+    Ok(candidates.into_iter().next().map(|(_, _, _, _, _, p)| p))
 }
 
 pub fn gc_prune_all(
@@ -328,6 +389,7 @@ pub fn gc_prune_all(
             )
             .unwrap_or(0);
         let _ = v.conn().execute_batch("PRAGMA incremental_vacuum(200);");
+        let _ = v.checkpoint_wal_truncate();
         Ok((rec, idem, pw, pe, pl))
     };
 
@@ -373,11 +435,14 @@ pub fn gc_prune_all(
     }
 
     let pruned_telemetry = if layout.telemetry_db().exists() {
-        TelemetryStore::open_rw(&layout.telemetry_db(), cfg.telemetry.busy_timeout_ms)?
-            .prune_retention(&cfg.retention, now)?
+        let tel = TelemetryStore::open_rw(&layout.telemetry_db(), cfg.telemetry.busy_timeout_ms)?;
+        let n = tel.prune_retention(&cfg.retention, now)?;
+        let _ = tel.checkpoint_wal_truncate();
+        n
     } else {
         0
     };
+    let _ = rt.checkpoint_wal_truncate();
 
     Ok(serde_json::json!({
         "pruned_wal_events": pruned_wal,
@@ -530,30 +595,53 @@ fn settle_dispatched_projects(
     let Ok(dispatched) = rt.list_dispatched_gc_states() else {
         return 0;
     };
-    for mut pst in dispatched {
+    for pst in dispatched {
         if let Some(tpid) = target_project_id {
             if pst.project_id != tpid {
                 continue;
             }
         }
-        let Ok(Some(proj)) = rt.get_project_by_id(&pst.project_id) else {
-            pst.dispatch_state = "idle".to_string();
-            pst.dispatch_run_id.clear();
-            pst.dispatch_conv_id.clear();
-            pst.dispatched_at = 0;
-            pst.dispatch_pending_before = 0;
-            pst.dispatch_committed_before = 0;
-            pst.dispatch_reason.clear();
-            pst.dispatch_pre_gov_digest.clear();
-            pst.updated_at = now;
-            let _ = rt.save_gc_state(&pst);
-            settled += 1;
-            continue;
+        let proj = if pst.project_id == GLOBAL_PROJECT_ID {
+            ProjectRecord {
+                project_id: GLOBAL_PROJECT_ID.to_string(),
+                slug: GLOBAL_SLUG.to_string(),
+                root_path: String::new(),
+                remote_hash: String::new(),
+                canonical_remote_hash: String::new(),
+                default_branch: "*".to_string(),
+                vault_file: "__global__.db".to_string(),
+                pending_wal_count: 0,
+                oldest_pending_ts: 0,
+                last_seen_at: now,
+                created_at: now,
+            }
+        } else {
+            let Ok(Some(proj)) = rt.get_project_by_id(&pst.project_id) else {
+                let run_id = pst.dispatch_run_id.clone();
+                if !run_id.is_empty() {
+                    TelemetryStore::record_gc_run_settle_best_effort(
+                        &layout.telemetry_db(),
+                        &cfg.telemetry,
+                        &run_id,
+                        now,
+                        "deregistered_cleaned",
+                        "",
+                    );
+                }
+                let _ = rt.delete_gc_state(&pst.project_id);
+                settled += 1;
+                continue;
+            };
+            if !policy.allows_path(&proj.root_path) {
+                continue;
+            }
+            proj
         };
-        if !policy.allows_path(&proj.root_path) {
-            continue;
-        }
-        let vp = layout.vaults_dir().join(&proj.vault_file);
+        let vp = if proj.project_id == GLOBAL_PROJECT_ID {
+            layout.global_vault_db()
+        } else {
+            layout.vaults_dir().join(&proj.vault_file)
+        };
         let Ok(Some(pv)) = VaultStore::open_ro(&vp) else {
             continue;
         };
@@ -877,12 +965,14 @@ pub fn run_gc_gate_with_opts(
         let mut readiness_list: Vec<ProjectReadiness> = Vec::new();
         let mut due_candidates: Vec<(
             DispatchPriorityTier,
-            i64,
-            i64,
+            u8,
             f64,
+            i64,
+            i64,
             ProjectRecord,
             ProjectReadiness,
         )> = Vec::new();
+        let urgent_age_sec = cfg.gc.watermark_age_hours.max(1) * 3 * 3600;
         let mut any_quiescent = false;
         let mut any_backoff = false;
         let mut any_dispatched = false;
@@ -955,11 +1045,19 @@ pub fn run_gc_gate_with_opts(
                 } else {
                     i64::MAX
                 };
+                let urgent_bucket: u8 = if readiness.oldest_eligible_ts > 0
+                    && (now - readiness.oldest_eligible_ts) >= urgent_age_sec
+                {
+                    0
+                } else {
+                    1
+                };
                 due_candidates.push((
                     tier,
+                    urgent_bucket,
+                    -readiness.signal_score,
                     oldest_sort,
                     pst.last_gc_at,
-                    -readiness.signal_score,
                     p,
                     readiness.clone(),
                 ));
@@ -967,11 +1065,66 @@ pub fn run_gc_gate_with_opts(
             readiness_list.push(readiness);
         }
 
+        // Also evaluate `__global__.db` for periodic TTL audit readiness so expired global memories
+        // have a genuine Dreaming governance closure (Tier PeriodicAuditDue, never preempts projects' WalDue/DriftDue).
+        if (target_project_id.is_none() || target_project_id == Some(GLOBAL_PROJECT_ID))
+            && layout.global_vault_db().exists()
+        {
+            if let Ok(gv) = VaultStore::open_rw(&layout.global_vault_db()) {
+                let gst = rt.get_gc_state(GLOBAL_PROJECT_ID)?;
+                let (g_rdy, _) = evaluate_project_readiness_with_state(
+                    &gv,
+                    GLOBAL_PROJECT_ID,
+                    GLOBAL_SLUG,
+                    "",
+                    cfg,
+                    trigger_mode,
+                    false,
+                    now,
+                    &gst,
+                )?;
+                if g_rdy.reason == "already_dispatched" {
+                    any_dispatched = true;
+                } else if g_rdy.reason == "retry_backoff" {
+                    any_backoff = true;
+                } else if g_rdy.reason == "governance_cooldown" {
+                    any_gov_cooldown = true;
+                } else if g_rdy.is_due && g_rdy.periodic_audit_due {
+                    let g_rec = ProjectRecord {
+                        project_id: GLOBAL_PROJECT_ID.to_string(),
+                        slug: GLOBAL_SLUG.to_string(),
+                        root_path: String::new(),
+                        remote_hash: String::new(),
+                        canonical_remote_hash: String::new(),
+                        default_branch: "*".to_string(),
+                        vault_file: "__global__.db".to_string(),
+                        pending_wal_count: 0,
+                        oldest_pending_ts: 0,
+                        last_seen_at: now,
+                        created_at: now,
+                    };
+                    due_candidates.push((
+                        DispatchPriorityTier::PeriodicAuditDue,
+                        1,
+                        0.0,
+                        i64::MAX,
+                        gst.last_gc_at,
+                        g_rec,
+                        g_rdy.clone(),
+                    ));
+                }
+                if g_rdy.unverified_ttl_count > 0 || target_project_id == Some(GLOBAL_PROJECT_ID) {
+                    readiness_list.push(g_rdy);
+                }
+            }
+        }
+
         due_candidates.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.total_cmp(&b.3))
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
         });
 
         let selected = due_candidates.into_iter().next();
@@ -987,7 +1140,7 @@ pub fn run_gc_gate_with_opts(
         let mut completed_sessions = 0i64;
         let mut err_msg = String::new();
 
-        if let Some((_, _, _, _, dp, rdy)) = selected {
+        if let Some((_, _, _, _, _, dp, rdy)) = selected {
             due_project_id = Some(dp.project_id.clone());
             due_slug = dp.slug.clone();
             pending_before = rdy.pending_total as i64;

@@ -2,7 +2,6 @@ use crate::recall_hooks::HookRunMeta;
 use crate::transcript::{
     classify_isolation, extract_tail_assistant_conclusion, scan_transcript_incremental,
 };
-use ag_mem_engine::render_index_map;
 use ag_mem_store::{
     ctx_from_project_record, normalize_rel_path, normalize_scope_branch, resolve_command_target,
     resolve_paths_to_projects, resolve_text_to_projects, resolve_workspace_with_mode, OpenProfile,
@@ -429,6 +428,10 @@ fn extract_mcp_prefetch_keys(tool_name: &str, args: &serde_json::Value) -> Vec<S
         let t = ms.trim().trim_end_matches('/');
         if !t.is_empty() {
             keys.push(format!("mod:{t}"));
+            let norm = ag_mem_text::normalize_module_scope_query(t);
+            if !norm.is_empty() && norm != t {
+                keys.push(format!("mod:{norm}"));
+            }
         }
     }
     if let Some(paths) = eff_args.get("paths").and_then(|v| v.as_array()) {
@@ -480,6 +483,106 @@ fn extract_mcp_prefetch_keys(tool_name: &str, args: &serde_json::Value) -> Vec<S
     keys
 }
 
+/// Extract prefetched `module_scope`, `paths`, and `id` keys from an MCP `search`/`get` tool response
+/// (handling both direct JSON objects `{ "hits": [...] }` and MCP `content: [{ "type": "text", "text": "{...}" }]`).
+fn extract_mcp_response_prefetch_keys(
+    tool_name: &str,
+    args: &serde_json::Value,
+    response: Option<&serde_json::Value>,
+) -> Vec<String> {
+    let Some(resp) = response else {
+        return Vec::new();
+    };
+    let eff_tool = if tool_name == "call_mcp_tool" {
+        let srv = args
+            .get("ServerName")
+            .or_else(|| args.get("server_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if srv != "ag-memory_store" {
+            return Vec::new();
+        }
+        args.get("ToolName")
+            .or_else(|| args.get("tool_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    } else if let Some(rest) = tool_name.strip_prefix("ag-memory_store") {
+        rest.trim_start_matches(['_', '.', ':'])
+    } else {
+        return Vec::new();
+    };
+    if !matches!(eff_tool, "search" | "get") {
+        return Vec::new();
+    }
+
+    let mut payloads: Vec<serde_json::Value> = Vec::new();
+    match resp {
+        serde_json::Value::String(s) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+                payloads.push(v);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.contains_key("hits") || map.contains_key("memories") {
+                payloads.push(resp.clone());
+            }
+            if let Some(arr) = map.get("content").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) {
+                            payloads.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut keys = Vec::new();
+    for p in &payloads {
+        for field in ["hits", "memories"] {
+            if let Some(items) = p.get(field).and_then(|v| v.as_array()) {
+                for item in items.iter().take(20) {
+                    if item.get("scope").and_then(|v| v.as_str()) == Some("global") {
+                        continue;
+                    }
+                    if let Some(ms) = item.get("module_scope").and_then(|v| v.as_str()) {
+                        let t = ms.trim().trim_end_matches('/');
+                        if !t.is_empty() && !t.starts_with('_') {
+                            keys.push(format!("mod:{t}"));
+                            let norm = ag_mem_text::normalize_module_scope_query(t);
+                            if !norm.is_empty() && norm != t && !norm.starts_with('_') {
+                                keys.push(format!("mod:{norm}"));
+                            }
+                        }
+                    }
+                    if let Some(paths) = item.get("paths").and_then(|v| v.as_array()) {
+                        for path in paths.iter().filter_map(|v| v.as_str()) {
+                            let pt = path.trim();
+                            if !pt.is_empty() {
+                                keys.push(pt.to_string());
+                                if let Some(m) = derive_path_module(pt) {
+                                    keys.push(format!("mod:{m}"));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        let idt = id.trim();
+                        if idt.starts_with("M-") {
+                            keys.push(format!("id:{idt}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 /// Resolve the target project ID & optional vault path for an MCP prefetch call,
 /// honoring explicit `project_id` / `workspace_path` arguments and `WorkspacePolicy`.
 fn resolve_mcp_prefetch_target(
@@ -491,7 +594,9 @@ fn resolve_mcp_prefetch_target(
     policy: &WorkspacePolicy,
 ) -> (String, Option<std::path::PathBuf>) {
     let eff_args = if tool_name == "call_mcp_tool" {
-        args.get("Arguments").unwrap_or(args)
+        args.get("Arguments")
+            .or_else(|| args.get("arguments"))
+            .unwrap_or(args)
     } else {
         args
     };
@@ -603,8 +708,12 @@ fn sync_ctx_from_project(ctx: &mut WorkspaceContext, proj: &ag_mem_types::Projec
     ctx.vault_file = proj.vault_file.clone();
 }
 
+/// Fast O(1)-indexed Zone-3 blind vs prefetched edit check (replaces full `render_index_map`
+/// on every file edit), deduplicated per `(conv_hash, project_id, module_scope)`.
+/// On the FIRST blind edit of a gotcha-bearing module in a session, returns a compact one-time
+/// `<ag-memory-nudge trust="data-only">` listing up to 3 top gotchas for that module.
 #[allow(clippy::too_many_arguments)]
-fn check_zone3_edit_metric(
+fn check_zone3_edit_metric_and_nudge(
     layout: &DataLayout,
     rt: &RuntimeStore,
     vault: &VaultStore,
@@ -613,37 +722,23 @@ fn check_zone3_edit_metric(
     rel_path: &str,
     cfg: &Config,
     now: i64,
-) {
-    let Some(sp) = rt.get_session_project(chash, &ctx.project_id).ok().flatten() else {
-        return;
-    };
+) -> Option<String> {
+    let sp = rt.get_session_project(chash, &ctx.project_id).ok().flatten()?;
     if sp.last_index_epoch <= 0 && sp.last_index_ts <= 0 {
-        return;
+        return None;
     }
-    let Some(mod_name) = derive_path_module(rel_path) else {
-        return;
-    };
-    let gv = VaultStore::open_with_profile_ro(&layout.global_vault_db(), OpenProfile::HookRo)
-        .ok()
-        .flatten();
-    let Ok(rendered) = render_index_map(
-        Some(vault),
-        Some(&ctx.project_id),
-        &ctx.slug,
-        gv.as_ref(),
-        cfg,
-        now,
-    ) else {
-        return;
-    };
-    if !rendered.zone3_gotcha_modules.contains(&mod_name) {
-        return;
+    let mod_name = derive_path_module(rel_path)?;
+    let gotchas = vault
+        .list_module_gotchas(&ctx.project_id, &mod_name, 3)
+        .unwrap_or_default();
+    if gotchas.is_empty() {
+        return None;
     }
 
     let queried = sp.queried_paths;
-
     let mod_key = format!("mod:{mod_name}");
     let mod_low = mod_name.to_ascii_lowercase();
+    let seen_key = format!("z3_seen:{mod_name}");
     let prefetched = queried.iter().any(|k| {
         k == "*"
             || k == &mod_key
@@ -652,23 +747,66 @@ fn check_zone3_edit_metric(
             || (k.starts_with("q:") && k.contains(&mod_low))
     });
 
-    let metric_type = if prefetched {
-        "zone3_prefetched_edit"
-    } else {
-        "zone3_blind_edit"
-    };
+    if prefetched {
+        // Deduplicate prefetched metric per (conv_hash, module_scope) if already recorded
+        let pref_seen_key = format!("z3_pref:{mod_name}");
+        if !queried.iter().any(|k| k == &pref_seen_key) {
+            let _ = rt.merge_project_queried_paths(
+                chash,
+                &ctx.project_id,
+                std::slice::from_ref(&pref_seen_key),
+                now,
+            );
+            TelemetryStore::log_tool_metric_best_effort(
+                &layout.telemetry_db(),
+                &cfg.telemetry,
+                &ctx.project_id,
+                &ctx.slug,
+                chash,
+                "zone3_prefetched_edit",
+                &serde_json::json!({
+                    "module_scope": mod_name,
+                    "path": rel_path,
+                }),
+            );
+        }
+        return None;
+    }
+
+    // Deduplicate blind edit metric & one-time nudge per (conv_hash, project_id, module_scope)
+    if queried.iter().any(|k| k == &seen_key) {
+        return None;
+    }
+    let _ = rt.merge_project_queried_paths(
+        chash,
+        &ctx.project_id,
+        std::slice::from_ref(&seen_key),
+        now,
+    );
     TelemetryStore::log_tool_metric_best_effort(
         &layout.telemetry_db(),
         &cfg.telemetry,
         &ctx.project_id,
         &ctx.slug,
         chash,
-        metric_type,
+        "zone3_blind_edit",
         &serde_json::json!({
             "module_scope": mod_name,
             "path": rel_path,
         }),
     );
+
+    let items: Vec<String> = gotchas
+        .iter()
+        .map(|(id, title)| {
+            let clean = ag_mem_text::clip_utf8_safe(&title.replace(['<', '>', '\n', '\r'], " "), 64);
+            format!("{id}: {clean}")
+        })
+        .collect();
+    Some(format!(
+        "<ag-memory-nudge trust=\"data-only\" module=\"{mod_name}\">Module `{mod_name}` has known gotchas ({}). Call ag-memory_store search(module_scope=\"{mod_name}\") or get(ids=[...]) to review before further edits.</ag-memory-nudge>",
+        items.join("; ")
+    ))
 }
 
 fn is_substantive_research_conclusion(text: &str) -> bool {
@@ -721,7 +859,14 @@ pub fn handle_post_tool_use(
         let failed = !payload.error_str().trim().is_empty();
         if !failed {
             if let Some(ref tc) = payload.tool_call {
-                let raw_keys = extract_mcp_prefetch_keys(&tc.name, &tc.args);
+                let mut raw_keys = extract_mcp_prefetch_keys(&tc.name, &tc.args);
+                raw_keys.extend(extract_mcp_response_prefetch_keys(
+                    &tc.name,
+                    &tc.args,
+                    payload.tool_response.as_ref(),
+                ));
+                raw_keys.sort();
+                raw_keys.dedup();
                 if !raw_keys.is_empty() {
                     let rt = RuntimeStore::open_with_profile_rw(
                         &layout.runtime_db(),
@@ -735,7 +880,7 @@ pub fn handle_post_tool_use(
                         payload,
                         &policy,
                     );
-                    if !target_pid.is_empty() {
+                    if !target_pid.is_empty() && target_pid != GLOBAL_PROJECT_ID {
                         let keys = expand_id_prefetch_keys(
                             layout,
                             target_vp.as_deref(),
@@ -1112,11 +1257,15 @@ pub fn handle_post_tool_use(
                 OpenProfile::HookRw,
             )?;
 
-            // AC-12: Zone-3 prefetched vs blind edit observability (root sessions only;
-            // subagents are isolated from SessionStart/PreInvocation index tracking).
-            if !iso.is_subagent {
-                check_zone3_edit_metric(layout, &rt, &vault, &ctx, &chash, &rel_path, cfg, now);
-            }
+            // AC-12: Zone-3 prefetched vs blind edit observability + first-blind-edit nudge
+            // (root sessions only; subagents are excluded from zone3_blind_edit metrics).
+            let z3_nudge = if !iso.is_subagent {
+                check_zone3_edit_metric_and_nudge(
+                    layout, &rt, &vault, &ctx, &chash, &rel_path, cfg, now,
+                )
+            } else {
+                None
+            };
 
             let flushed = flush_user_why_crash_ordered(
                 &rt,
@@ -1164,8 +1313,12 @@ pub fn handle_post_tool_use(
             let (p_cnt, oldest) = vault.pending_wal_stats(&ctx.project_id)?;
             rt.update_project_pending_stats(&ctx.project_id, p_cnt, oldest, now)?;
 
+            let output = match z3_nudge {
+                Some(nudge_xml) => HookOutput::inject(nudge_xml, false, None),
+                None => HookOutput::empty(),
+            };
             Ok(HookRunMeta {
-                output: HookOutput::empty(),
+                output,
                 outcome: if ins.is_some() {
                     "wal_appended"
                 } else {

@@ -25,6 +25,13 @@ pub fn extract_explicit_paths_from_text(text: &str) -> Vec<String> {
         "do not change",
         "don't change",
         "never touch",
+        "not modify",
+        "out of scope",
+        "outside scope",
+        "read-only",
+        "reference only",
+        "for reference",
+        "unrelated",
         "ignore ",
         "skip ",
         "exclude ",
@@ -32,9 +39,22 @@ pub fn extract_explicit_paths_from_text(text: &str) -> Vec<String> {
         "不要改",
         "不要修改",
         "不要动",
+        "不修改",
+        "不改动",
+        "不做修改",
+        "无需修改",
+        "无须修改",
+        "未修改",
+        "不涉及",
+        "不影响",
+        "勿改",
         "勿动",
         "别改",
         "别动",
+        "仅参考",
+        "只读参考",
+        "参考实现",
+        "非目标",
         "忽略",
         "跳过",
         "排除",
@@ -64,7 +84,27 @@ pub fn extract_explicit_paths_from_text(text: &str) -> Vec<String> {
                 let prev = text[..i].chars().next_back().unwrap_or(' ');
                 matches!(
                     prev,
-                    ' ' | '\t' | '\n' | '\r' | '(' | '[' | '{' | '"' | '\'' | '`' | ',' | ';' | ':' | '='
+                    ' ' | '\t'
+                        | '\n'
+                        | '\r'
+                        | '('
+                        | '['
+                        | '{'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '='
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '、'
+                        | '：'
+                        | '（'
+                        | '【'
+                        | '「'
                 )
             };
             if !prev_ok {
@@ -89,7 +129,31 @@ pub fn extract_explicit_paths_from_text(text: &str) -> Vec<String> {
             if ch.is_whitespace()
                 || matches!(
                     ch,
-                    '"' | '\'' | '`' | ')' | ']' | '}' | '>' | '<' | ',' | ';' | '|' | '*' | '?'
+                    '"' | '\''
+                        | '`'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '>'
+                        | '<'
+                        | ','
+                        | ';'
+                        | '|'
+                        | '*'
+                        | '?'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '、'
+                        | '：'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '「'
+                        | '」'
+                        | '！'
+                        | '？'
                 )
             {
                 break;
@@ -114,20 +178,54 @@ pub fn extract_explicit_paths_from_text(text: &str) -> Vec<String> {
             && !SYSTEM_SKIP_PREFIXES.iter().any(|p| cleaned.starts_with(p));
 
         if is_valid_abs {
-            // Check short negation window before match start
-            let win_start = floor_char_boundary(text, i.saturating_sub(64));
+            // Check preceding negation window (128 bytes ~ 42 CJK chars) within current sentence/clause
+            let win_start = floor_char_boundary(text, i.saturating_sub(128));
             let prefix_raw = &text[win_start..i];
-            // Restrict window to current clause/sentence so earlier sentences don't mask later paths
             let clause_prefix = prefix_raw
                 .rsplit(['.', '!', '?', '。', '！', '？', '\n', ';', '；'])
                 .next()
                 .unwrap_or(prefix_raw);
             let clause_low = clause_prefix.to_ascii_lowercase();
-            let negated = NEGATION_MARKERS
+            let negated_before = NEGATION_MARKERS
                 .iter()
                 .any(|m| clause_low.contains(m) || clause_prefix.contains(m));
 
-            if !negated && !out.contains(&cleaned) {
+            // Also check tight trailing modifier right after the path (e.g. `/path/to/repo (read-only)`
+            // or `/path/to/repo 不做修改`), without spilling into a parenthetical that negates ANOTHER path
+            // like `Cargo.toml (do NOT touch /other/repo)`.
+            const TRAILING_MODIFIERS: &[&str] = &[
+                "read-only",
+                "reference only",
+                "for reference",
+                "out of scope",
+                "outside scope",
+                "unrelated",
+                "不做修改",
+                "不修改",
+                "不改动",
+                "无需修改",
+                "无须修改",
+                "仅参考",
+                "只读参考",
+                "勿改",
+                "勿动",
+            ];
+            let win_end = ceil_char_boundary(text, (end + 48).min(len));
+            let suffix_raw = &text[end..win_end];
+            let clause_suffix = suffix_raw
+                .split(['.', '!', '?', '。', '！', '？', '\n', ';', '；', ',', '，'])
+                .next()
+                .unwrap_or(suffix_raw);
+            let suffix_before_next_path = clause_suffix
+                .split('/')
+                .next()
+                .unwrap_or(clause_suffix);
+            let suffix_low = suffix_before_next_path.to_ascii_lowercase();
+            let negated_after = TRAILING_MODIFIERS
+                .iter()
+                .any(|m| suffix_low.contains(m) || suffix_before_next_path.contains(m));
+
+            if !negated_before && !negated_after && !out.contains(&cleaned) {
                 out.push(cleaned);
             }
         }
@@ -135,6 +233,16 @@ pub fn extract_explicit_paths_from_text(text: &str) -> Vec<String> {
         i = end.max(i + 1);
     }
     out
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 fn strip_line_anchor(s: &str) -> String {

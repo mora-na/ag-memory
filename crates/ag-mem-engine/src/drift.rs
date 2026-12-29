@@ -188,7 +188,25 @@ fn is_cold_archive_eligible(
     if m.state.pin_proposed_at > 0 {
         return None;
     }
-    // 5. Zero hits & zero positive feedback
+    // 5a. Stage 2 lifecycle closure: memories already in `unverified_ttl` that remained
+    // unverified AND un-hit for a full `cold_archive_days` (even if they had historical hits)
+    // transition to `cold_archived` so obsolete global/anchorless cards cannot linger forever.
+    let threshold_days = if m.memory.importance >= 4 {
+        cfg.retention.cold_archive_high_imp_days.max(1)
+    } else {
+        cfg.retention.cold_archive_days.max(1)
+    };
+    let stale_ttl_cutoff = now - cfg.retention.cold_archive_days.max(1) * 86_400;
+    if m.state.drift_status == DriftStatus::UnverifiedTtl
+        && m.state.useful_count == 0
+        && m.state.drifted_since > 0
+        && m.state.drifted_since < stale_ttl_cutoff
+        && m.state.last_hit_at < stale_ttl_cutoff
+        && m.state.last_feedback_at < stale_ttl_cutoff
+    {
+        return Some("cold_archive_unverified_ttl_stale");
+    }
+    // 5b. Primary conservative P11: zero hits & zero positive feedback
     if m.state.hit_count > 0 || m.state.useful_count > 0 {
         return None;
     }
@@ -197,11 +215,6 @@ fn is_cold_archive_eligible(
         return None;
     }
     // 7. Age threshold (higher for imp >= 4)
-    let threshold_days = if m.memory.importance >= 4 {
-        cfg.retention.cold_archive_high_imp_days.max(1)
-    } else {
-        cfg.retention.cold_archive_days.max(1)
-    };
     let cutoff = now - threshold_days * 86_400;
     if m.memory.updated_at < cutoff {
         if m.memory.importance >= 4 {
@@ -560,32 +573,185 @@ pub fn run_tier0_sweep_at_with_policy(
             }
             b.anchors
         } else {
-            // Auto-upgrade auxiliary FileStripped anchors to PathExists when memory has >=1 SymbolBlock/ConfigKey
+            // Auto-upgrade auxiliary FileStripped anchors to PathExists when memory has >=1 SymbolBlock/ConfigKey,
+            // auto-upgrade legacy class-level SymbolBlock / zero-end_line SymbolBlock|TypeSignature anchors,
+            // and backfill newly-resolvable declared symbols (e.g. Java static final / Rust enum / Vuex const).
             let mut cur_anchors = anchors;
-            if !m.memory.pinned
-                && !m.memory.symbols.is_empty()
-                && cur_anchors
-                    .iter()
-                    .any(|a| a.anchor_kind.is_precise_symbol())
-                && cur_anchors
-                    .iter()
-                    .any(|a| a.anchor_kind == AnchorKind::FileStripped)
-            {
-                for a in &mut cur_anchors {
-                    if a.anchor_kind == AnchorKind::FileStripped
-                        && vault
-                            .conn()
-                            .execute(
-                                "UPDATE memory_anchors
-                                 SET anchor_kind = 'path_exists', block_hash = 'exists', updated_at = ?1
-                                 WHERE anchor_id = ?2",
-                                params![now, a.anchor_id],
-                            )
-                            .is_ok()
-                    {
-                        a.anchor_kind = AnchorKind::PathExists;
-                        a.block_hash = "exists".to_string();
-                        a.updated_at = now;
+            if !m.memory.pinned {
+                let has_legacy_or_zero_end = cur_anchors.iter().any(|a| {
+                    !a.symbol_name.is_empty()
+                        && ((a.anchor_kind == AnchorKind::TypeSignature && a.end_line <= 0)
+                            || (a.anchor_kind == AnchorKind::SymbolBlock
+                                && (a.end_line <= 0 || {
+                                    let lang = ag_mem_store::Lang::from_path(&a.rel_path);
+                                    matches!(
+                                        lang,
+                                        ag_mem_store::Lang::Java
+                                            | ag_mem_store::Lang::JsTs
+                                            | ag_mem_store::Lang::Vue
+                                            | ag_mem_store::Lang::Python
+                                    )
+                                })))
+                });
+                if has_legacy_or_zero_end {
+                    let root_p = std::path::Path::new(&effective_root);
+                    for a in &mut cur_anchors {
+                        if a.symbol_name.is_empty() {
+                            continue;
+                        }
+                        if a.anchor_kind == AnchorKind::TypeSignature && a.end_line <= 0 {
+                            let lang = ag_mem_store::Lang::from_path(&a.rel_path);
+                            if let Ok(src) = anchor_cache.read_source(root_p, &a.rel_path) {
+                                if let Some(ts_ex) =
+                                    ag_mem_store::extract_type_signature(&src, lang, &a.symbol_name)
+                                {
+                                    if vault
+                                        .conn()
+                                        .execute(
+                                            "UPDATE memory_anchors SET line_hint = ?1, end_line = ?2 WHERE anchor_id = ?3",
+                                            params![ts_ex.start_line, ts_ex.end_line, a.anchor_id],
+                                        )
+                                        .is_ok()
+                                    {
+                                        a.line_hint = ts_ex.start_line;
+                                        a.end_line = ts_ex.end_line;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if a.anchor_kind != AnchorKind::SymbolBlock {
+                            continue;
+                        }
+                        let lang = ag_mem_store::Lang::from_path(&a.rel_path);
+                        let Ok(src) = anchor_cache.read_source(root_p, &a.rel_path) else {
+                            continue;
+                        };
+                        if let Some(ts_ex) =
+                            ag_mem_store::extract_type_signature(&src, lang, &a.symbol_name)
+                        {
+                            // Upgrade legacy class SymbolBlock -> TypeSignature (with real end_line)
+                            let upd_ok = vault
+                                .conn()
+                                .execute(
+                                    "UPDATE memory_anchors
+                                     SET anchor_kind = 'type_signature',
+                                         block_hash = ?1,
+                                         line_hint = ?2,
+                                         end_line = ?3,
+                                         updated_at = ?4
+                                     WHERE anchor_id = ?5",
+                                    params![
+                                        ts_ex.hash,
+                                        ts_ex.start_line,
+                                        ts_ex.end_line,
+                                        now,
+                                        a.anchor_id
+                                    ],
+                                )
+                                .is_ok();
+                            if upd_ok {
+                                a.anchor_kind = AnchorKind::TypeSignature;
+                                a.block_hash = ts_ex.hash;
+                                a.line_hint = ts_ex.start_line;
+                                a.end_line = ts_ex.end_line;
+                                a.updated_at = now;
+                            }
+                        } else if a.end_line <= 0 {
+                            // Backfill missing end_line on non-type legacy SymbolBlock without changing hash
+                            let rebuilt = build_memory_anchors_cached(
+                                &m.memory.id,
+                                &effective_root,
+                                std::slice::from_ref(&a.rel_path),
+                                std::slice::from_ref(&a.symbol_name),
+                                &mut anchor_cache,
+                            );
+                            if let Some(found) = rebuilt
+                                .anchors
+                                .into_iter()
+                                .find(|ra| ra.symbol_name == a.symbol_name && ra.end_line > 0)
+                            {
+                                let _ = vault.conn().execute(
+                                    "UPDATE memory_anchors SET line_hint = ?1, end_line = ?2 WHERE anchor_id = ?3",
+                                    params![found.line_hint, found.end_line, a.anchor_id],
+                                );
+                                a.line_hint = found.line_hint;
+                                a.end_line = found.end_line;
+                            }
+                        }
+                    }
+                }
+                // Backfill newly-resolvable declared symbols missing from existing memory_anchors
+                if !m.memory.symbols.is_empty() && !m.memory.paths.is_empty() {
+                    let bound_syms: HashSet<String> = cur_anchors
+                        .iter()
+                        .filter(|a| !a.symbol_name.is_empty())
+                        .map(|a| a.symbol_name.clone())
+                        .collect();
+                    let missing_syms: Vec<String> = m
+                        .memory
+                        .symbols
+                        .iter()
+                        .filter(|s| !s.trim().is_empty() && !bound_syms.contains(s.as_str()))
+                        .cloned()
+                        .collect();
+                    if !missing_syms.is_empty() {
+                        let probed = build_memory_anchors_cached(
+                            &m.memory.id,
+                            &effective_root,
+                            &m.memory.paths,
+                            &missing_syms,
+                            &mut anchor_cache,
+                        );
+                        for na in probed.anchors {
+                            if !na.anchor_kind.is_precise_symbol() {
+                                continue;
+                            }
+                            let ins = vault.conn().execute(
+                                "INSERT OR IGNORE INTO memory_anchors
+                                 (memory_id, rel_path, symbol_name, anchor_kind, block_hash, line_hint, end_line, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                params![
+                                    m.memory.id,
+                                    na.rel_path,
+                                    na.symbol_name,
+                                    na.anchor_kind.as_str(),
+                                    na.block_hash,
+                                    na.line_hint,
+                                    na.end_line,
+                                    now
+                                ],
+                            );
+                            if ins.unwrap_or(0) > 0 {
+                                cur_anchors.push(na);
+                            }
+                        }
+                    }
+                }
+                if !m.memory.symbols.is_empty()
+                    && cur_anchors
+                        .iter()
+                        .any(|a| a.anchor_kind.is_precise_symbol())
+                    && cur_anchors
+                        .iter()
+                        .any(|a| a.anchor_kind == AnchorKind::FileStripped)
+                {
+                    for a in &mut cur_anchors {
+                        if a.anchor_kind == AnchorKind::FileStripped
+                            && vault
+                                .conn()
+                                .execute(
+                                    "UPDATE memory_anchors
+                                     SET anchor_kind = 'path_exists', block_hash = 'exists', updated_at = ?1
+                                     WHERE anchor_id = ?2",
+                                    params![now, a.anchor_id],
+                                )
+                                .is_ok()
+                        {
+                            a.anchor_kind = AnchorKind::PathExists;
+                            a.block_hash = "exists".to_string();
+                            a.updated_at = now;
+                        }
                     }
                 }
             }
@@ -658,7 +824,62 @@ pub fn run_tier0_sweep_at_with_policy(
         }
 
         let vrep = verify_memory_anchors_cached(&effective_root, &eff_anchors, &mut anchor_cache);
-        let live = vrep.drift_status;
+        let mut live = vrep.drift_status;
+        // Auto-heal non-pinned memories whose core precise symbol anchors are ALL healthy
+        // and only auxiliary `PathExists` paths were deleted: prune those stale auxiliary paths!
+        if live == DriftStatus::FileModified
+            && !m.memory.pinned
+            && !vrep.missing_aux_paths.is_empty()
+            && vrep.modified_files.is_empty()
+        {
+            let aux_set: HashSet<&str> = vrep.missing_aux_paths.iter().map(String::as_str).collect();
+            let remaining_paths: Vec<String> = m
+                .memory
+                .paths
+                .iter()
+                .filter(|p| !aux_set.contains(p.as_str()))
+                .cloned()
+                .collect();
+            if !remaining_paths.is_empty() && remaining_paths.len() < m.memory.paths.len() {
+                if let Ok(paths_json) = serde_json::to_string(&remaining_paths) {
+                    let scopes = ag_mem_text::assign_module_scopes(false, &remaining_paths);
+                    let healed = vault.with_write_tx("sweep_prune_aux_missing", |tx| {
+                        for ap in &vrep.missing_aux_paths {
+                            tx.conn()
+                                .execute(
+                                    "DELETE FROM memory_anchors
+                                     WHERE memory_id = ?1 AND rel_path = ?2 AND anchor_kind = 'path_exists'",
+                                    params![m.memory.id, ap],
+                                )
+                                .map_err(|e| map_sqlite_err("sweep_del_aux_anc", e))?;
+                        }
+                        tx.conn()
+                            .execute(
+                                "UPDATE memories SET paths_json = ?1, module_scope = ?2 WHERE id = ?3 AND pinned = 0",
+                                params![paths_json, scopes.primary, m.memory.id],
+                            )
+                            .map_err(|e| map_sqlite_err("sweep_upd_aux_paths", e))?;
+                        tx.replace_memory_scopes(&m.memory.id, &scopes.scopes)?;
+                        tx.upsert_search_index_row(
+                            m.memory.doc_id,
+                            &m.memory.id,
+                            &m.memory.title,
+                            &m.memory.summary,
+                            &m.memory.why_context,
+                            &m.memory.body,
+                            &m.memory.search_aliases,
+                            &remaining_paths,
+                            &m.memory.symbols,
+                            &m.memory.tags,
+                        )?;
+                        Ok(())
+                    });
+                    if healed.is_ok() {
+                        live = DriftStatus::Ok;
+                    }
+                }
+            }
+        }
         if live == DriftStatus::Ok && !m.memory.pinned && !vrep.shifted_spans.is_empty() {
             for (anchor_id, new_start, new_end) in &vrep.shifted_spans {
                 let _ = vault.conn().execute(

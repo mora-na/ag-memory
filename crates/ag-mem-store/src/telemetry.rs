@@ -544,7 +544,15 @@ impl TelemetryStore {
         if deleted > 0 {
             let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(200);");
         }
+        let _ = self.checkpoint_wal_truncate();
         Ok(deleted)
+    }
+
+    pub fn checkpoint_wal_truncate(&self) -> AppResult<()> {
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -660,6 +668,7 @@ impl TelemetryStore {
         if deleted > 0 {
             let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(200);");
         }
+        let _ = self.checkpoint_wal_truncate();
         Ok(deleted)
     }
 

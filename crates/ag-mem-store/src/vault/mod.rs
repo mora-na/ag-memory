@@ -141,6 +141,14 @@ impl VaultStore {
         self.conn.get_interrupt_handle()
     }
 
+    /// Best-effort WAL truncate checkpoint to reclaim `-wal` bloat after maintenance/prune.
+    pub fn checkpoint_wal_truncate(&self) -> AppResult<()> {
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+        Ok(())
+    }
+
     /// Online atomic SQLite backup via `rusqlite::backup::Backup` staged through `NamedTempFile`.
     pub fn backup_to(&self, dest: &Path) -> AppResult<()> {
         let parent = dest.parent().ok_or_else(|| {

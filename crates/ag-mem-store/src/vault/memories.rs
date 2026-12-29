@@ -259,6 +259,105 @@ impl VaultStore {
         Ok(out)
     }
 
+    /// Bulk-load all `memory_scopes` for active memories of `project_id` in one query
+    /// (used by Zone-3 Atlas so multi-module memories appear under every real module instead of collapsing).
+    pub fn list_all_active_memory_scopes(
+        &self,
+        project_id: &str,
+    ) -> AppResult<std::collections::HashMap<String, Vec<String>>> {
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "SELECT ms.memory_id, ms.module_scope
+                 FROM memory_scopes ms
+                 JOIN memories m ON m.id = ms.memory_id
+                 WHERE m.project_id = ?1 AND m.status = 'active'
+                 ORDER BY ms.is_primary DESC, ms.module_scope ASC",
+            )
+            .map_err(|e| map_sqlite_err("list_all_mem_scopes_prep", e))?;
+        let rows = stmt
+            .query_map([project_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| map_sqlite_err("list_all_mem_scopes_q", e))?;
+        let mut out: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for r in rows {
+            let (mid, sc) = r.map_err(|e| map_sqlite_err("list_all_mem_scopes_row", e))?;
+            out.entry(mid).or_default().push(sc);
+        }
+        Ok(out)
+    }
+
+    /// Fast O(1)-indexed lookup of active `gotcha` memories belonging to `module_scope`
+    /// that can reside in Zone-3 Atlas (returns empty when the project has `<= 12` active memories
+    /// AND the module has `<= 3` memories, because all of them already fit in Zone 1/2 Hot).
+    /// Returns up to `limit` `(memory_id, title)` tuples ordered by `pinned DESC, importance DESC, updated_at DESC`.
+    pub fn list_module_gotchas(
+        &self,
+        project_id: &str,
+        module_scope: &str,
+        limit: usize,
+    ) -> AppResult<Vec<(String, String)>> {
+        let norm = ag_mem_text::normalize_module_scope_query(module_scope);
+        if norm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("{norm}/%");
+        let total_active: i64 = self
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE project_id = ?1 AND status = 'active'",
+                [project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if total_active <= 12 {
+            let mod_active: i64 = self
+                .conn()
+                .query_row(
+                    "SELECT COUNT(DISTINCT m.id)
+                     FROM memories m
+                     JOIN memory_scopes ms ON ms.memory_id = m.id
+                     WHERE m.project_id = ?1
+                       AND m.status = 'active'
+                       AND (ms.module_scope = ?2 OR ms.module_scope LIKE ?3)",
+                    params![project_id, norm, prefix],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if mod_active <= 3 {
+                return Ok(Vec::new());
+            }
+        }
+        let mut stmt = self
+            .conn()
+            .prepare(
+                "SELECT DISTINCT m.id, m.title, m.pinned, m.importance, m.updated_at
+                 FROM memories m
+                 JOIN memory_scopes ms ON ms.memory_id = m.id
+                 JOIN memory_state s ON s.memory_id = m.id
+                 WHERE m.project_id = ?1
+                   AND m.status = 'active'
+                   AND m.kind = 'gotcha'
+                   AND s.drift_status NOT IN ('path_missing', 'symbol_missing')
+                   AND (ms.module_scope = ?2 OR ms.module_scope LIKE ?3)
+                 ORDER BY m.pinned DESC, m.importance DESC, m.updated_at DESC
+                 LIMIT ?4",
+            )
+            .map_err(|e| map_sqlite_err("list_module_gotchas_prep", e))?;
+        let rows = stmt
+            .query_map(params![project_id, norm, prefix, limit.max(1) as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| map_sqlite_err("list_module_gotchas_q", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_sqlite_err("list_module_gotchas_row", e))?);
+        }
+        Ok(out)
+    }
+
     pub fn replace_memory_anchors(
         &self,
         memory_id: &str,

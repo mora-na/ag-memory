@@ -1,6 +1,8 @@
 use super::work_plan::{plan_project_dream_work_with_options, DreamWorkPlan, PlanWorkOptions};
 use ag_mem_store::{AnchorScanCache, RuntimeStore, TelemetryStore, VaultStore};
-use ag_mem_types::{AppResult, Config, GcStateRecord, GcTriggerMode, TelemetryConfig};
+use ag_mem_types::{
+    AppResult, Config, GcStateRecord, GcTriggerMode, TelemetryConfig, GLOBAL_PROJECT_ID,
+};
 use rusqlite::params;
 use serde::Serialize;
 use std::path::Path;
@@ -24,6 +26,7 @@ pub enum SettleTrigger {
         distilled_events: usize,
         governance_progressed: bool,
         ttl_progressed: bool,
+        verification_rejected_count: usize,
     },
     GateReconcile,
 }
@@ -232,7 +235,7 @@ pub fn settle_dispatch_run_with_plan(
     let (pending_now, _) = vault.pending_wal_stats(project_id).unwrap_or((0, 0));
 
     let outcome = rt.with_write_tx("settle_dispatch_run", |r| {
-        if r.get_project_by_id(project_id)?.is_none() {
+        if project_id != GLOBAL_PROJECT_ID && r.get_project_by_id(project_id)?.is_none() {
             return Ok(SettleOutcome::SkippedCasMismatch);
         }
         let mut pst = r.get_gc_state(project_id)?;
@@ -303,10 +306,13 @@ pub fn settle_dispatch_run_with_plan(
                 distilled_events,
                 governance_progressed,
                 ttl_progressed,
+                verification_rejected_count,
             } => {
                 let is_pure_gov = is_pure_gov_reason
                     || (distilled_events == 0 && pst.dispatch_pending_before == 0);
-                let made_gov_progress = if !pre_digest.is_empty() && post_plan.root_readable {
+                let made_gov_progress = if verification_rejected_count > 0 && !governance_progressed {
+                    false
+                } else if !pre_digest.is_empty() && post_plan.root_readable {
                     digest_changed || post_plan.triggerable_tasks.is_empty()
                 } else {
                     governance_progressed || digest_changed || post_plan.triggerable_tasks.is_empty()
@@ -319,10 +325,18 @@ pub fn settle_dispatch_run_with_plan(
                     pst.last_audit_at = now;
                 }
 
-                let outcome = if is_pure_gov
+                // Decouple WAL progress from Governance cooldown:
+                // 1. If governance tasks remain AND zero governance progress occurred AND
+                //    (pure-gov run OR verification rejections occurred) -> increment cooldown!
+                // 2. Only reset gov_no_progress_count/gov_cooldown_until when governance itself
+                //    actually progressed (or triggerable_tasks became empty with 0 rejections).
+                // 3. Pure WAL runs that did not resolve pending governance tasks PRESERVE any
+                //    existing governance cooldown instead of unconditionally wiping it to 0.
+                let gov_stalled = !post_plan.triggerable_tasks.is_empty()
                     && !made_gov_progress
-                    && !post_plan.triggerable_tasks.is_empty()
-                {
+                    && (is_pure_gov || verification_rejected_count > 0);
+
+                let outcome = if gov_stalled {
                     pst.gov_no_progress_count += 1;
                     let cd = compute_gov_cooldown_sec(
                         cfg.gc.governance_cooldown_hours,
@@ -338,7 +352,11 @@ pub fn settle_dispatch_run_with_plan(
                     pst.last_outcome = "governance_no_progress".to_string();
                     SettleOutcome::SettledCooldown
                 } else {
-                    if can_reset_gov_cooldown {
+                    if can_reset_gov_cooldown
+                        && (made_gov_progress
+                            || (post_plan.triggerable_tasks.is_empty()
+                                && verification_rejected_count == 0))
+                    {
                         pst.gov_no_progress_count = 0;
                         pst.gov_cooldown_until = 0;
                         pst.last_gov_digest = post_plan.gov_work_digest.clone();
@@ -403,7 +421,9 @@ pub fn settle_dispatch_run_with_plan(
                         pst.last_outcome = "governance_no_progress".to_string();
                         SettleOutcome::SettledCooldown
                     } else {
-                        if can_reset_gov_cooldown {
+                        if can_reset_gov_cooldown
+                            && (digest_changed || post_plan.triggerable_tasks.is_empty())
+                        {
                             pst.gov_no_progress_count = 0;
                             pst.gov_cooldown_until = 0;
                             pst.last_gov_digest = post_plan.gov_work_digest.clone();

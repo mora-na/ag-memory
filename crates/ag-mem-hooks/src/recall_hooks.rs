@@ -312,8 +312,43 @@ pub fn handle_session_start(
     handle_session_start_with_issue(payload, layout, cfg, cfg_issue.as_deref())
 }
 
+fn is_substantive_user_why(raw: &str) -> bool {
+    let t = raw.trim();
+    let char_cnt = t.chars().count();
+    if char_cnt < 6 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    // Skip short conversational acknowledgements / closing commands lacking technical payload
+    const CLOSING_PHRASES: &[&str] = &[
+        "好的", "好吧", "继续", "可以", "没问题", "收到", "明白", "了解", "谢谢", "辛苦",
+        "确认", "批准", "同意", "推进", "开始吧", "执行吧", "提交吧", "帮我提交", "提交一下",
+        "推送吧", "就这样", "搞定", "完成", "lgtm", "looks good", "approved", "proceed",
+        "continue", "go ahead", "thanks", "thank you", "ok ", "okay",
+    ];
+    let has_tech_anchor = t.contains('/')
+        || t.contains("::")
+        || t.contains('.')
+        || t.contains('_')
+        || t.contains('`')
+        || t.contains("M-");
+    if char_cnt <= 24 && !has_tech_anchor {
+        let stripped = CLOSING_PHRASES.iter().fold(low.clone(), |acc, p| acc.replace(p, ""));
+        let rem: String = stripped
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '.' | '!' | '?' | '，' | '。' | '！' | '？' | '吧' | '啊' | '呀' | '呢' | '了' | '的'))
+            .collect();
+        if rem.chars().count() < 4 {
+            return false;
+        }
+    }
+    true
+}
+
 /// `SessionStart`: emits 3-Zone `<ag-memory-index>` (<= 2400c, global-only for unqualified dirs)
 /// with strict protojson dual-channel `injectSteps`.
+/// Non-GC subagents receive a read-only `<ag-memory-index>` (zero notices, zero DB writes) so
+/// coding subagents are never blind to project memories.
 pub fn handle_session_start_with_issue(
     payload: &HookPayload,
     layout: &DataLayout,
@@ -334,11 +369,11 @@ pub fn handle_session_start_with_issue(
             project_id: String::new(),
             slug: String::new(),
             conv_hash: chash,
-            skip_log: true,
+            skip_log: false,
             details: serde_json::json!({ "isolation_state": "unknown" }),
         });
     }
-    if iso.is_gc || iso.is_subagent {
+    if iso.is_gc {
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
             outcome: "isolated".to_string(),
@@ -360,9 +395,36 @@ pub fn handle_session_start_with_issue(
         cfg,
         rt_ro.as_ref(),
         config_issue,
-        true,
+        !iso.is_subagent,
         now,
     )?;
+
+    // Non-GC subagents receive read-only index injection without mutating session_seen/session_projects
+    if iso.is_subagent {
+        let output = if built.has_any_entries {
+            HookOutput::inject(built.xml, false, None)
+        } else {
+            HookOutput::empty()
+        };
+        return Ok(HookRunMeta {
+            output,
+            outcome: if built.has_any_entries {
+                "subagent_index_injected"
+            } else {
+                "empty"
+            }
+            .to_string(),
+            project_id: built.project_id,
+            slug: built.slug,
+            conv_hash: chash,
+            skip_log: !built.has_any_entries,
+            details: serde_json::json!({
+                "is_subagent": true,
+                "chars": built.total_chars,
+                "zone3_modules": built.zone3_count,
+            }),
+        });
+    }
 
     if !chash.is_empty() {
         let (c_ino, c_off, c_step) =
@@ -548,9 +610,10 @@ pub fn handle_pre_invocation_with_issue(
         state_dirty = true;
     }
 
-    // Record non-secret user_why for WAL flush on edit/plan.
+    // Record substantive non-secret user_why for WAL flush on edit/plan
+    // (never let short closing/approval phrases overwrite an existing technical requirement).
     let mut new_user_why: Option<String> = None;
-    if inv_num == 0 && trimmed_in.chars().count() >= 6 && !contains_secret(trimmed_in) {
+    if inv_num == 0 && is_substantive_user_why(trimmed_in) && !contains_secret(trimmed_in) {
         let why = scrub_text(trimmed_in, 360);
         if !why.is_empty() && why != s.user_why {
             new_user_why = Some(why);
@@ -640,7 +703,7 @@ pub fn handle_pre_invocation_with_issue(
             project_id: vaults.project_id,
             slug: String::new(),
             conv_hash: chash,
-            skip_log: true,
+            skip_log: false,
             details: serde_json::json!({
                 "time_delta": time_delta,
                 "turn_delta": turn_delta,
@@ -706,10 +769,15 @@ pub fn handle_pre_invocation_with_issue(
     if let Ok(rt_rw) = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
     {
         persist_turn_state(&rt_rw);
+        let iso_str = if iso.state == IsolationState::RootConfirmed {
+            "root"
+        } else {
+            ""
+        };
         let _ = rt_rw.record_session_project_index_injected(
             &chash,
             &built.project_id,
-            "",
+            iso_str,
             built.index_epoch,
             built.critical_epoch,
             &built.index_hash,

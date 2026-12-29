@@ -2,6 +2,26 @@
 
 All notable changes to `ag-memory` are documented in this file.
 
+## [10.2.0] - 2026-12-30
+
+Architectural reliability & precision upgrade across recall, code anchoring, Dreaming FSM, hooks, secret classification, and operational diagnostics (Schema v12 / Config v4 / Envelope v5).
+
+### Added
+- **Operational health diagnostics (`ag-memory doctor`)**: Added `operational_health` check reporting bloated `-wal` files, `legacy_zero_end_line_anchors`, `terminal_pending_cmds`, `verification_evidence_rejected_24h`, `zone3_blind_edit_rate_7d`, `active_path_missing_count`, `non_auto_backups`, and `unregistered_telemetry_slugs`. `doctor --fix` now expires/prunes stale `pending_cmds` (preserving `__global__` in `gc_state`), upgrades legacy `end_line=0` symbol anchors via `tier0_sweep`, and runs `WAL TRUNCATE` checkpoints across `runtime.db`, `telemetry.db`, `__global__.db`, and project vaults.
+- **Periodic `__global__.db` Dreaming & Stage-2 `unverified_ttl` closure**: `gc-gate` now schedules `__global__.db` at `PeriodicAuditDue` (never preempting project `WalDue`/`DriftDue`) so expired global memories have a Dreaming governance closure. `tier0_sweep` adds Stage-2 cold archive (`cold_archive_unverified_ttl_stale`) for non-pinned `unverified_ttl` memories unverified and un-hit for `cold_archive_days` with zero useful feedback.
+- **Expanded lexical code anchors**: Added Java field / `static final` constant extraction, Rust enum variant extraction (`Enum::Variant` and unqualified variants), and JS/TS/Vue export/const resolution, plus automatic `tier0_sweep` upgrade of legacy zero-`end_line` / class-level `symbol_block` anchors and backfill of newly resolvable symbols.
+- **Prefix-aware module scope & unified cross-vault search ranking**: Added `normalize_module_scope_query` (collapsing container prefixes like `crates/`/`src/` and consecutive duplicate segments) with prefix-aware `module_scope` filtering across both FTS and `cold_archived` scans; unified `merge_project_and_global_hits` across CLI and MCP (suppressing global typo fallback when active project FTS hits exist); added coalesced high-confidence search hit credit (`score >= 0.50 && coverage >= 0.40`, skipped under `AG_MEMORY_GC_MODE=1`).
+- **Composite audit dedup similarity**: Added `evaluate_audit_pair_similarity` blending lexical overlap with shared paths and same-module/same-kind signals while vetoing disjoint declared symbols or mismatched semver/protocol versions.
+- **Rich verification evidence diagnostics & pagination**: `read_code_slice` now allows up to `max_lines <= 100` (default `80`) / `8 KiB` and returns `truncated` + `next_start_line`; `VerifyModifiedAnchor` tasks embed `summary`/`why_context`/`body`; `commit_dream` `VERIFICATION_EVIDENCE_REQUIRED` rejections return `covered_lines`, `required_lines`, `missing_ranges`, and `suggested_slice`.
+- **Expanded default bilingual synonyms**: Populated starter `[global]` synonym groups in `synonyms.toml` for Java/Spring, Vue/Frontend/Node, Security/Data Masking, Rust/SQLite/FTS5, and Antigravity workflows.
+
+### Changed
+- **Per-item savepoint isolation for `archive_ids`**: `commit_dream` now isolates business errors (`InvalidArgument`, `InvalidArchiveId`, `ConflictNotFound`, `CrossProjectMismatch`) per `archive_ids` entry into `rejected_items`, while `PinnedImmutable` strictly fails the entire batch.
+- **Flexible `search_aliases` schema**: MCP `record`, `mutate(update)`, and `commit_dream` accept `search_aliases` as either a string or an array of strings.
+- **Hook capture & prefetch accuracy**: `PostToolUse` now extracts Zone-3 prefetch keys from both MCP `search`/`get` request arguments and response payloads; `PreInvocation` preserves substantive `user_why` against short approval/closing phrases and persists root isolation state; `transcript.rs` strips tool output wrappers and preserves the final 400 chars of error tails; `cmd_classifier.rs` handles shell heredocs (`<<`) cleanly; `path_extract.rs` expands CN/EN read-only/exclusion phrases.
+- **Secret detector false-positive reduction**: Added `is_benign_generic_kv_match` filtering benign boolean/policy/UI identifiers on generic KV rules before redaction.
+- **Urgency-bucketed `WalDue` scheduling**: `gc-gate` sorts `WalDue` candidates by urgency bucket and signal score ahead of oldest timestamp.
+
 ## [10.1.0] - 2026-12-29
 
 First public open-source & multi-client distribution release (Schema v12 / Config v4 / Envelope v5).

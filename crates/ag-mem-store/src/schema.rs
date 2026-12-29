@@ -137,9 +137,11 @@ pub fn apply_common_pragmas(
             let sql = if need_wal {
                 "PRAGMA journal_mode = WAL;\n\
                  PRAGMA synchronous = NORMAL;\n\
+                 PRAGMA wal_autocheckpoint = 500;\n\
                  PRAGMA journal_size_limit = 8388608;"
             } else {
                 "PRAGMA synchronous = NORMAL;\n\
+                 PRAGMA wal_autocheckpoint = 500;\n\
                  PRAGMA journal_size_limit = 8388608;"
             };
             match conn.execute_batch(sql) {

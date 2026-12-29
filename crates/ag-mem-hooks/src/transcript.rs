@@ -938,19 +938,46 @@ fn redact_ephemeral_cas_tokens(s: &str) -> Cow<'_, str> {
     }
 }
 
+fn strip_tool_output_wrapper(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in [
+        "A pre-tool hook changed the arguments of this tool call before it ran.",
+        "Command exited with code ",
+        "Command output:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if let Some(nl) = rest.find('\n') {
+                s = rest[nl + 1..].trim_start();
+            }
+        }
+    }
+    if let Some(idx) = s.find("Command output:\n") {
+        s = s[idx + "Command output:\n".len()..].trim_start();
+    }
+    s
+}
+
 fn scrub_error_tail(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let stripped = strip_tool_output_wrapper(raw).trim();
+    if stripped.is_empty() {
         return String::new();
     }
-    let char_len = trimmed.chars().count();
-    let tail: String = if char_len > 600 {
-        trimmed.chars().skip(char_len - 600).collect()
+    // Keep the final 1000 chars before scrubbing, then preserve the FINAL 400 chars
+    // (never right-truncate away the actual error message at the tail!).
+    let char_len = stripped.chars().count();
+    let tail: String = if char_len > 1000 {
+        stripped.chars().skip(char_len - 1000).collect()
     } else {
-        trimmed.to_string()
+        stripped.to_string()
     };
     let normalized = redact_ephemeral_cas_tokens(&tail);
-    scrub_text(&normalized, 400)
+    let scrubbed = scrub_text(&normalized, 0);
+    let slen = scrubbed.chars().count();
+    if slen > 400 {
+        scrubbed.chars().skip(slen - 400).collect()
+    } else {
+        scrubbed
+    }
 }
 
 fn extract_error_tail(obj: &serde_json::Value) -> String {

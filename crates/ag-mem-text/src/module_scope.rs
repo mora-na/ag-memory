@@ -61,14 +61,91 @@ pub fn derive_path_module(rel_path: &str) -> Option<String> {
     if remaining.is_empty() {
         return Some(dir_parts[idx].to_string());
     }
-    let take = if remaining.len() >= 2
-        && !CONTAINER_SEGMENTS.contains(&remaining[1].to_ascii_lowercase().as_str())
+    // Collapse consecutive identical nested directory segments (e.g. `billing-biz/billing-biz` -> `billing-biz`)
+    let mut deduped: Vec<&str> = Vec::with_capacity(remaining.len());
+    for &seg in remaining {
+        if deduped
+            .last()
+            .is_some_and(|prev| prev.eq_ignore_ascii_case(seg))
+        {
+            continue;
+        }
+        deduped.push(seg);
+    }
+    if deduped.is_empty() {
+        return Some(dir_parts[idx].to_string());
+    }
+    let take = if deduped.len() >= 2
+        && !CONTAINER_SEGMENTS.contains(&deduped[1].to_ascii_lowercase().as_str())
     {
         2
     } else {
         1
     };
-    Some(remaining[..take].join("/"))
+    Some(deduped[..take].join("/"))
+}
+
+/// Normalize a user/agent-supplied `module_scope` query filter so inputs like
+/// `"crates/ag-mem-store"`, `"./src/ag-mem-store/"`, or `"billing-biz/billing-biz"`
+/// resolve to the exact canonical module scope stored in `memory_scopes`.
+pub fn normalize_module_scope_query(raw: &str) -> String {
+    let norm = raw.trim().replace('\\', "/");
+    let norm = norm.trim_start_matches("./").trim_matches('/');
+    if norm.is_empty() {
+        return String::new();
+    }
+    if norm.starts_with('_') {
+        return norm.to_string();
+    }
+    let parts: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    let mut idx = 0;
+    while idx < parts.len()
+        && CONTAINER_SEGMENTS.contains(&parts[idx].to_ascii_lowercase().as_str())
+    {
+        idx += 1;
+    }
+    let slice = if idx < parts.len() {
+        &parts[idx..]
+    } else {
+        &parts[..1]
+    };
+    let mut start = 0;
+    if slice.len() >= 3
+        && matches!(
+            slice[0].to_ascii_lowercase().as_str(),
+            "com" | "org" | "net" | "io"
+        )
+    {
+        start = 2;
+    }
+    let mut deduped: Vec<&str> = Vec::new();
+    for &seg in &slice[start..] {
+        if deduped
+            .last()
+            .is_some_and(|prev| prev.eq_ignore_ascii_case(seg))
+        {
+            continue;
+        }
+        deduped.push(seg);
+    }
+    if deduped.is_empty() {
+        slice[0].to_string()
+    } else {
+        let take = if deduped.len() >= 2
+            && !CONTAINER_SEGMENTS.contains(&deduped[1].to_ascii_lowercase().as_str())
+        {
+            2
+        } else {
+            1
+        };
+        deduped[..take].join("/")
+    }
 }
 
 /// Assign primary `module_scope` and full `memory_scopes` rows for a memory.

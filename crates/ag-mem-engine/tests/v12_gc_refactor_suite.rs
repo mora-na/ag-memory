@@ -916,3 +916,405 @@ fn hardening_new5_and_new6_piggyback_count_and_mixed_wal_drain() {
     assert_eq!(c2["stop_reason"], "more_work");
     assert_eq!(c2["has_more_batches"], true);
 }
+
+#[test]
+fn v12_arch_refactor_p0_dreaming_evidence_cooldown_archive_and_index_map() {
+    let (_dir, layout, rt, pv, proj, root, mut cfg) = setup_proj("arch_p0");
+    cfg.gc.symbol_modified_trigger_count = 1;
+    let now = now_ts();
+
+    // P0-1, P0-2, P0-3: Dense 75-line Rust fn (~6KB, >4KB old cap, <=8KB new cap)
+    let mut dense_fn = String::from("pub fn dense_pipeline() -> usize {\n");
+    for i in 0..72 {
+        dense_fn.push_str(&format!(
+            "    let step_{i:02} = \"long_dense_java_like_statement_padding_for_byte_budget_{i:02}\".len();\n"
+        ));
+    }
+    dense_fn.push_str("    step_00 + 1\n}\n");
+    let rel = "src/dense.rs";
+    std::fs::write(format!("{root}/{rel}"), &dense_fn).unwrap();
+
+    let rec = op_record(
+        &pv, &proj.project_id, &root, &proj.slug,
+        &RecordRequest {
+            kind: MemoryKind::Gotcha,
+            title: "Dense pipeline rule".into(),
+            summary: "Dense pipeline must keep exact ordering of step_00".into(),
+            why_context: "Reordering breaks downstream checksum validation".into(),
+            body: "Check step_00..step_71 invariants".into(),
+            search_aliases: "dense pipeline 密集流水线".into(),
+            paths: vec![rel.into()],
+            symbols: vec!["dense_pipeline".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    ).unwrap();
+    let dense_v2 = dense_fn.replace("step_00 + 1", "step_00 + 2");
+    std::fs::write(format!("{root}/{rel}"), &dense_v2).unwrap();
+    pv.conn().execute(
+        "UPDATE memory_state SET drift_status='symbol_modified', drifted_since=?1 WHERE memory_id=?2",
+        rusqlite::params![now - 600, rec.memory_id],
+    ).unwrap();
+
+    let b1 = gc_prepare_batch_with_run_id(&pv, Some(&rt), &proj.project_id, &proj.slug, &root, "gemini-helium-low", 20, None, &cfg).unwrap();
+    // P0-2: VerifyModifiedAnchor embeds summary, why_context, and body directly!
+    let task = b1.maintenance_tasks.iter().find(|t| t.memory_id() == rec.memory_id).unwrap();
+    let task_json = serde_json::to_value(task).unwrap();
+    assert!(task_json["summary"].as_str().unwrap().contains("step_00"));
+    assert!(task_json["why_context"].as_str().unwrap().contains("checksum"));
+    assert!(task_json["body"].as_str().unwrap().contains("step_71"));
+    // P0-3: CodeEvidenceItem does NOT duplicate anchors[0].snippet into outer snippet
+    let ce = b1.code_evidence.iter().find(|c| c.memory_id == rec.memory_id).unwrap();
+    assert!(ce.snippet.is_empty(), "outer snippet must be empty when anchors[] is populated");
+
+    // P0-1: Single 8KiB slice reads all 75 dense lines (previously truncated at ~55 lines!) and returns pagination fields
+    let lid1 = b1.lease_id.unwrap();
+    let slice = read_code_slice(&pv, &lid1, &root, rel, 1, 80).unwrap();
+    assert!(slice["line_count"].as_u64().unwrap() >= 70, "8KB slice must hold dense 75-line file: {slice}");
+    assert!(slice.get("truncated").is_some() && slice.get("total_lines").is_some());
+
+    // P0-7: archive_ids with non-existent ID is savepoint-isolated so valid verification STILL commits!
+    let c1 = gc_commit_batch_with_opts(
+        &pv, Some(&rt), &lid1, &root, "main",
+        &[],
+        &["M-doesnotexist".to_string()],
+        &[],
+        &[],
+        &[VerificationItem { memory_id: rec.memory_id.clone(), expected_revision: 1, reason: "dense verified".into() }],
+        true,
+        &cfg,
+    ).unwrap();
+    assert_eq!(c1["verified_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(c1["rejected_items"][0]["kind"], "archive");
+    assert_eq!(pv.get_memory(&rec.memory_id).unwrap().unwrap().state.drift_status, DriftStatus::Ok);
+
+    // P0-1/P0-2: Mega-span (>200 lines) MUST NOT pass with only lines 1..100 (single head slice),
+    // and commit reports actionable missing_ranges!
+    let mut ledger = ag_mem_engine::EvidenceLedger::default();
+    ledger.record_slice("src/Huge.java", 1, 100);
+    let cov_head = ledger.covers_anchor_detailed("src/Huge.java", "Huge", 1, 500);
+    assert!(!cov_head.covered, "single blind head slice 1..100 of a 500-line class must NOT pass");
+    assert!(!cov_head.missing_ranges.is_empty());
+    ledger.record_slice("src/Huge.java", 101, 140);
+    let cov_both = ledger.covers_anchor_detailed("src/Huge.java", "Huge", 1, 500);
+    assert!(cov_both.covered, "reading past head (> s+100) with >=100 lines must pass");
+    // Targeted jump directly into method body (lines 120..219) also passes in 1 slice!
+    let mut targeted = ag_mem_engine::EvidenceLedger::default();
+    targeted.record_slice("src/Huge.java", 120, 219);
+    assert!(targeted.covers_anchor_detailed("src/Huge.java", "Huge", 1, 500).covered);
+
+    // P0-4: Mixed WAL + verification_rejected MUST NOT clear governance cooldown (increments cooldown instead!)
+    let dense_v3 = dense_fn.replace("step_00 + 1", "step_00 + 3");
+    std::fs::write(format!("{root}/{rel}"), &dense_v3).unwrap();
+    pv.conn().execute(
+        "UPDATE memory_state SET drift_status='symbol_modified', drifted_since=?1 WHERE memory_id=?2",
+        rusqlite::params![now - 500, rec.memory_id],
+    ).unwrap();
+    pv.conn().execute(
+        "INSERT INTO wal_events(project_id, conversation_id, scope_branch, event_type, tool_name, target_paths_json, payload_json, processed_state, created_at)
+         VALUES (?1, 'c-p04', 'main', 'plan_why', '', '[]', '{\"why\":\"mixed wal\"}', 'pending', ?2)",
+        rusqlite::params![proj.project_id, now - 1000],
+    ).unwrap();
+    let pre_plan = ag_mem_engine::plan_project_dream_work(&pv, &proj.project_id, &root, &cfg, 0, now).unwrap();
+    let run_id = "G-p04-test";
+    mark_dispatched(&rt, &proj.project_id, run_id, "signal_watermark", &pre_plan.gov_work_digest, now);
+    let b2 = gc_prepare_batch_with_run_id(&pv, Some(&rt), &proj.project_id, &proj.slug, &root, "gemini-helium-low", 20, Some(run_id), &cfg).unwrap();
+    let lid2 = b2.lease_id.unwrap();
+    let c2 = gc_commit_batch_with_opts(
+        &pv, Some(&rt), &lid2, &root, "main",
+        &[], &[], &[], &[],
+        &[VerificationItem { memory_id: rec.memory_id.clone(), expected_revision: 1, reason: "blind mixed".into() }],
+        true, &cfg,
+    ).unwrap();
+    assert_eq!(c2["distilled_events"], 1);
+    assert_eq!(c2["verification_rejected"].as_array().unwrap().len(), 1);
+    assert_eq!(c2["settle_outcome"], "settled_cooldown");
+    let st_after = rt.get_gc_state(&proj.project_id).unwrap();
+    assert!(st_after.gov_no_progress_count >= 1 && st_after.gov_cooldown_until > now);
+
+    // P1-4: Stage-2 cold archive for stale UnverifiedTtl even when old hit_count > 0
+    let gv = VaultStore::open_rw(&layout.global_vault_db()).unwrap();
+    let g_rec = op_record(
+        &gv, ag_mem_types::GLOBAL_PROJECT_ID, "", "*",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Global,
+            kind: MemoryKind::Runbook,
+            title: "Stale global v9 rule".into(),
+            summary: "Obsolete tool workflow from older release".into(),
+            why_context: "Verify stale unverified_ttl ages into cold_archived".into(),
+            search_aliases: "stale global obsolete".into(),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    ).unwrap();
+    let old_ts = now - 125 * 86_400;
+    gv.conn().execute("UPDATE memories SET updated_at = ?1 WHERE id = ?2", rusqlite::params![old_ts, g_rec.memory_id]).unwrap();
+    gv.conn().execute(
+        "UPDATE memory_state SET drift_status='unverified_ttl', drifted_since=?1, hit_count=5, last_hit_at=?1 WHERE memory_id=?2",
+        rusqlite::params![old_ts, g_rec.memory_id],
+    ).unwrap();
+    let sw = ag_mem_engine::run_tier0_sweep_at(&gv, None, ag_mem_types::GLOBAL_PROJECT_ID, "", "*", &cfg, 5000, now).unwrap();
+    assert_eq!(sw.cold_archived, 1);
+    assert_eq!(gv.get_memory(&g_rec.memory_id).unwrap().unwrap().memory.status, MemoryStatus::ColdArchived);
+}
+
+#[test]
+fn v12_review_fixes_global_dreaming_cjk_typo_merge_tiebreak_and_drift_sync() {
+    let (_dir, layout, rt, pv, proj, root, cfg) = setup_proj("rev_fixes");
+    let now = now_ts();
+
+    // 1. CJK 2-char typo_3gram MUST NOT false-match unrelated 2-char words (`办件` vs `插件`, `审批` vs `审计`)
+    let gv = VaultStore::open_rw(&layout.global_vault_db()).unwrap();
+    op_record(
+        &gv,
+        ag_mem_types::GLOBAL_PROJECT_ID,
+        "",
+        "*",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Global,
+            kind: MemoryKind::Runbook,
+            title: "同步插件后优雅重启应用与审计加固".into(),
+            summary: "重启进程并完成插件审计配置".into(),
+            why_context: "避免旧插件进程驻留导致规则漂移".into(),
+            search_aliases: "插件 审计 进程 重启".into(),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let g_hits = ag_mem_engine::search_vault(
+        &gv,
+        ag_mem_types::GLOBAL_PROJECT_ID,
+        &ag_mem_engine::SearchOptions {
+            query: "不动产 审批 流程 办件".into(),
+            current_branch: "*".into(),
+            default_branch: "*".into(),
+            include_cross_branch: true,
+            limit: 5,
+            project_slug: ag_mem_types::GLOBAL_SLUG.into(),
+            enable_typo_fallback: true,
+            ..ag_mem_engine::SearchOptions::default()
+        },
+        &cfg,
+        None,
+        now,
+    )
+    .unwrap();
+    assert!(
+        g_hits.is_empty(),
+        "2-char CJK words (审批/流程/办件) must NOT false-match (审计/进程/插件) via typo_3gram: {g_hits:?}"
+    );
+
+    // 2. merge_project_and_global_hits: Project wins exact score ties BEFORE updated_at!
+    let mk_hit = |id: &str, scope: ag_mem_types::Scope, score: f64, updated_at: i64| ag_mem_types::SearchHit {
+        id: id.into(),
+        project_id: if scope == ag_mem_types::Scope::Global {
+            ag_mem_types::GLOBAL_PROJECT_ID.into()
+        } else {
+            proj.project_id.clone()
+        },
+        scope,
+        slug: "s".into(),
+        scope_branch: "*".into(),
+        module_scope: "m".into(),
+        revision: 1,
+        kind: MemoryKind::Gotcha,
+        status: MemoryStatus::Active,
+        pinned: false,
+        title: id.into(),
+        summary: id.into(),
+        paths: vec![],
+        symbols: vec![],
+        importance: 3,
+        updated_at,
+        drift_status: DriftStatus::Ok,
+        score,
+        coverage: 0.8,
+        domain_weight: 1.5,
+        matched_via: "fts_3layer".into(),
+    };
+    // Global raw score 0.50 -> * 0.82 = 0.41, Project score = 0.41, Global is NEWER by 1000s
+    let merged = ag_mem_engine::merge_project_and_global_hits(
+        vec![mk_hit("M-proj", ag_mem_types::Scope::Project, 0.41, now - 1000)],
+        vec![mk_hit("M-glob", ag_mem_types::Scope::Global, 0.50, now)],
+        false,
+        "relevance",
+        5,
+    );
+    assert_eq!(merged[0].id, "M-proj", "project must win exact score tie even when global is newer");
+
+    // 3. End-to-end `__global__` Dreaming gate + pick + settle (never treated as deregistered!)
+    let g_ttl = op_record(
+        &gv,
+        ag_mem_types::GLOBAL_PROJECT_ID,
+        "",
+        "*",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Global,
+            kind: MemoryKind::Convention,
+            title: "Global periodic audit target".into(),
+            summary: "Verify __global__ periodic_audit dispatch and settlement".into(),
+            why_context: "Ensures global memories never loop or get deleted as deregistered".into(),
+            search_aliases: "global periodic audit".into(),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    gv.conn()
+        .execute(
+            "UPDATE memory_state SET drift_status='unverified_ttl', drifted_since=?1 WHERE memory_id=?2",
+            rusqlite::params![now - 40 * 86_400, g_ttl.memory_id],
+        )
+        .unwrap();
+
+    // pick_ready_project_for_dream MUST find `__global__` when no project has higher-tier work
+    let picked = ag_mem_engine::pick_ready_project_for_dream(
+        &layout,
+        &cfg,
+        now,
+        &ag_mem_store::WorkspacePolicy::Unrestricted,
+    )
+    .unwrap()
+    .expect("__global__ must be picked for periodic TTL audit");
+    assert_eq!(picked.project_id, ag_mem_types::GLOBAL_PROJECT_ID);
+
+    // Simulate dispatched `__global__` run and verify GateReconcile does NOT delete `__global__` gc_state
+    // and CommitFinal settles cleanly with `last_audit_at > 0`!
+    let mut gst = rt.get_gc_state(ag_mem_types::GLOBAL_PROJECT_ID).unwrap();
+    gst.dispatch_state = "dispatched".into();
+    gst.dispatch_run_id = "G-glob-1".into();
+    gst.dispatched_at = now;
+    gst.dispatch_reason = "periodic_audit".into();
+    rt.save_gc_state(&gst).unwrap();
+
+    let gate_in_flight = ag_mem_engine::run_gc_gate_with_opts(
+        &layout,
+        &cfg,
+        &[],
+        ag_mem_types::GcTriggerMode::Cron,
+        false,
+        Some(ag_mem_types::GLOBAL_PROJECT_ID),
+    )
+    .unwrap();
+    assert_eq!(
+        gate_in_flight["status"], "already_dispatched",
+        "in-flight __global__ dispatch must NOT be deleted as deregistered: {gate_in_flight}"
+    );
+    let b_g = gc_prepare_batch_with_run_id(
+        &gv,
+        Some(&rt),
+        ag_mem_types::GLOBAL_PROJECT_ID,
+        ag_mem_types::GLOBAL_SLUG,
+        "",
+        "gemini-helium-low",
+        20,
+        Some("G-glob-1"),
+        &cfg,
+    )
+    .unwrap();
+    let lid_g = b_g.lease_id.expect("global lease");
+    let c_g = gc_commit_batch_with_opts(
+        &gv,
+        Some(&rt),
+        &lid_g,
+        "",
+        "*",
+        &[],
+        &[],
+        &[],
+        &[],
+        &[VerificationItem {
+            memory_id: g_ttl.memory_id.clone(),
+            expected_revision: 1,
+            reason: "verified global".into(),
+        }],
+        true,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(c_g["settle_outcome"], "settled_idle");
+    let gst_done = rt.get_gc_state(ag_mem_types::GLOBAL_PROJECT_ID).unwrap();
+    assert_eq!(gst_done.dispatch_state, "idle");
+    assert!(gst_done.last_audit_at > 0);
+
+    // 4. drift.rs: TypeSignature end_line=0 backfill, newly-resolvable symbol backfill, and aux PathExists FTS5 sync
+    std::fs::create_dir_all(format!("{root}/src/svc")).unwrap();
+    std::fs::write(
+        format!("{root}/src/svc/OrderService.java"),
+        "public class OrderService {\n    public static final int MAX_ORDERS = 100;\n    public void createOrder() {}\n}\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{root}/src/svc/obsolete_aux_file.txt"), "temp\n").unwrap();
+    let m_drift = op_record(
+        &pv,
+        &proj.project_id,
+        &root,
+        &proj.slug,
+        &RecordRequest {
+            kind: MemoryKind::Decision,
+            title: "OrderService limit".into(),
+            summary: "OrderService enforces MAX_ORDERS cap".into(),
+            why_context: "Prevents unbounded batch allocation".into(),
+            search_aliases: "OrderService MAX_ORDERS".into(),
+            paths: vec![
+                "src/svc/OrderService.java".into(),
+                "src/svc/obsolete_aux_file.txt".into(),
+            ],
+            symbols: vec!["OrderService".into(), "MAX_ORDERS".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    // Simulate legacy vault state: TypeSignature has end_line=0, MAX_ORDERS anchor not yet persisted, and aux file deleted
+    pv.conn()
+        .execute(
+            "UPDATE memory_anchors SET end_line = 0 WHERE memory_id = ?1 AND anchor_kind = 'type_signature'",
+            [&m_drift.memory_id],
+        )
+        .unwrap();
+    pv.conn()
+        .execute(
+            "DELETE FROM memory_anchors WHERE memory_id = ?1 AND symbol_name = 'MAX_ORDERS'",
+            [&m_drift.memory_id],
+        )
+        .unwrap();
+    std::fs::remove_file(format!("{root}/src/svc/obsolete_aux_file.txt")).unwrap();
+
+    ag_mem_engine::run_tier0_sweep(&pv, Some(&rt), &proj.project_id, &root, "main", &cfg, 5000)
+        .unwrap();
+    let ancs_after = pv.list_memory_anchors(&m_drift.memory_id).unwrap();
+    assert!(
+        ancs_after
+            .iter()
+            .any(|a| a.symbol_name == "OrderService" && a.end_line > 0),
+        "legacy TypeSignature end_line=0 must be backfilled: {ancs_after:?}"
+    );
+    assert!(
+        ancs_after.iter().any(|a| a.symbol_name == "MAX_ORDERS"),
+        "newly-resolvable static final symbol must be backfilled during tier0_sweep: {ancs_after:?}"
+    );
+    // Verify FTS5 index no longer contains deleted auxiliary path
+    let fts_hits = ag_mem_engine::search_vault(
+        &pv,
+        &proj.project_id,
+        &ag_mem_engine::SearchOptions {
+            query: "obsolete_aux_file".into(),
+            current_branch: "main".into(),
+            default_branch: "main".into(),
+            limit: 5,
+            project_slug: proj.slug.clone(),
+            enable_typo_fallback: false,
+            ..ag_mem_engine::SearchOptions::default()
+        },
+        &cfg,
+        None,
+        now,
+    )
+    .unwrap();
+    assert!(
+        fts_hits.is_empty(),
+        "FTS5 index must be synced when aux PathExists path is auto-healed: {fts_hits:?}"
+    );
+}

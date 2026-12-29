@@ -25,6 +25,7 @@ pub(crate) static ZH_STOP_WORDS: phf::Set<&'static str> = phf_set! {
     "这里", "那里", "哪里", "哪些", "大家", "我们", "你们", "他们", "自己",
     "现在", "刚才", "之前", "之后", "开始", "完成", "看看", "查查", "搞定",
     "批准", "你好", "推进", "一步", "总结", "进展", "先别",
+    "关于", "有关", "相关", "进行", "时候", "情况", "方面", "如何处理", "怎么处理",
 };
 
 /// Soft-generic engineering/workflow words: retained in explicit `search` and weighted at 0.25
@@ -34,7 +35,8 @@ pub(crate) static SOFT_GENERIC_WORDS: phf::Set<&'static str> = phf_set! {
     "文件", "目录", "提交", "修改", "方案", "实施", "检查", "当前", "问题",
     "代码", "测试", "方法", "需求", "开发", "验证", "验收", "重构", "优化",
     "清理", "全量", "推荐", "执行", "处理", "分析", "修复", "更新", "调整",
-    "确认", "立即",
+    "确认", "立即", "机制", "逻辑", "流程", "方式", "实现", "使用", "支持",
+    "需要", "应该", "规则", "配置",
     // English soft-generic development words (include raw + lemmatized forms)
     "verification", "verify", "validation", "validate", "regression",
     "l1", "l2", "l3",
@@ -160,6 +162,10 @@ pub(crate) static ZH_LEXICON: phf::Set<&'static str> = phf_set! {
     "安全基线", "渗透测试", "漏洞修复", "合规检查", "等保三级", "内网隔离", "出站防护",
     "入站校验", "源头脱敏", "二次脱敏", "关键词", "同义词表", "停用词", "词干还原",
     "二元切词", "三元切词", "倒排表", "相关度", "评分", "排序规则", "多样性", "去重规则",
+    "数据脱敏", "脱敏处理", "字段脱敏", "掩码", "证据门禁", "核验", "代码核验", "盲改",
+    "冷却", "冷却期", "重排", "多模块", "热索引", "跨项目", "归属", "串写", "误入侵",
+    "机制", "逻辑", "流程", "方式", "实现", "使用", "支持", "需要", "应该", "规则",
+    "关于", "有关", "相关", "进行", "时候", "情况", "方面",
 };
 
 /// Protected English technical words that must NOT be stripped by plural/suffix rules.

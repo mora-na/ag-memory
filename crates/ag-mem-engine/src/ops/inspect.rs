@@ -311,10 +311,11 @@ pub fn op_inspect_filtered(
                 } else {
                     let parity = vault.check_fts_parity()?;
                     let (near_dups, dup_scanned, dup_truncated) = if action == "audit" {
+                        let audit_thresh = (cfg.dedup.similarity_threshold - 0.18).clamp(0.45, 0.70);
                         let rep = audit_near_duplicates_cancellable(
                             &vault,
                             &pid,
-                            cfg.dedup.similarity_threshold,
+                            audit_thresh,
                             cancel,
                         )?;
                         (rep.pairs, rep.scanned_count, rep.truncated)

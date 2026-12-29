@@ -55,7 +55,9 @@ pub use quality_gate::{
     ScopeMismatchReport,
 };
 pub use recall::{
-    search_staging, search_staging_scoped, search_staging_scoped_with_paths, search_vault,
-    search_vault_with_diagnostics, SearchDiagnostics, SearchOptions, SearchOutput,
+    merge_project_and_global_hits, search_staging, search_staging_scoped,
+    search_staging_scoped_with_paths, search_vault, search_vault_with_diagnostics,
+    should_skip_global_for_module_scope, sort_merged_search_hits, SearchDiagnostics,
+    SearchOptions, SearchOutput,
 };
 pub use scoring::{effective_bm25, score_candidates, score_staging_hybrid, smoothed_idf};

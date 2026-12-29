@@ -1,7 +1,8 @@
 use super::{check_project_allowed, CancelToken, DispatchTelemetryMeta, McpContext};
 use ag_mem_engine::{
-    op_get_ro, op_inspect_filtered, resolve_target, search_staging_scoped_with_paths,
-    search_vault_with_diagnostics, SearchOptions,
+    merge_project_and_global_hits, op_get_ro, op_inspect_filtered, resolve_target,
+    search_staging_scoped_with_paths, search_vault_with_diagnostics,
+    should_skip_global_for_module_scope, sort_merged_search_hits, SearchOptions,
 };
 use ag_mem_types::{
     now_ts, AppError, AppResult, Config, ErrorCode, MemoryKind, MemoryStatus, Scope,
@@ -91,6 +92,7 @@ pub(super) fn tool_search(
     let mut search_warnings: Vec<String> = Vec::new();
     let mut resolved_pid = String::new();
     let mut resolved_slug = String::new();
+    let mut project_vault_path: Option<std::path::PathBuf> = None;
 
     let mut resolved_scope_out = scope;
     let mut used_default_ws = false;
@@ -100,6 +102,7 @@ pub(super) fn tool_search(
         let pid_arg = args.get("project_id").and_then(Value::as_str);
         let (res_sc, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
         resolved_scope_out = res_sc;
+        project_vault_path = Some(vp.clone());
         check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
         if let Some(ref target_ctx) = wctx {
             let abs_paths: Vec<String> = paths
@@ -189,7 +192,15 @@ pub(super) fn tool_search(
     }
 
     let already_searched_global = scope == Scope::Project && resolved_scope_out == Scope::Global;
-    if !already_searched_global && (scope == Scope::Global || include_global) {
+    let skip_global_for_module =
+        should_skip_global_for_module_scope(scope, module_scope.as_deref());
+    let is_browse = query.trim().is_empty();
+    let proj_has_active_fts = hits
+        .iter()
+        .any(|h| h.status == MemoryStatus::Active && h.matched_via != "typo_3gram");
+
+    if !already_searched_global && !skip_global_for_module && (scope == Scope::Global || include_global)
+    {
         if let Some(mut gv) = ctx.ro_pool.checkout(&ctx.layout.global_vault_db())? {
             cancel.attach_handle(gv.get_interrupt_handle())?;
             let g_opts = SearchOptions {
@@ -206,31 +217,51 @@ pub(super) fn tool_search(
                 include_cross_branch: true,
                 limit,
                 project_slug: GLOBAL_SLUG.to_string(),
-                enable_typo_fallback: true,
+                enable_typo_fallback: scope == Scope::Global || !proj_has_active_fts,
             };
             let gres =
                 search_vault_with_diagnostics(&gv, GLOBAL_PROJECT_ID, &g_opts, cfg, Some(&ctx.synonyms), now);
             if cancel.is_cancelled() {
                 gv.mark_drop();
             }
-            hits.extend(gres?.hits);
+            let g_hits = gres?.hits;
+            if scope == Scope::Project {
+                hits = merge_project_and_global_hits(hits, g_hits, is_browse, &sort_by, limit);
+            } else {
+                hits.extend(g_hits);
+                sort_merged_search_hits(&mut hits, &sort_by);
+                hits.truncate(limit);
+            }
+        } else {
+            sort_merged_search_hits(&mut hits, &sort_by);
+            hits.truncate(limit);
         }
+    } else {
+        sort_merged_search_hits(&mut hits, &sort_by);
+        hits.truncate(limit);
     }
 
-    if sort_by == "recent" {
-        hits.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| b.score.total_cmp(&a.score))
-        });
-    } else {
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
+    // Record coalesced high-confidence search hit credit (skips GC sidecars & browse queries)
+    let is_gc_mode = std::env::var("AG_MEMORY_GC_MODE").ok().as_deref() == Some("1");
+    if !is_gc_mode && !query.trim().is_empty() && !hits.is_empty() {
+        let mut search_hit_targets: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for h in hits.iter().take(3) {
+            if h.status != MemoryStatus::Active || h.score < 0.50 || h.coverage < 0.40 {
+                continue;
+            }
+            let vp_opt = if h.scope == Scope::Global || h.project_id == GLOBAL_PROJECT_ID {
+                Some(ctx.layout.global_vault_db())
+            } else {
+                project_vault_path.clone()
+            };
+            if let Some(vp) = vp_opt {
+                search_hit_targets.push((vp, h.id.clone()));
+            }
+        }
+        if !search_hit_targets.is_empty() {
+            ctx.hit_buffer.record_search(search_hit_targets, now);
+        }
     }
-    hits.truncate(limit);
 
     if resolved_pid.is_empty() {
         resolved_pid = GLOBAL_PROJECT_ID.to_string();
@@ -241,10 +272,12 @@ pub(super) fn tool_search(
         .filter(|h| h.status == MemoryStatus::ColdArchived)
         .count();
 
+    let conv_h = meta.conv_hash.clone();
     ctx.telemetry.log_tool_metric(&ToolMetricRecord {
         ts: now,
         project_id: resolved_pid.clone(),
         slug: resolved_slug.clone(),
+        conv_hash: conv_h.clone(),
         metric_type: "mcp_search".to_string(),
         detail_json: json!({
             "hit_count": hits.len(),
@@ -260,6 +293,7 @@ pub(super) fn tool_search(
             ts: now,
             project_id: resolved_pid.clone(),
             slug: resolved_slug.clone(),
+            conv_hash: conv_h,
             metric_type: "cold_hit".to_string(),
             detail_json: json!({ "count": cold_hits }).to_string(),
             ..ToolMetricRecord::default()
@@ -404,13 +438,15 @@ pub(super) fn tool_get(
     meta.slug = resolved_slug.clone();
     meta.hit_count = hit_targets.len();
 
-    if !hit_targets.is_empty() {
+    let is_gc_mode = std::env::var("AG_MEMORY_GC_MODE").ok().as_deref() == Some("1");
+    if !hit_targets.is_empty() && !is_gc_mode {
         ctx.hit_buffer.record(hit_targets.clone(), now);
         ctx.hit_buffer.overlay_get_json(&mut val, &hit_targets);
         ctx.telemetry.log_tool_metric(&ToolMetricRecord {
             ts: now,
             project_id: resolved_pid,
             slug: resolved_slug,
+            conv_hash: meta.conv_hash.clone(),
             metric_type: "mcp_get".to_string(),
             detail_json: json!({ "count": hit_targets.len() }).to_string(),
             ..ToolMetricRecord::default()

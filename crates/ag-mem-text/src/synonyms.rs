@@ -110,11 +110,36 @@ impl SynonymsStore {
          # Changes take effect immediately with zero reindex required.\n\
          \n\
          [global]\n\
-         # canary = [\"灰度\", \"金丝雀\", \"蓝绿\"]\n\
-         # zero-downtime = [\"零停机\", \"无损发布\"]\n\
+         # Java / Spring / Build\n\
+         spring-boot = [\"springboot\", \"boot2\", \"boot3\", \"spring\"]\n\
+         jdk-switch = [\"use_jdk\", \"java_home\", \"zulu\", \"jdk8\", \"jdk17\", \"jdk21\"]\n\
+         mybatis = [\"mapper\", \"sqlmap\", \"xml_mapper\"]\n\
+         transactional = [\"事务注解\", \"事务回滚\", \"rollbackfor\"]\n\
          \n\
-         # [projects.my-repo]\n\
-         # sidecar = [\"伴生进程\", \"守护进程\"]\n"
+         # Vue / Frontend / Node\n\
+         vue-typecheck = [\"vue-tsc\", \"vue_tsc\", \"tsc\", \"类型检查\"]\n\
+         node-switch = [\"use_node\", \"nvm\", \"node16\", \"node18\", \"node20\", \"node22\"]\n\
+         pnpm-build = [\"ignored_builds\", \"err_pnpm_ignored_builds\", \"依赖构建审批\"]\n\
+         \n\
+         # Security / Data Masking / Pentest\n\
+         pentest = [\"渗透\", \"等保\", \"漏洞修复\", \"fortify\", \"安全扫描\"]\n\
+         xss = [\"跨站脚本\", \"html转义\", \"sanitize\", \"csp\"]\n\
+         idor = [\"越权\", \"水平越权\", \"垂直越权\", \"鉴权绕过\"]\n\
+         open-redirect = [\"重定向漏洞\", \"开放重定向\", \"跳转漏洞\"]\n\
+         redos = [\"正则回溯\", \"灾难性回溯\", \"backtracking\"]\n\
+         data-masking = [\"脱敏\", \"数据脱敏\", \"字段脱敏\", \"脱敏处理\", \"掩码\", \"masking\"]\n\
+         secret-scan = [\"gitleaks\", \"密钥泄露\", \"密钥扫描\", \"secret_blocked\"]\n\
+         \n\
+         # Rust / Native / SQLite / Retrieval\n\
+         sqlite-wal = [\"wal模式\", \"sqlite_busy\", \"busy_timeout\", \"锁冲突\", \"checkpoint\"]\n\
+         fts5 = [\"全文检索\", \"全文索引\", \"bm25\", \"倒排索引\"]\n\
+         zero-downtime = [\"零停机\", \"无损发布\", \"灰度\", \"金丝雀\"]\n\
+         \n\
+         # Antigravity Ecosystem\n\
+         sidecar = [\"伴生进程\", \"守护进程\", \"定时gc\", \"gc-gate\"]\n\
+         subagent = [\"子代理\", \"只读子代理\", \"并发代理\"]\n\
+         pty-hang = [\"终端卡死\", \"stdin阻塞\", \"hook挂起\", \"timeout\"]\n\
+         safe-trash = [\"废纸篓\", \"安全删除\", \"delete-guard\", \"safe-restore\"]\n"
     }
 
     fn load_initial(path: &Path) -> SynonymsSnapshot {

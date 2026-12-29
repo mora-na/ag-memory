@@ -21,7 +21,10 @@ pub use update::{
 };
 pub use write::{op_record, op_record_with_options, seed_aliases_if_sparse};
 
-use ag_mem_types::{AppError, ErrorCode, MemoryKind, MemoryOrigin, MemoryStatus, Scope};
+use ag_mem_types::{
+    deserialize_opt_aliases_string, AppError, ErrorCode, MemoryKind, MemoryOrigin, MemoryStatus,
+    Scope,
+};
 use rusqlite::InterruptHandle;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,7 +179,9 @@ pub struct UpdatePatch {
     pub paths: Option<Vec<String>>,
     pub symbols: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_aliases_string")]
     pub search_aliases: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_aliases_string")]
     pub append_aliases: Option<String>,
     pub importance: Option<i64>,
     #[serde(default)]
@@ -192,6 +197,7 @@ pub struct ResolutionFields {
     pub summary: Option<String>,
     pub why_context: Option<String>,
     pub body: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_aliases_string")]
     pub search_aliases: Option<String>,
     pub paths: Option<Vec<String>>,
     pub symbols: Option<Vec<String>>,

@@ -1,4 +1,4 @@
-# `ag-memory` Operations Runbook (v10.1.0 / Schema v12 / Config v4 / Envelope v5)
+# `ag-memory` Operations Runbook (v10.2.0 / Schema v12 / Config v4 / Envelope v5)
 
 ## 1. Installation & PATH
 
@@ -54,7 +54,7 @@ Key settings & defaults:
 - `[dedup]`
   - `enabled = true`, `similarity_threshold = 0.78`, `title_threshold = 0.85`.
 - `[retention]`
-  - `cold_archive_days = 120`, `cold_archive_high_imp_days = 180` (P11 7-condition `cold_archived`, pinned immune), `wal_prune_days = 90`, `wal_idempotency_days = 14`, `session_seen_days = 7`, `telemetry_days = 90`, `telemetry_max_rows = 200000`, `gc_runs_days = 90`.
+  - `cold_archive_days = 120`, `cold_archive_high_imp_days = 180` (P11 conservative `cold_archived` + Stage-2 stale `unverified_ttl` closure when unverified/un-hit for `cold_archive_days` with zero useful feedback; pinned immune), `wal_prune_days = 90`, `wal_idempotency_days = 14`, `session_seen_days = 7`, `telemetry_days = 90`, `telemetry_max_rows = 200000`, `gc_runs_days = 90`.
 - `[security]`
   - `scrubbing_enabled = true`, `pinned_immutable = true` (hard redline, cannot be disabled).
 - `[telemetry]`
@@ -100,9 +100,9 @@ Commands: `ag-memory synonyms check | show | init | test "<query>"`.
 ~/.gemini/config/plugins/ag-memory/bin/ag-memory logs --component gc_gate --limit 20
 ```
 
-- **`doctor --fix` safety boundary**: `doctor --fix` repairs SQLite/FTS/schema state and trashes orphan `-wal`/`-shm` sidecar files under `${DATA_DIR}` only, **never** mutates `~/.gemini/config/**`, and **never** auto-transfers formal memories (with `--check-attribution --fix` it only rehomes split-brain pending WAL events and prints suggested `memory transfer` commands). Run `doctor --sync-sidecar` (or `install`) explicitly when `sidecar_sandbox` or `sidecar_config` reports drift.
+- **`doctor --fix` safety boundary & `operational_health`**: `doctor` checks `operational_health` (bloated `-wal` files, `legacy_zero_end_line_anchors`, `terminal_pending_cmds`, `verification_evidence_rejected_24h`, `zone3_blind_edit_rate_7d`, `active_path_missing_count`, `non_auto_backups`, and `unregistered_telemetry_slugs`). `doctor --fix` repairs SQLite/FTS/schema state, expires/prunes stale `pending_cmds` (preserving `__global__` in `gc_state`), upgrades legacy `end_line=0` symbol anchors, runs `WAL TRUNCATE` checkpoints across data planes, and trashes orphan `-wal`/`-shm` sidecar files under `${DATA_DIR}` only — it **never** mutates `~/.gemini/config/**` and **never** auto-transfers formal memories (with `--check-attribution --fix` it only rehomes split-brain pending WAL events and prints suggested `memory transfer` commands). Run `doctor --sync-sidecar` (or `install`) explicitly when `sidecar_sandbox` or `sidecar_config` reports drift.
 - **`doctor --gitleaks`**: scans `active`, `cold_archived`, `conflict`, `archived`, `superseded`, and `wal_events` across all vaults.
-- **Dreaming & verification**: `gc-gate --trigger=cron|manual` runs priority-tiered readiness (`WalDue > DriftDue > PeriodicAuditDue`), independent governance cooldown, run-keyed settlement, and `bg_sweep_interval_sec` `__global__.db` sweep. `gc-now` performs lightweight local sweep & accurate `--dry-run` readiness evaluation; manual spawn dispatch uses `ag-memory gc-gate --trigger=manual -- ...`. Use `verify` to refresh lexical code anchors / clear `unverified_ttl`, and `unarchive` (or MCP `mutate(action="restore")`) to bring a `cold_archived` memory back to `active`.
+- **Dreaming & verification**: `gc-gate --trigger=cron|manual` runs priority-tiered readiness (`WalDue > DriftDue > PeriodicAuditDue`, including `__global__.db` periodic TTL auditing at `PeriodicAuditDue` without preempting project work), independent governance cooldown, run-keyed settlement, and `bg_sweep_interval_sec` `__global__.db` sweep. Dreaming `read_code_slice` allows up to `max_lines <= 100` (default `80`) / `8 KB` with `truncated`/`next_start_line` pagination, and `commit_dream` isolates per-item business errors via savepoints across `upserts`, `archive_ids` (except `PinnedImmutable` which fails the batch), `alias_patches`, `low_risk_merges`, and `verifications`. `gc-now` performs lightweight local sweep & accurate `--dry-run` readiness evaluation; manual spawn dispatch uses `ag-memory gc-gate --trigger=manual -- ...`. Use `verify` to refresh lexical code anchors / clear `unverified_ttl`, and `unarchive` (or MCP `mutate(action="restore")`) to bring a `cold_archived` memory back to `active`.
 - **Sidecar logs**: `~/.gemini/antigravity/sidecar_data/ag-memory-gc/logs/sidecar.log`.
 
 ## 6. Cross-Version Rollback Runbook (v12 → v11, 3-Plane)
@@ -130,7 +130,7 @@ Commands: `ag-memory synonyms check | show | init | test "<query>"`.
    ```bash
    ag-memory doctor
    ```
-   Confirm `"ok": true`, `"schema_version": 10`, and `fts_parity_ok: true` across every vault.
+   Confirm `"ok": true`, `"schema_version": 11`, and `fts_parity_ok: true` across every vault.
 4. Restart Antigravity so the MCP process reloads the restored binary.
 
 ## 7. Human-Only Pin Approval Workflow

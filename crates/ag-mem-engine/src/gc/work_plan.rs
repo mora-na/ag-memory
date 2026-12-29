@@ -15,7 +15,7 @@ use std::path::Path;
 const MAX_LIVE_VERIFY_PER_PLAN: usize = 64;
 const EVIDENCE_CONTEXT_LINES: usize = 12;
 const FULL_BLOCK_MAX_LINES: i64 = 45;
-const FULL_SNIPPET_MAX_BYTES: usize = 1400;
+const FULL_SNIPPET_MAX_BYTES: usize = ag_mem_store::COMPACT_SKELETON_MAX_BYTES;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PlanWorkOptions {
@@ -70,6 +70,10 @@ pub enum DreamTask {
         memory_id: String,
         revision: i64,
         title: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        why_context: String,
         drift_status: String,
         drifted_since: i64,
         paths: Vec<String>,
@@ -80,6 +84,12 @@ pub enum DreamTask {
         memory_id: String,
         revision: i64,
         title: String,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        why_context: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        body: String,
         drift_status: String,
         paths: Vec<String>,
         symbols: Vec<String>,
@@ -91,6 +101,8 @@ pub enum DreamTask {
         title: String,
         drifted_since: i64,
         summary: String,
+        #[serde(default)]
+        why_context: String,
     },
     EnrichAliases {
         memory_id: String,
@@ -184,6 +196,7 @@ pub struct CodeEvidenceItem {
     pub paths: Vec<String>,
     pub symbols: Vec<String>,
     pub live_line: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub snippet: String,
     #[serde(default)]
     pub anchors: Vec<CodeEvidenceAnchor>,
@@ -274,6 +287,7 @@ pub fn plan_project_dream_work_with_options(
     let mut resolve_missing: Vec<(i64, String, DreamTask)> = Vec::new();
     let mut verify_modified: Vec<(i64, String, DreamTask)> = Vec::new();
     let mut verify_ttl: Vec<(i64, String, DreamTask)> = Vec::new();
+    let mut verify_file_modified: Vec<(i64, String, DreamTask)> = Vec::new();
     let mut alias_tasks: Vec<DreamTask> = Vec::new();
     let mut live_modified_by_mem: HashMap<String, Vec<ModifiedAnchorInfo>> = HashMap::new();
     let mut live_status_by_mem: HashMap<String, DriftStatus> = HashMap::new();
@@ -328,6 +342,8 @@ pub fn plan_project_dream_work_with_options(
                             memory_id: m.memory.id.clone(),
                             revision: m.memory.revision,
                             title: m.memory.title.clone(),
+                            summary: clip_utf8_safe(&m.memory.summary, 240),
+                            why_context: clip_utf8_safe(&m.memory.why_context, 320),
                             drift_status: eff_status.as_str().to_string(),
                             drifted_since: m.state.drifted_since,
                             paths: m.memory.paths.clone(),
@@ -374,6 +390,9 @@ pub fn plan_project_dream_work_with_options(
                         memory_id: m.memory.id.clone(),
                         revision: m.memory.revision,
                         title: m.memory.title.clone(),
+                        summary: clip_utf8_safe(&m.memory.summary, 280),
+                        why_context: clip_utf8_safe(&m.memory.why_context, 360),
+                        body: clip_utf8_safe(&m.memory.body, 480),
                         drift_status: eff_status.as_str().to_string(),
                         paths: m.memory.paths.clone(),
                         symbols: m.memory.symbols.clone(),
@@ -390,11 +409,34 @@ pub fn plan_project_dream_work_with_options(
                         revision: m.memory.revision,
                         title: m.memory.title.clone(),
                         drifted_since: m.state.drifted_since,
-                        summary: clip_utf8_safe(&m.memory.summary, 180),
+                        summary: clip_utf8_safe(&m.memory.summary, 240),
+                        why_context: clip_utf8_safe(&m.memory.why_context, 320),
                     },
                 ));
             }
-            DriftStatus::Ok | DriftStatus::FileModified => {}
+            DriftStatus::FileModified => {
+                // Give aged FileModified memories a real governance closure path via piggyback review
+                // so they do not stay permanently degraded forever.
+                if root_readable
+                    && !conflict_targets.contains(&m.memory.id)
+                    && m.state.drifted_since > 0
+                    && m.state.drifted_since < stale_cut
+                {
+                    verify_file_modified.push((
+                        m.state.drifted_since,
+                        m.memory.id.clone(),
+                        DreamTask::VerifyUnverifiedTtl {
+                            memory_id: m.memory.id.clone(),
+                            revision: m.memory.revision,
+                            title: m.memory.title.clone(),
+                            drifted_since: m.state.drifted_since,
+                            summary: clip_utf8_safe(&m.memory.summary, 240),
+                            why_context: clip_utf8_safe(&m.memory.why_context, 320),
+                        },
+                    ));
+                }
+            }
+            DriftStatus::Ok => {}
         }
 
         if alias_tasks.len() < 3 && tokenize_query(&m.memory.search_aliases, &[]).len() < 3 {
@@ -424,8 +466,13 @@ pub fn plan_project_dream_work_with_options(
     } else {
         false
     };
+    let ttl_threshold = if project_id == ag_mem_types::GLOBAL_PROJECT_ID {
+        1
+    } else {
+        5
+    };
     let periodic_audit_due =
-        unverified_ttl_count >= 5 && (now - last_audit_at) >= audit_interval;
+        unverified_ttl_count >= ttl_threshold && (now - last_audit_at) >= audit_interval;
 
     let mut triggerable_tasks: Vec<DreamTask> = Vec::new();
     let mut piggyback_tasks: Vec<DreamTask> = Vec::new();
@@ -448,16 +495,18 @@ pub fn plan_project_dream_work_with_options(
     }
 
     if opts.include_piggyback {
+        verify_file_modified.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        piggyback_tasks.extend(verify_file_modified.into_iter().take(2).map(|(_, _, t)| t));
         // Piggyback alias enrichment & low-risk dedup tasks
         piggyback_tasks.extend(alias_tasks);
         if piggyback_tasks.len() < MAX_MAINTENANCE_TASKS {
-            if let Ok(rep) = audit_near_duplicates(vault, project_id, 0.85) {
+            if let Ok(rep) = audit_near_duplicates(vault, project_id, 0.72) {
                 let mut added_dedup = 0usize;
                 for pair in rep.pairs {
                     if added_dedup >= 2 {
                         break;
                     }
-                    if pair.cross_kind || pair.similarity < 0.85 {
+                    if pair.cross_kind || pair.similarity < 0.72 {
                         continue;
                     }
                     let (Ok(Some(a)), Ok(Some(b))) =
@@ -473,7 +522,7 @@ pub fn plan_project_dream_work_with_options(
                     } else {
                         (b, a)
                     };
-                    if arch.memory.importance > 3 {
+                    if arch.memory.importance > 4 {
                         continue;
                     }
                     piggyback_tasks.push(DreamTask::DedupLowRisk {
@@ -793,10 +842,8 @@ pub fn build_compact_code_evidence_for_tasks(
             }
 
             let first_line = ev_anchors.first().map(|a| a.start_line).unwrap_or(1);
-            let combined_snip = ev_anchors
-                .first()
-                .map(|a| a.snippet.clone())
-                .unwrap_or_default();
+            // Avoid double-serializing `anchors[0].snippet` into outer `CodeEvidenceItem.snippet`
+            // (previously doubled payload size and pushed subsequent tasks into `omitted`).
             let item = CodeEvidenceItem {
                 memory_id: m.memory.id.clone(),
                 revision: m.memory.revision,
@@ -806,7 +853,7 @@ pub fn build_compact_code_evidence_for_tasks(
                 paths: m.memory.paths.clone(),
                 symbols: m.memory.symbols.clone(),
                 live_line: first_line,
-                snippet: combined_snip,
+                snippet: String::new(),
                 anchors: ev_anchors,
             };
             let sz = serde_json::to_string(&item).map(|s| s.len()).unwrap_or(0);

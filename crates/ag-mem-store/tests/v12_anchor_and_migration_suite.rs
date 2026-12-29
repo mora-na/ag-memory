@@ -682,3 +682,75 @@ unindented docstring line
     assert_eq!(p1.hash, p2.hash, "body changes in single-line def / nested method must not change TypeSignature hash");
     assert_ne!(p2.hash, p3.hash, "signature change must change TypeSignature hash");
 }
+
+#[test]
+fn v12_arch_refactor_prioritized_skeleton_symbols_and_aux_path_missing() {
+    use ag_mem_store::{extract_type_signature, verify_memory_anchors, Lang};
+
+    // P0-3: Spring service with 40 @Autowired/@Value fields + 5 methods MUST summarize fields
+    // and preserve ALL method signatures without truncating into partial!
+    let mut spring_java = String::from("package com.acme;\n@Service\npublic class OrderSvc {\n");
+    for i in 0..40 {
+        spring_java.push_str(&format!(
+            "    @Value(\"${{app.config.long.property.name.number_{i}:default}}\")\n    private String longInjectedFieldName_{i};\n"
+        ));
+    }
+    for i in 0..5 {
+        spring_java.push_str(&format!(
+            "    public OrderResult processOrder_{i}(String orderId) {{ return null; }}\n"
+        ));
+    }
+    spring_java.push_str("}\n");
+    let ex = extract_type_signature(&spring_java, Lang::Java, "OrderSvc").unwrap();
+    let skel = ex.compact_skeleton.as_deref().unwrap();
+    assert!(!ex.skeleton_truncated, "prioritized skeleton must fit all methods without truncating: len={}", skel.len());
+    assert!(skel.contains("processOrder_0") && skel.contains("processOrder_4"), "method signatures must be visible: {skel}");
+    assert!(skel.contains("omitted"), "injected fields should be summarized: {skel}");
+
+    // P1-6: Java static final + Java enum constant + Rust enum variant + JS/TS scalar const & Vuex property
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/Status.java"),
+        "public class Consts {\n    public static final int MAX_RETRY = 5;\n}\npublic enum OrderState {\n    PENDING(1),\n    SETTLED(2);\n}\n",
+    ).unwrap();
+    std::fs::write(
+        dir.path().join("src/errors.rs"),
+        "pub enum MyErr {\n    EvidenceRequired,\n    StaleRevision(i64),\n}\n",
+    ).unwrap();
+    std::fs::write(
+        dir.path().join("src/store.js"),
+        "export const SET_TOKEN = 'SET_TOKEN';\nexport default {\n  mutations: {\n    SET_USER: (s, u) => { s.user = u; }\n  }\n};\n",
+    ).unwrap();
+    std::fs::write(dir.path().join("src/aux.js"), "// helper\n").unwrap();
+
+    let b_java = build_memory_anchors(
+        "M-j",
+        dir.path().to_str().unwrap(),
+        &["src/Status.java".into(), "src/aux.js".into()],
+        &["Consts.MAX_RETRY".into(), "OrderState.SETTLED".into()],
+    );
+    assert!(b_java.unresolved_symbols.is_empty(), "Java const/enum unresolved: {:?}", b_java.unresolved_symbols);
+
+    let b_rust = build_memory_anchors(
+        "M-r",
+        dir.path().to_str().unwrap(),
+        &["src/errors.rs".into()],
+        &["MyErr::EvidenceRequired".into(), "MyErr::StaleRevision".into()],
+    );
+    assert!(b_rust.unresolved_symbols.is_empty(), "Rust enum variants unresolved: {:?}", b_rust.unresolved_symbols);
+
+    let b_js = build_memory_anchors(
+        "M-js",
+        dir.path().to_str().unwrap(),
+        &["src/store.js".into()],
+        &["SET_TOKEN".into(), "SET_USER".into()],
+    );
+    assert!(b_js.unresolved_symbols.is_empty(), "JS const/prop unresolved: {:?}", b_js.unresolved_symbols);
+
+    // P1-3: Deleting auxiliary PathExists file while core symbol anchors remain Ok -> FileModified (NOT PathMissing!)
+    std::fs::remove_file(dir.path().join("src/aux.js")).unwrap();
+    let vrep = verify_memory_anchors(dir.path().to_str().unwrap(), &b_java.anchors);
+    assert_eq!(vrep.drift_status, DriftStatus::FileModified);
+    assert_eq!(vrep.missing_aux_paths, vec!["src/aux.js".to_string()]);
+}

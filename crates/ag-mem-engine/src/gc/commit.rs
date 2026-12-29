@@ -5,7 +5,7 @@ use super::{
     load_pending_wal_events, partition_pending_wal_sessions, AliasPatch, CommitUpsertItem,
     EvidenceLedger, LowRiskMerge,
 };
-use crate::dedup::evaluate_pair_similarity;
+use crate::dedup::evaluate_audit_pair_similarity;
 use crate::ops::{
     merge_alias_strings, op_archive, op_record_with_options, op_verify_or_reanchor_in_tx_cached,
     RecordRequest,
@@ -455,10 +455,42 @@ pub fn gc_commit_batch_with_telemetry(
             }
         }
 
+        // Savepoint-isolated per-item `archive_ids`:
+        // - `PinnedImmutable` remains a hard redline that fails the entire batch.
+        // - Missing/already-archived/invalid IDs roll back ONLY that item into `rejected_items`.
         let mut archived = Vec::new();
-        for aid in archive_ids {
-            op_archive(v, &project_id, aid.trim())?;
-            archived.push(aid.trim().to_string());
+        for (idx, aid) in archive_ids.iter().enumerate() {
+            let clean_aid = aid.trim();
+            let sp_name = format!("archive_item_{idx}");
+            match v.with_write_tx(&sp_name, |tx| op_archive(tx, &project_id, clean_aid)) {
+                Ok(()) => {
+                    archived.push(clean_aid.to_string());
+                }
+                Err(err) => {
+                    let code = err.code();
+                    if code == ErrorCode::PinnedImmutable {
+                        return Err(err);
+                    }
+                    let is_business = matches!(
+                        code,
+                        ErrorCode::InvalidArgument
+                            | ErrorCode::InvalidArchiveId
+                            | ErrorCode::ConflictNotFound
+                            | ErrorCode::CrossProjectMismatch
+                    );
+                    if is_business {
+                        rejected_items.push(serde_json::json!({
+                            "item_index": idx,
+                            "kind": "archive",
+                            "memory_id": clean_aid,
+                            "code": code.as_str(),
+                            "message": err.to_string(),
+                        }));
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         // Run CAS verifications BEFORE alias_patches so a single commit_dream batch can both
@@ -494,12 +526,29 @@ pub fn gc_commit_batch_with_telemetry(
                                 }
                                 let s = me.live_line.max(1);
                                 let e = me.end_line.max(s);
-                                if !ledger.covers_anchor(&me.rel_path, &me.symbol_name, s, e) {
+                                let cov = ledger.covers_anchor_detailed(
+                                    &me.rel_path,
+                                    &me.symbol_name,
+                                    s,
+                                    e,
+                                );
+                                if !cov.covered {
+                                    let suggested_slice = cov.missing_ranges.first().map(|&(ms, me_l)| {
+                                        serde_json::json!({
+                                            "rel_path": me.rel_path,
+                                            "start_line": ms,
+                                            "max_lines": (me_l - ms + 1).clamp(20, 100),
+                                        })
+                                    });
                                     missing_anchors.push(serde_json::json!({
                                         "rel_path": me.rel_path,
                                         "symbol_name": me.symbol_name,
                                         "start_line": s,
                                         "end_line": e,
+                                        "covered_lines": cov.covered_lines,
+                                        "required_lines": cov.required_lines,
+                                        "missing_ranges": cov.missing_ranges,
+                                        "suggested_slice": suggested_slice,
                                     }));
                                 }
                             }
@@ -627,7 +676,7 @@ pub fn gc_commit_batch_with_telemetry(
                 || keep.memory.pinned
                 || arch.memory.pinned
                 || keep.memory.kind != arch.memory.kind
-                || arch.memory.importance > 3
+                || arch.memory.importance > 4
             {
                 warnings.push(format!("LOW_RISK_MERGE_REJECTED_GUARD:{kid}/{aid}"));
                 continue;
@@ -644,19 +693,18 @@ pub fn gc_commit_batch_with_telemetry(
                 &arch.memory.symbols,
                 &arch.memory.paths,
             ));
-            let sim_ok = evaluate_pair_similarity(
+            let sim_ok = evaluate_audit_pair_similarity(
                 keep.memory.kind,
-                false,
                 &keep.memory.body,
+                &keep.memory.paths,
+                &keep.memory.module_scope,
                 &sig_k,
                 arch.memory.kind,
-                false,
                 &arch.memory.body,
+                &arch.memory.paths,
+                &arch.memory.module_scope,
                 &sig_a,
-                true,
-                true,
-                0.85,
-                0.85,
+                0.72,
             )
             .is_some();
             if !sim_ok {
@@ -873,6 +921,7 @@ pub fn gc_commit_batch_with_telemetry(
                     distilled_events: out.distilled_count,
                     governance_progressed: batch_gov_progressed,
                     ttl_progressed: out.ttl_progressed,
+                    verification_rejected_count: out.verification_rejected.len(),
                 },
                 cfg,
                 now,

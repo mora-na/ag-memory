@@ -48,19 +48,37 @@ fn kind_short(k: MemoryKind) -> &'static str {
     }
 }
 
-fn index_rank(m: &MemoryFull, now: i64) -> f64 {
+fn kind_weight(k: MemoryKind) -> f64 {
+    match k {
+        MemoryKind::Gotcha => 1.00,
+        MemoryKind::Decision => 0.92,
+        MemoryKind::Convention => 0.86,
+        MemoryKind::Runbook => 0.78,
+        MemoryKind::Architecture => 0.72,
+    }
+}
+
+fn index_rank(m: &MemoryFull, now: i64, is_global: bool) -> f64 {
     let imp_norm = (m.memory.importance.clamp(1, 5) as f64) / 5.0;
+    let kw = kind_weight(m.memory.kind);
     let age_days = ((now - m.memory.updated_at).max(0) as f64) / 86_400.0;
     let recency = (-std::f64::consts::LN_2 * age_days / 45.0).exp();
-    let utility = (((m.state.hit_count + m.state.useful_count * 2) as f64) / 10.0).clamp(0.0, 1.0);
+    // Log-compressed utility so a single high-hit card cannot permanently monopolize Zone 2
+    let raw_u = (m.state.hit_count + m.state.useful_count * 2).max(0) as f64;
+    let utility = ((1.0 + raw_u).ln() / 3.5).clamp(0.0, 1.0);
     let health = match m.state.drift_status {
         DriftStatus::Ok => 1.0,
-        DriftStatus::UnverifiedTtl => 0.65,
-        DriftStatus::FileModified => 0.55,
+        DriftStatus::UnverifiedTtl => 0.60,
+        DriftStatus::FileModified => 0.60,
         DriftStatus::SymbolModified => 0.35,
         DriftStatus::SymbolMissing | DriftStatus::PathMissing => 0.0,
     };
-    0.35 * imp_norm + 0.25 * recency + 0.20 * utility + 0.20 * health
+    let base = 0.30 * imp_norm + 0.18 * kw + 0.22 * recency + 0.12 * utility + 0.18 * health;
+    if is_global {
+        base * 0.72
+    } else {
+        base
+    }
 }
 
 fn filename_stem(p: &str) -> Option<String> {
@@ -192,12 +210,32 @@ fn format_zone3_row(scope: &str, items: &[&MemoryFull], df_map: &HashMap<String,
     } else {
         String::new()
     };
-    let line = if kws.is_empty() {
-        format!("- {label} ({count}{g_part})")
+    let prefix = format!("- {label} ({count}{g_part}");
+    if kws.is_empty() {
+        return clip_utf8_safe(&format!("{prefix})"), ZONE3_MAX_LINE_CHARS);
+    }
+    // Single-pass keyword fitting so we never emit double-ellipsis (`……`) artifacts
+    let mut fitted_kws: Vec<String> = Vec::new();
+    let mut cur_len = prefix.chars().count() + "; kw: ".len() + 1; // +1 for closing ')'
+    for kw in kws {
+        let clean_kw = kw.trim_end_matches('…').trim();
+        if clean_kw.is_empty() {
+            continue;
+        }
+        let sep_len = if fitted_kws.is_empty() { 0 } else { 2 };
+        let kw_len = clean_kw.chars().count();
+        if cur_len + sep_len + kw_len <= ZONE3_MAX_LINE_CHARS {
+            cur_len += sep_len + kw_len;
+            fitted_kws.push(clean_kw.to_string());
+        } else {
+            break;
+        }
+    }
+    if fitted_kws.is_empty() {
+        clip_utf8_safe(&format!("{prefix})"), ZONE3_MAX_LINE_CHARS)
     } else {
-        format!("- {label} ({count}{g_part}; kw: {})", kws.join(", "))
-    };
-    clip_utf8_safe(&line, ZONE3_MAX_LINE_CHARS)
+        format!("{prefix}; kw: {})", fitted_kws.join(", "))
+    }
 }
 
 /// Pure Rust in-memory 3-Zone `<ag-memory-index>` renderer (hard budget `<= max_index_chars`).
@@ -216,9 +254,11 @@ pub fn render_index_map(
 
     let mut proj_active = Vec::new();
     let mut proj_conflicts = Vec::new();
+    let mut proj_scopes_map: HashMap<String, Vec<String>> = HashMap::new();
     if let (Some(pv), Some(pid)) = (project_vault, project_id) {
         proj_active = pv.list_memories_by_status(Some(pid), MemoryStatus::Active, 1000)?;
         proj_conflicts = pv.list_memories_by_status(Some(pid), MemoryStatus::Conflict, 50)?;
+        proj_scopes_map = pv.list_all_active_memory_scopes(pid).unwrap_or_default();
     }
 
     let mut global_active = Vec::new();
@@ -297,11 +337,16 @@ pub fn render_index_map(
         }
     }
 
-    // === Zone 2: Hot Working Set (Top-12, max 3/module, up to 3 global, excludes missing anchors) ===
+    // === Zone 2: Hot Working Set (Top-12, max 3/module, global discounted & capped, deterministic tie-break) ===
     let mut zone2_lines = String::new();
     let mut zone2_count = 0usize;
     let mut per_mod_count: HashMap<String, usize> = HashMap::new();
     let mut global_used = 0usize;
+    let max_global_in_z2 = if proj_active.len() >= 6 {
+        2
+    } else {
+        ZONE2_MAX_GLOBAL
+    };
 
     let mut hot_cands: Vec<(&MemoryFull, f64, bool)> = proj_active
         .iter()
@@ -312,22 +357,28 @@ pub fn render_index_map(
                     DriftStatus::PathMissing | DriftStatus::SymbolMissing
                 )
         })
-        .map(|m| (m, index_rank(m, now), false))
+        .map(|m| (m, index_rank(m, now, false), false))
         .chain(
             global_active
                 .iter()
                 .filter(|m| !placed_ids.contains(&m.memory.id) && m.memory.importance >= 3)
-                .map(|m| (m, index_rank(m, now), true)),
+                .map(|m| (m, index_rank(m, now, true), true)),
         )
         .collect();
-    hot_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+    hot_cands.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2)) // project before global on tie
+            .then_with(|| b.0.memory.importance.cmp(&a.0.memory.importance))
+            .then_with(|| b.0.memory.updated_at.cmp(&a.0.memory.updated_at))
+            .then_with(|| a.0.memory.id.cmp(&b.0.memory.id))
+    });
 
     for (m, _, is_global) in hot_cands {
         if zone2_count >= ZONE2_MAX_TOTAL {
             break;
         }
         if is_global {
-            if global_used >= ZONE2_MAX_GLOBAL {
+            if global_used >= max_global_in_z2 {
                 continue;
             }
         } else {
@@ -358,17 +409,53 @@ pub fn render_index_map(
         }
     }
 
-    // === Zone 3: Keyword-Annotated Module Atlas ===
+    // === Zone 3: Multi-Scope Keyword-Annotated Module Atlas ===
+    // Uses multi-valued `memory_scopes` so cross-module memories appear under every real module
+    // (instead of collapsing into `_cross_module`), AND preserves module gotcha counts even when
+    // a module's gotcha was also promoted into Zone 1/2!
     let mut by_module: BTreeMap<String, Vec<&MemoryFull>> = BTreeMap::new();
+    let mut all_gotcha_modules: HashSet<String> = HashSet::new();
     for m in &proj_active {
-        if !placed_ids.contains(&m.memory.id) {
-            let key = if m.memory.module_scope.trim().is_empty() {
-                "_project".to_string()
-            } else {
-                m.memory.module_scope.clone()
-            };
-            by_module.entry(key).or_default().push(m);
+        let scopes_for_mem: Vec<String> = match proj_scopes_map.get(&m.memory.id) {
+            Some(list) if !list.is_empty() => {
+                let real: Vec<String> = list
+                    .iter()
+                    .filter(|s| s.as_str() != "_cross_module" && !s.trim().is_empty())
+                    .cloned()
+                    .collect();
+                if !real.is_empty() {
+                    real
+                } else {
+                    list.clone()
+                }
+            }
+            _ => {
+                let key = if m.memory.module_scope.trim().is_empty() {
+                    "_project".to_string()
+                } else {
+                    m.memory.module_scope.clone()
+                };
+                vec![key]
+            }
+        };
+        let is_healthy_gotcha = m.memory.kind == MemoryKind::Gotcha
+            && !matches!(
+                m.state.drift_status,
+                DriftStatus::PathMissing | DriftStatus::SymbolMissing
+            );
+        for sc in &scopes_for_mem {
+            if is_healthy_gotcha && sc != "_global" {
+                all_gotcha_modules.insert(sc.clone());
+            }
+            if !placed_ids.contains(&m.memory.id) || is_healthy_gotcha {
+                by_module.entry(sc.clone()).or_default().push(m);
+            }
         }
+    }
+    // Deduplicate memory pointers inside each module bucket
+    for items in by_module.values_mut() {
+        let mut seen = HashSet::new();
+        items.retain(|m| seen.insert(m.memory.id.as_str()));
     }
     let rem_global: Vec<&MemoryFull> = global_active
         .iter()
@@ -402,16 +489,20 @@ pub fn render_index_map(
             (k, v, gotchas)
         })
         .collect();
-    // Prioritize gotcha-rich modules and larger clusters; keep `_global`/`_cross_module` visible
+    // Prioritize gotcha-rich real modules first; keep `_global`/`_cross_module` after real gotcha modules
     ordered_mods.sort_by(|a, b| {
-        b.2.cmp(&a.2)
+        let a_meta = a.0.starts_with('_');
+        let b_meta = b.0.starts_with('_');
+        a_meta
+            .cmp(&b_meta)
+            .then_with(|| b.2.cmp(&a.2))
             .then_with(|| b.1.len().cmp(&a.1.len()))
             .then_with(|| a.0.cmp(&b.0))
     });
 
     let mut zone3_lines = String::new();
     let mut zone3_modules = Vec::new();
-    let mut zone3_gotcha_modules = HashSet::new();
+    let mut zone3_gotcha_modules = all_gotcha_modules;
     for (mod_name, items, gotchas) in ordered_mods {
         let line = format_zone3_row(&mod_name, &items, &df_map);
         if push_line_budgeted(&mut zone3_lines, &line, zone3_cap) {

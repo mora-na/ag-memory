@@ -1,10 +1,10 @@
 mod admin;
 
 use ag_mem_engine::{
-    evaluate_project_readiness_with_state, gc_prune_all, op_archive, op_diagnose, op_get_ro,
-    op_inspect_filtered, op_record, op_resolve_conflict, op_restore, op_verify, resolve_target,
-    run_gc_gate_with_opts, run_tier0_sweep, search_vault, RecordRequest, ResolutionFields,
-    SearchOptions,
+    evaluate_project_readiness_with_state, gc_prune_all, merge_project_and_global_hits, op_archive,
+    op_diagnose, op_get_ro, op_inspect_filtered, op_record, op_resolve_conflict, op_restore,
+    op_verify, resolve_target, run_gc_gate_with_opts, run_tier0_sweep, search_vault,
+    RecordRequest, ResolutionFields, SearchOptions,
 };
 use ag_mem_hooks::run_hook_cli;
 use ag_mem_mcp::run_mcp_stdio_with_default_workspace;
@@ -1107,6 +1107,10 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
             }
             if resolved_scope == Scope::Project {
                 if let Some(gv) = VaultStore::open_ro(&layout.global_vault_db())? {
+                    let is_browse = query.trim().is_empty();
+                    let proj_has_active_fts = hits
+                        .iter()
+                        .any(|h| h.status == MemoryStatus::Active && h.matched_via != "typo_3gram");
                     let g_opts = SearchOptions {
                         query,
                         current_branch: "*".to_string(),
@@ -1114,19 +1118,18 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                         include_cross_branch: true,
                         limit,
                         project_slug: GLOBAL_SLUG.to_string(),
-                        enable_typo_fallback: true,
+                        enable_typo_fallback: !proj_has_active_fts,
                         ..SearchOptions::default()
                     };
-                    hits.extend(search_vault(
+                    let g_hits = search_vault(
                         &gv,
                         GLOBAL_PROJECT_ID,
                         &g_opts,
                         &cfg,
                         Some(&syns),
                         now_ts(),
-                    )?);
-                    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-                    hits.truncate(limit);
+                    )?;
+                    hits = merge_project_and_global_hits(hits, g_hits, is_browse, "relevance", limit);
                 }
             }
             Ok(serde_json::json!({ "hits": hits }))

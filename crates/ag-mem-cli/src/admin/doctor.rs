@@ -308,14 +308,46 @@ pub fn cmd_doctor(
         {
             if let Ok(pruned) = rt_rw.conn().execute(
                 "DELETE FROM gc_state
-                 WHERE NOT EXISTS (SELECT 1 FROM projects p WHERE p.project_id = gc_state.project_id)",
+                 WHERE project_id != '__global__'
+                   AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.project_id = gc_state.project_id)",
                 [],
             ) {
                 if pruned > 0 {
                     fixed_actions.push(format!("runtime.db: pruned_gc_state_orphans={pruned}"));
                 }
             }
+            if let Ok(exp) = rt_rw.expire_stale_pending_cmds_all(1800, 7200, now_ts()) {
+                if exp > 0 {
+                    fixed_actions.push(format!("runtime.db: expired_pending_cmds={exp}"));
+                }
+            }
+            let term_del = rt_rw
+                .conn()
+                .execute(
+                    "DELETE FROM pending_cmds
+                     WHERE status IN ('acked', 'expired')
+                       AND COALESCE(NULLIF(acked_at, 0), created_at) < ?1",
+                    [now_ts() - 86_400],
+                )
+                .unwrap_or(0);
+            if term_del > 0 {
+                fixed_actions.push(format!("runtime.db: pruned_terminal_pending_cmds={term_del}"));
+            }
+            let _ = rt_rw.checkpoint_wal_truncate();
         }
+        if layout.global_vault_db().exists() {
+            if let Ok(gv_rw) =
+                VaultStore::open_with_profile_rw(&layout.global_vault_db(), OpenProfile::AdminRw)
+            {
+                let _ = gv_rw.checkpoint_wal_truncate();
+            }
+        }
+        if layout.telemetry_db().exists() {
+            if let Ok(tel_rw) = ag_mem_store::TelemetryStore::open_rw(&layout.telemetry_db(), 500) {
+                let _ = tel_rw.checkpoint_wal_truncate();
+            }
+        }
+        fixed_actions.push("checkpointed_wal_truncate".to_string());
     }
 
     let default_pdir = dirs::home_dir().map(|h| h.join(".gemini/config/plugins/ag-memory"));
@@ -625,7 +657,8 @@ pub fn cmd_doctor(
             .conn()
             .query_row(
                 "SELECT COUNT(*) FROM gc_state g
-                 WHERE NOT EXISTS (SELECT 1 FROM projects p WHERE p.project_id = g.project_id)",
+                 WHERE g.project_id != '__global__'
+                   AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.project_id = g.project_id)",
                 [],
                 |r| r.get(0),
             )
@@ -727,100 +760,129 @@ pub fn cmd_doctor(
             } else {
                 (true, true, Some(expected_ver.clone()), 0, false, 0, 0, 0)
             };
-            if fix
-                && vp.exists()
-                && vok
-                && (!parity_ok
+            if fix && vp.exists() && vok {
+                let needs_structural_fix = !parity_ok
                     || ep_drift_cnt > 0
                     || pend_mismatch
                     || orphan_wal_pid > 0
-                    || orphan_mem_pid > 0)
-            {
+                    || orphan_mem_pid > 0;
                 if let Ok(pv_rw) = VaultStore::open_with_profile_rw(&vp, OpenProfile::AdminRw) {
-                    if orphan_wal_pid > 0 || orphan_mem_pid > 0 {
-                        let rehomed = pv_rw.with_write_tx("doctor_rehome_project_id", |v| {
-                            let w = v
-                                .conn()
-                                .execute(
-                                    "UPDATE wal_events SET project_id = ?1 WHERE project_id != ?1",
+                    if needs_structural_fix {
+                        if orphan_wal_pid > 0 || orphan_mem_pid > 0 {
+                            let rehomed = pv_rw.with_write_tx("doctor_rehome_project_id", |v| {
+                                let w = v
+                                    .conn()
+                                    .execute(
+                                        "UPDATE wal_events SET project_id = ?1 WHERE project_id != ?1",
+                                        [&p.project_id],
+                                    )
+                                    .map_err(|e| map_sqlite_err("doctor_rehome_wal", e))?;
+                                let m = v
+                                    .conn()
+                                    .execute(
+                                        "UPDATE memories SET project_id = ?1 WHERE project_id != ?1",
+                                        [&p.project_id],
+                                    )
+                                    .map_err(|e| map_sqlite_err("doctor_rehome_mem", e))?;
+                                let _ = v.conn().execute(
+                                    "DELETE FROM wal_episodes WHERE project_id != ?1",
                                     [&p.project_id],
-                                )
-                                .map_err(|e| map_sqlite_err("doctor_rehome_wal", e))?;
-                            let m = v
-                                .conn()
-                                .execute(
-                                    "UPDATE memories SET project_id = ?1 WHERE project_id != ?1",
-                                    [&p.project_id],
-                                )
-                                .map_err(|e| map_sqlite_err("doctor_rehome_mem", e))?;
-                            let _ = v.conn().execute(
-                                "DELETE FROM wal_episodes WHERE project_id != ?1",
-                                [&p.project_id],
-                            );
-                            Ok((w, m))
-                        });
-                        if let Ok((w, m)) = rehomed {
-                            if w > 0 {
-                                let _ =
-                                    pv_rw.recompute_all_wal_episodes(&p.project_id, now_ts());
-                                orphan_wal_pid = 0;
-                                pend_mismatch = true;
-                                fixed_actions.push(format!(
-                                    "{}: rehomed_orphan_wal_project_id={w}",
-                                    p.vault_file
-                                ));
+                                );
+                                Ok((w, m))
+                            });
+                            if let Ok((w, m)) = rehomed {
+                                if w > 0 {
+                                    let _ =
+                                        pv_rw.recompute_all_wal_episodes(&p.project_id, now_ts());
+                                    orphan_wal_pid = 0;
+                                    pend_mismatch = true;
+                                    fixed_actions.push(format!(
+                                        "{}: rehomed_orphan_wal_project_id={w}",
+                                        p.vault_file
+                                    ));
+                                }
+                                if m > 0 {
+                                    orphan_mem_pid = 0;
+                                    fixed_actions.push(format!(
+                                        "{}: rehomed_orphan_mem_project_id={m}",
+                                        p.vault_file
+                                    ));
+                                }
+                                ep_drift_cnt = pv_rw
+                                    .check_wal_episodes_drift(&p.project_id)
+                                    .map(|d| d.len())
+                                    .unwrap_or(0);
                             }
-                            if m > 0 {
-                                orphan_mem_pid = 0;
-                                fixed_actions.push(format!(
-                                    "{}: rehomed_orphan_mem_project_id={m}",
-                                    p.vault_file
-                                ));
-                            }
+                        }
+                        if !parity_ok && pv_rw.reindex_all().is_ok() {
+                            parity_ok = pv_rw
+                                .check_fts_parity()
+                                .map(|r| r.fts_parity_ok)
+                                .unwrap_or(false);
+                            fixed_actions.push(format!("{}: reindex_all", p.vault_file));
+                        }
+                        if ep_drift_cnt > 0
+                            && pv_rw
+                                .recompute_all_wal_episodes(&p.project_id, now_ts())
+                                .is_ok()
+                        {
                             ep_drift_cnt = pv_rw
                                 .check_wal_episodes_drift(&p.project_id)
                                 .map(|d| d.len())
                                 .unwrap_or(0);
+                            fixed_actions.push(format!("{}: recompute_wal_episodes", p.vault_file));
                         }
-                    }
-                    if !parity_ok && pv_rw.reindex_all().is_ok() {
-                        parity_ok = pv_rw
-                            .check_fts_parity()
-                            .map(|r| r.fts_parity_ok)
-                            .unwrap_or(false);
-                        fixed_actions.push(format!("{}: reindex_all", p.vault_file));
-                    }
-                    if ep_drift_cnt > 0
-                        && pv_rw
-                            .recompute_all_wal_episodes(&p.project_id, now_ts())
-                            .is_ok()
-                    {
-                        ep_drift_cnt = pv_rw
-                            .check_wal_episodes_drift(&p.project_id)
-                            .map(|d| d.len())
-                            .unwrap_or(0);
-                        fixed_actions.push(format!("{}: recompute_wal_episodes", p.vault_file));
-                    }
-                    if pend_mismatch {
-                        if let (Ok((pend, old)), Ok(rt_rw)) = (
-                            pv_rw.pending_wal_stats(&p.project_id),
-                            RuntimeStore::open_with_profile_rw(
-                                &layout.runtime_db(),
-                                OpenProfile::AdminRw,
-                            ),
-                        ) {
-                            if rt_rw
-                                .update_project_pending_stats(&p.project_id, pend, old, now_ts())
-                                .is_ok()
-                            {
-                                pend_mismatch = false;
-                                fixed_actions.push(format!(
-                                    "{}: sync_pending_wal_count={pend}",
-                                    p.slug
-                                ));
+                        if pend_mismatch {
+                            if let (Ok((pend, old)), Ok(rt_rw)) = (
+                                pv_rw.pending_wal_stats(&p.project_id),
+                                RuntimeStore::open_with_profile_rw(
+                                    &layout.runtime_db(),
+                                    OpenProfile::AdminRw,
+                                ),
+                            ) {
+                                if rt_rw
+                                    .update_project_pending_stats(&p.project_id, pend, old, now_ts())
+                                    .is_ok()
+                                {
+                                    pend_mismatch = false;
+                                    fixed_actions.push(format!(
+                                        "{}: sync_pending_wal_count={pend}",
+                                        p.slug
+                                    ));
+                                }
                             }
                         }
                     }
+                    let has_zero_end: i64 = pv_rw
+                        .conn()
+                        .query_row(
+                            "SELECT COUNT(*) FROM memory_anchors a JOIN memories m ON m.id = a.memory_id
+                             WHERE m.project_id = ?1 AND m.status = 'active'
+                               AND a.anchor_kind IN ('symbol_block', 'type_signature')
+                               AND a.end_line <= 0",
+                            [&p.project_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if has_zero_end > 0
+                        && ag_mem_store::is_root_readable(&p.root_path)
+                        && ag_mem_engine::run_tier0_sweep(
+                            &pv_rw,
+                            None,
+                            &p.project_id,
+                            &p.root_path,
+                            &p.default_branch,
+                            &loaded_cfg.config,
+                            5000,
+                        )
+                        .is_ok()
+                    {
+                        fixed_actions.push(format!(
+                            "{}: upgraded_legacy_zero_end_line_anchors",
+                            p.slug
+                        ));
+                    }
+                    let _ = pv_rw.checkpoint_wal_truncate();
                 }
             }
             let ver_ok = sver.as_deref() == Some(expected_ver.as_str());
@@ -887,6 +949,210 @@ pub fn cmd_doctor(
         "orphan_wal_shm_files": orphan_wal_shm_files,
         "hint": if runtime_health_ok { None } else { Some("run `ag-memory doctor --fix`") },
     }));
+
+    // 4b. Operational health checks: WAL bloat, verification loop, Zone-3 blind edit rate,
+    //     active path_missing, legacy zero-end-line symbol anchors, terminal pending_cmds,
+    //     non-auto-* backup directories, and unregistered telemetry slugs.
+    {
+        let now = now_ts();
+        let mut bloated_wal_files: Vec<serde_json::Value> = Vec::new();
+        for dir in [&layout.root, &layout.vaults_dir()] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if let Some(base) = name.strip_suffix("-wal") {
+                        let wal_sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        let main_sz = std::fs::metadata(dir.join(base))
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        let is_bloated = wal_sz > 2 * 1024 * 1024
+                            || (wal_sz > 512 * 1024 && main_sz > 0 && wal_sz * 2 > main_sz * 3);
+                        if is_bloated {
+                            bloated_wal_files.push(serde_json::json!({
+                                "file": name,
+                                "wal_bytes": wal_sz,
+                                "db_bytes": main_sz,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut active_path_missing_count = 0i64;
+        let mut legacy_zero_end_line_anchors = 0i64;
+        let mut terminal_pending_cmds = 0i64;
+        let mut registered_slugs: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        registered_slugs.insert(ag_mem_types::GLOBAL_SLUG.to_string());
+        if let Ok(Some(rt_ro)) =
+            RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::AdminRo)
+        {
+            terminal_pending_cmds = rt_ro
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_cmds WHERE status IN ('acked', 'expired')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            for p in rt_ro.list_projects().unwrap_or_default() {
+                registered_slugs.insert(p.slug.clone());
+                let vp = layout.vaults_dir().join(&p.vault_file);
+                if let Ok(Some(v)) = VaultStore::open_with_profile_ro(&vp, OpenProfile::AdminRo) {
+                    let pm: i64 = v
+                        .conn()
+                        .query_row(
+                            "SELECT COUNT(*) FROM memories m JOIN memory_state s ON s.memory_id = m.id
+                             WHERE m.project_id = ?1 AND m.status = 'active' AND s.drift_status = 'path_missing'",
+                            [&p.project_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    active_path_missing_count += pm;
+                    let z0: i64 = v
+                        .conn()
+                        .query_row(
+                            "SELECT COUNT(*) FROM memory_anchors a JOIN memories m ON m.id = a.memory_id
+                             WHERE m.project_id = ?1 AND m.status = 'active'
+                               AND a.anchor_kind IN ('symbol_block', 'type_signature')
+                               AND a.end_line <= 0",
+                            [&p.project_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    legacy_zero_end_line_anchors += z0;
+                }
+            }
+        }
+
+        let mut verification_rejected_24h = 0i64;
+        let mut blind_edits_7d = 0i64;
+        let mut prefetched_edits_7d = 0i64;
+        let mut unregistered_telemetry_slugs: Vec<String> = Vec::new();
+        if let Ok(Some(tel)) = ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db()) {
+            verification_rejected_24h = tel
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM tool_metrics WHERE metric_type = 'verification_evidence_rejected' AND ts >= ?1",
+                    [now - 86_400],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            blind_edits_7d = tel
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM tool_metrics WHERE metric_type = 'zone3_blind_edit' AND ts >= ?1",
+                    [now - 7 * 86_400],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            prefetched_edits_7d = tel
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM tool_metrics WHERE metric_type = 'zone3_prefetched_edit' AND ts >= ?1",
+                    [now - 7 * 86_400],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if let Ok(mut stmt) = tel.conn().prepare(
+                "SELECT DISTINCT slug FROM tool_metrics WHERE slug != '' AND ts >= ?1 LIMIT 50",
+            ) {
+                if let Ok(rows) = stmt.query_map([now - 7 * 86_400], |r| r.get::<_, String>(0)) {
+                    for s in rows.flatten() {
+                        if !registered_slugs.contains(&s) {
+                            unregistered_telemetry_slugs.push(s);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut non_auto_backups: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(layout.backups_dir()) {
+            for ent in rd.flatten() {
+                if let Some(name) = ent.file_name().to_str() {
+                    if !name.starts_with("auto-") && !name.starts_with('.') {
+                        non_auto_backups.push(name.to_string());
+                    }
+                }
+            }
+        }
+        non_auto_backups.sort();
+
+        let z3_total = blind_edits_7d + prefetched_edits_7d;
+        let z3_blind_rate = if z3_total > 0 {
+            ((blind_edits_7d as f64 / z3_total as f64) * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
+
+        let mut op_warnings: Vec<String> = Vec::new();
+        if !bloated_wal_files.is_empty() {
+            op_warnings.push(format!(
+                "{} bloated -wal file(s) detected; run `ag-memory doctor --fix` to checkpoint",
+                bloated_wal_files.len()
+            ));
+        }
+        if verification_rejected_24h >= 3 {
+            op_warnings.push(format!(
+                "high Dreaming verification rejection count in last 24h ({verification_rejected_24h})"
+            ));
+        }
+        if z3_total >= 5 && z3_blind_rate > 0.75 {
+            op_warnings.push(format!(
+                "high Zone-3 blind edit rate over 7d ({:.1}%, {blind_edits_7d}/{z3_total})",
+                z3_blind_rate * 100.0
+            ));
+        }
+        if active_path_missing_count > 0 {
+            op_warnings.push(format!(
+                "{active_path_missing_count} active path_missing memor(ies) across project vaults"
+            ));
+        }
+        if legacy_zero_end_line_anchors > 0 {
+            op_warnings.push(format!(
+                "{legacy_zero_end_line_anchors} legacy symbol anchor(s) with end_line=0; run tier0_sweep to upgrade"
+            ));
+        }
+        if terminal_pending_cmds > 200 {
+            op_warnings.push(format!(
+                "{terminal_pending_cmds} terminal pending_cmds rows accumulated; run `ag-memory doctor --fix`"
+            ));
+        }
+        if !non_auto_backups.is_empty() {
+            op_warnings.push(format!(
+                "{} non-auto backup dir(s) in backups/ are never auto-evicted: {}",
+                non_auto_backups.len(),
+                non_auto_backups.join(", ")
+            ));
+        }
+        if !unregistered_telemetry_slugs.is_empty() {
+            op_warnings.push(format!(
+                "unregistered slugs in telemetry.db (7d): {}",
+                unregistered_telemetry_slugs.join(", ")
+            ));
+        }
+
+        checks.push(serde_json::json!({
+            "check": "operational_health",
+            "ok": bloated_wal_files.is_empty() && legacy_zero_end_line_anchors == 0,
+            "bloated_wal_files": bloated_wal_files,
+            "verification_evidence_rejected_24h": verification_rejected_24h,
+            "zone3_blind_edits_7d": blind_edits_7d,
+            "zone3_prefetched_edits_7d": prefetched_edits_7d,
+            "zone3_blind_edit_rate_7d": z3_blind_rate,
+            "active_path_missing_count": active_path_missing_count,
+            "legacy_zero_end_line_anchors": legacy_zero_end_line_anchors,
+            "terminal_pending_cmds": terminal_pending_cmds,
+            "non_auto_backups": non_auto_backups,
+            "unregistered_telemetry_slugs": unregistered_telemetry_slugs,
+            "warnings": op_warnings,
+        }));
+    }
 
     // 5. Bidirectional MANIFEST.sha256 + mcp_config.json check
     if let Some(pd) = pdir {

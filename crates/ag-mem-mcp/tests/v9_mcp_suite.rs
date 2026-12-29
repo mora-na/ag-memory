@@ -1355,3 +1355,160 @@ fn hardening_9_mcp_mutate_update_honors_top_level_expected_revision() {
     .unwrap();
     assert_eq!(ok["revision"], 2);
 }
+
+#[test]
+fn v12_arch_refactor_recall_calibration_module_scope_aliases_and_search_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let repo = dir.path().join("repo_recall_cal");
+    std::fs::create_dir_all(repo.join("crates/billing/src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"recall_cal\"\n").unwrap();
+    std::fs::write(repo.join("crates/billing/src/tax.rs"), "pub fn calc() {}\n").unwrap();
+    let root = repo.to_str().unwrap();
+
+    let ctx = McpContext::new(layout.clone(), vec![]);
+    let cancel = CancelToken::new();
+
+    // Seed global card + project card using ARRAY search_aliases (P2-3)
+    let g_rec = dispatch_tool(
+        &ctx,
+        "record",
+        &json!({
+            "scope": "global",
+            "kind": "convention",
+            "title": "Global tax formatting convention",
+            "summary": "General formatting notes about billing and tax display",
+            "why_context": "Host-wide convention",
+            "search_aliases": ["tax", "billing", "全局税率"]
+        }),
+        &cancel,
+    ).unwrap();
+    assert_eq!(g_rec["action"], "created");
+
+    let p_rec = dispatch_tool(
+        &ctx,
+        "record",
+        &json!({
+            "workspace_path": root,
+            "kind": "gotcha",
+            "title": "Billing tax rounding precision rule",
+            "summary": "Always compute tax rounding in cents inside billing module",
+            "why_context": "Prevents invoice mismatch",
+            "search_aliases": ["tax rounding", "billing", "税率精度"],
+            "paths": ["crates/billing/src/tax.rs"]
+        }),
+        &cancel,
+    ).unwrap();
+    let p_id = p_rec["memory_id"].as_str().unwrap().to_string();
+
+    // P2-3: mutate(update) accepts array append_aliases
+    let upd = dispatch_tool(
+        &ctx,
+        "mutate",
+        &json!({
+            "workspace_path": root,
+            "action": "update",
+            "memory_id": p_id,
+            "patch": { "append_aliases": ["cents", "分位精度"] }
+        }),
+        &cancel,
+    ).unwrap();
+    assert_eq!(upd["revision"], 2);
+
+    // P0-5② & P0-5④: module_scope with container prefix `'crates/billing'` matches normalized `'billing'`
+    // AND skips `__global__.db` so global memories NEVER leak into module-scoped search!
+    let mod_search = dispatch_tool(
+        &ctx,
+        "search",
+        &json!({
+            "workspace_path": root,
+            "module_scope": "crates/billing",
+            "query": "tax"
+        }),
+        &cancel,
+    ).unwrap();
+    let mod_hits = mod_search["hits"].as_array().unwrap();
+    assert_eq!(mod_hits.len(), 1);
+    assert_eq!(mod_hits[0]["id"], p_id);
+    assert!(mod_hits.iter().all(|h| h["scope"] == "project"), "module_scope search must not leak global hits");
+
+    // P0-5①: Mixed project+global search ranks project hit Top-1 (calibrated global prior)
+    let mix_search = dispatch_tool(
+        &ctx,
+        "search",
+        &json!({
+            "workspace_path": root,
+            "query": "tax billing",
+            "include_global": true
+        }),
+        &cancel,
+    ).unwrap();
+    let mix_hits = mix_search["hits"].as_array().unwrap();
+    assert_eq!(mix_hits[0]["id"], p_id, "project hit must win Top-1 over small-vault global hit");
+
+    // P0-6: High-confidence search records coalesced hit credit (hit_count -> 1 after flush)
+    assert!(ctx.hit_buffer.flush_all() >= 1);
+    let rt = RuntimeStore::open_ro(&layout.runtime_db()).unwrap().unwrap();
+    let proj = rt.list_projects().unwrap().into_iter().next().unwrap();
+    let pv = VaultStore::open_ro(&layout.vaults_dir().join(&proj.vault_file)).unwrap().unwrap();
+    assert_eq!(pv.get_memory(&p_id).unwrap().unwrap().state.hit_count, 1);
+
+    // P2-3: tool_definitions schema advertises string-or-array `oneOf` on search_aliases & append_aliases
+    let defs = tool_definitions();
+    let record_tool = defs.as_array().unwrap().iter().find(|t| t["name"] == "record").unwrap();
+    assert!(
+        record_tool["inputSchema"]["properties"]["search_aliases"]["oneOf"].is_array(),
+        "record.search_aliases schema must advertise oneOf string|array"
+    );
+
+    // P1-4: End-to-end `__global__` Dreaming round-trip via MCP prepare_dream + lease-only commit_dream!
+    let gv = VaultStore::open_rw(&layout.global_vault_db()).unwrap();
+    let g_id = g_rec["memory_id"].as_str().unwrap().to_string();
+    let now = now_ts();
+    let old_ts = now - 60 * 86_400;
+    gv.conn()
+        .execute(
+            "UPDATE memory_state SET drift_status='unverified_ttl', drifted_since=?1 WHERE memory_id=?2",
+            rusqlite::params![old_ts, g_id],
+        )
+        .unwrap();
+    let rt_rw = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let mut gst = rt_rw.get_gc_state(ag_mem_types::GLOBAL_PROJECT_ID).unwrap();
+    gst.dispatch_state = "dispatched".to_string();
+    gst.dispatch_run_id = "G-global-e2e".to_string();
+    gst.dispatched_at = now;
+    gst.dispatch_reason = "periodic_audit".to_string();
+    rt_rw.save_gc_state(&gst).unwrap();
+
+    let g_prep = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({
+            "action": "prepare_dream",
+            "project_id": ag_mem_types::GLOBAL_PROJECT_ID,
+            "dispatch_run_id": "G-global-e2e"
+        }),
+        &cancel,
+    )
+    .unwrap();
+    let g_lid = g_prep["lease_id"].as_str().expect("global prepare_dream must issue lease").to_string();
+    // Lease-only commit_dream (no project_id/workspace_path) MUST locate `__global__.db` via find_vault_for_lease!
+    let g_commit = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({
+            "action": "commit_dream",
+            "lease_id": g_lid,
+            "verifications": [{ "memory_id": g_id, "expected_revision": 1, "reason": "global ttl verified" }],
+            "final_batch": true
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(g_commit["verified_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(g_commit["settle_outcome"], "settled_idle");
+    let gst_after = rt_rw.get_gc_state(ag_mem_types::GLOBAL_PROJECT_ID).unwrap();
+    assert_eq!(gst_after.dispatch_state, "idle");
+    assert!(gst_after.last_audit_at > 0, "global periodic audit must update last_audit_at");
+}

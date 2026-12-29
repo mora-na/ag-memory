@@ -33,6 +33,20 @@ fn resolved_pid_slug_from_proj(proj: Option<&ag_mem_types::ProjectRecord>) -> (S
     }
 }
 
+fn json_aliases_string(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => String::new(),
+    }
+}
+
 pub(super) fn tool_record(
     ctx: &McpContext,
     args: &Value,
@@ -96,11 +110,7 @@ pub(super) fn tool_record(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        search_aliases: args
-            .get("search_aliases")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        search_aliases: json_aliases_string(args.get("search_aliases")),
         paths: json_str_vec(args.get("paths")),
         symbols: json_str_vec(args.get("symbols")),
         tags: json_str_vec(args.get("tags")),
@@ -550,7 +560,7 @@ pub(super) fn tool_gc_ops(
             let max_lines = args
                 .get("max_lines")
                 .and_then(Value::as_u64)
-                .unwrap_or(40) as usize;
+                .unwrap_or(80) as usize;
             let (vp, proj_opt) = find_vault_for_lease(ctx, ws, pid_arg, lid)?;
             (meta.project_id, meta.slug) = resolved_pid_slug_from_proj(proj_opt.as_ref());
             meta.lease_id = Some(lid.to_string());

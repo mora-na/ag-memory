@@ -1277,3 +1277,242 @@ fn subagent_edits_skip_zone3_metric_and_get_fallbacks_track_prefetch() {
         );
     }
 }
+
+#[test]
+fn v12_arch_refactor_subagent_index_nudge_dedup_lowercase_args_and_why_guard() {
+    let _env = RootSessionEnvGuard::acquire();
+    let (dir, layout, repo, root) = setup_qualified_repo();
+    let cfg = Config::default();
+    let ctx = resolve_workspace(&root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    rt.upsert_project(&ctx, now_ts()).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&ctx.vault_file)).unwrap();
+
+    // Seed 13 memories (>12 so Zone-3 overflow triggers) including a gotcha in `pay-core`
+    std::fs::create_dir_all(repo.join("src/pay-core")).unwrap();
+    std::fs::write(repo.join("src/pay-core/Settle.rs"), "pub fn settle() {}\n").unwrap();
+    op_record(
+        &pv, &ctx.project_id, &root, "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "Pay core rounding gotcha".into(),
+            summary: "Always round half-even in settle".into(),
+            why_context: "Prevents penny drift".into(),
+            search_aliases: "pay-core rounding settle".into(),
+            paths: vec!["src/pay-core/Settle.rs".into()],
+            importance: 3,
+            ..RecordRequest::default()
+        },
+        &cfg,
+    ).unwrap();
+    for i in 0..13 {
+        op_record(
+            &pv, &ctx.project_id, &root, "main",
+            &RecordRequest {
+                scope: Scope::Project,
+                kind: MemoryKind::Convention,
+                title: format!("Hot rule {i}"),
+                summary: format!("Rule detail {i}"),
+                why_context: format!("Reason {i}"),
+                search_aliases: format!("hot rule {i}"),
+                paths: vec![format!("src/mod-{}/F{i}.rs", i % 5)],
+                importance: 5,
+                ..RecordRequest::default()
+            },
+            &cfg,
+        ).unwrap();
+    }
+
+    // P0-6: Non-GC subagent receives read-only `<ag-memory-index>` on SessionStart (zero session_seen writes!)
+    let sub_ss = handle_session_start(
+        &HookPayload {
+            conversation_id: Some("sub-coding-1".into()),
+            parent_conversation_id: Some("parent-1".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    assert_eq!(sub_ss.outcome, "subagent_index_injected");
+    assert!(serde_json::to_string(&sub_ss.output).unwrap().contains("<ag-memory-index"));
+    assert!(rt.get_session_seen(&conv_hash("sub-coding-1")).unwrap().is_none());
+
+    // P0-6: Root session first blind edit emits `<ag-memory-nudge>` AND deduplicates repeat blind edits!
+    let tp = dir.path().join("t-nudge.jsonl");
+    write_user_transcript(&tp, &[serde_json::json!({"source":"USER","type":"USER_INPUT","content":"Refactor pay-core settlement precision"})]);
+    handle_session_start(
+        &HookPayload {
+            conversation_id: Some("root-nudge".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    let e1 = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("root-nudge".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            tool_call: Some(HookToolCall {
+                name: "edit_file".into(),
+                args: serde_json::json!({ "Path": repo.join("src/pay-core/Settle.rs").to_string_lossy() }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    assert!(serde_json::to_string(&e1.output).unwrap().contains("<ag-memory-nudge"), "first blind edit must emit nudge");
+    // Second edit to same module in same session -> deduplicated (no second nudge, still 1 metric!)
+    let e2 = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("root-nudge".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            tool_call: Some(HookToolCall {
+                name: "edit_file".into(),
+                args: serde_json::json!({ "Path": repo.join("src/pay-core/Other.rs").to_string_lossy() }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    assert!(!serde_json::to_string(&e2.output).unwrap().contains("<ag-memory-nudge"));
+    let tel = ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db()).unwrap().unwrap();
+    let blind_cnt: i64 = tel.conn().query_row(
+        "SELECT COUNT(*) FROM tool_metrics WHERE metric_type = 'zone3_blind_edit'",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(blind_cnt, 1, "repeat blind edits in same (conv_hash, module_scope) must be deduplicated");
+
+    // P2-4: Lowercase `"arguments"` in call_mcp_tool tracks prefetch
+    let pref = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("root-lower".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            tool_call: Some(HookToolCall {
+                name: "call_mcp_tool".into(),
+                args: serde_json::json!({
+                    "server_name": "ag-memory_store",
+                    "tool_name": "search",
+                    "arguments": { "workspace_path": root, "module_scope": "src/pay-core" }
+                }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    assert_eq!(pref.outcome, "mcp_prefetch_tracked");
+    let qp = rt.get_session_project(&conv_hash("root-lower"), &ctx.project_id).unwrap().unwrap().queried_paths;
+    assert!(qp.iter().any(|k| k == "mod:pay-core"), "normalized module key must be recorded: {qp:?}");
+
+    // P1-7: Closing phrase MUST NOT overwrite substantive user_why
+    handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some("root-why".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            invocation_num: Some(0),
+            last_user_input: Some("Refactor pay-core settlement rounding logic".into()),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some("root-why".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            invocation_num: Some(0),
+            last_user_input: Some("好的继续吧，帮我提交一下".into()),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    let seen = rt.get_session_seen(&conv_hash("root-why")).unwrap().unwrap();
+    assert!(seen.user_why.contains("pay-core"), "closing phrase must not overwrite technical user_why: {}", seen.user_why);
+    assert_eq!(seen.isolation_state, "root", "P1-9 backfill must set isolation_state='root'");
+
+    // P0-6: MCP search WITHOUT module_scope in request args still marks module prefetched
+    // when tool_response contains hits from that module_scope!
+    let tp2 = dir.path().join("t-resp-pref.jsonl");
+    write_user_transcript(&tp2, &[serde_json::json!({"source":"USER","type":"USER_INPUT","content":"Check settlement rounding"})]);
+    handle_session_start(
+        &HookPayload {
+            conversation_id: Some("root-resp-pref".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(tp2.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    let resp_pref = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("root-resp-pref".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            tool_call: Some(HookToolCall {
+                name: "call_mcp_tool".into(),
+                args: serde_json::json!({
+                    "ServerName": "ag-memory_store",
+                    "ToolName": "search",
+                    "Arguments": { "workspace_path": root, "query": "审批流超时" }
+                }),
+            }),
+            tool_response: Some(serde_json::json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::json!({
+                        "hits": [{
+                            "id": "M-hit-1",
+                            "scope": "project",
+                            "module_scope": "pay-core",
+                            "paths": ["src/pay-core/Settle.rs"]
+                        }]
+                    }).to_string()
+                }]
+            })),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    assert_eq!(resp_pref.outcome, "mcp_prefetch_tracked");
+    let edit_after_resp = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("root-resp-pref".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            tool_call: Some(HookToolCall {
+                name: "edit_file".into(),
+                args: serde_json::json!({ "Path": repo.join("src/pay-core/Settle.rs").to_string_lossy() }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    ).unwrap();
+    assert!(
+        !serde_json::to_string(&edit_after_resp.output).unwrap().contains("<ag-memory-nudge"),
+        "prefetched module via search response must not emit blind-edit nudge"
+    );
+    let tel2 = ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db()).unwrap().unwrap();
+    let pref_cnt: i64 = tel2.conn().query_row(
+        "SELECT COUNT(*) FROM tool_metrics WHERE metric_type = 'zone3_prefetched_edit' AND conv_hash = ?1",
+        [conv_hash("root-resp-pref")],
+        |r| r.get(0),
+    ).unwrap();
+    let blind_cnt2: i64 = tel2.conn().query_row(
+        "SELECT COUNT(*) FROM tool_metrics WHERE metric_type = 'zone3_blind_edit' AND conv_hash = ?1",
+        [conv_hash("root-resp-pref")],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(pref_cnt, 1);
+    assert_eq!(blind_cnt2, 0);
+}

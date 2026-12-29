@@ -22,6 +22,7 @@ use std::path::PathBuf;
 pub struct DispatchTelemetryMeta {
     pub project_id: String,
     pub slug: String,
+    pub conv_hash: String,
     pub hit_count: usize,
     pub trace_id: Option<String>,
     pub outcome: String,
@@ -247,6 +248,22 @@ pub(super) fn find_vault_for_lease(
                 if exists.is_some() {
                     return Ok((vp, Some(p)));
                 }
+            }
+        }
+    }
+    let gvp = ctx.layout.global_vault_db();
+    if gvp.exists() {
+        if let Some(gv) = VaultStore::open_ro(&gvp)? {
+            let exists: Option<String> = gv
+                .conn()
+                .query_row(
+                    "SELECT lease_id FROM gc_leases WHERE lease_id = ?1",
+                    [lease_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if exists.is_some() {
+                return Ok((gvp, None));
             }
         }
     }
@@ -508,12 +525,29 @@ pub fn dispatch_tool_with_meta(
 ) -> DispatchOutcome {
     // Populate correlation metadata at entry BEFORE policy/config guards so EVERY error
     // preserves `sub_action`, `project_id`, `lease_id`, `dispatch_run_id`, and `final_batch`.
+    let raw_conv_id = args
+        .get("conversation_id")
+        .or_else(|| args.pointer("/_meta/conversationId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("AG_MEMORY_CONV_ID")
+                .or_else(|_| std::env::var("CONVERSATION_ID"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let conv_h = raw_conv_id
+        .as_deref()
+        .map(ag_mem_types::conv_hash)
+        .unwrap_or_default();
     let mut meta = DispatchTelemetryMeta {
         project_id: args
             .get("project_id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        conv_hash: conv_h,
         outcome: "ok".to_string(),
         sub_action: args
             .get("action")

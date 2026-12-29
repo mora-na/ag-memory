@@ -25,7 +25,7 @@ pub use code_anchor::{
     build_memory_anchors, build_memory_anchors_cached, coarse_class_anchor_warnings,
     extract_type_signature, token_fingerprint, verify_memory_anchors, verify_memory_anchors_cached,
     AnchorExtract, AnchorScanCache, AnchorVerifyReport, BuiltAnchors, Lang, ModifiedAnchorInfo,
-    MAX_ANCHOR_FILE_BYTES,
+    COMPACT_SKELETON_MAX_BYTES, MAX_ANCHOR_FILE_BYTES,
 };
 pub use config_store::ConfigStore;
 pub use fs_sec::{

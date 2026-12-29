@@ -54,15 +54,18 @@ pub struct ScoredCandidate {
     pub useful_count: i64,
 }
 
-/// Continuous Laplace-smoothed IDF over `N in [3, 15]`.
+/// Continuous Laplace-smoothed IDF over `N in [3, 40]`, preventing small vaults
+/// (e.g. `__global__` with `N=14`) from receiving an artificial IDF inflation over larger vaults.
 pub fn smoothed_idf(n_docs: i64, df: i64, kind: QueryTokenKind) -> f64 {
     if kind == QueryTokenKind::SoftGeneric || df <= 0 || n_docs <= 3 {
         return 1.0;
     }
     let n = n_docs as f64;
     let s = ((n - 3.0) / 12.0).clamp(0.0, 1.0);
-    let num = ((n + 3.0) / (df as f64 + 1.5)).ln();
-    let den = ((n + 3.0) / 2.5).ln();
+    // Anchor numerator/denominator smoothing so small-N vaults do not get higher IDF than large-N vaults
+    let eff_n = n.max(25.0);
+    let num = ((eff_n + 3.0) / (df as f64 + 1.5)).ln();
+    let den = ((eff_n + 3.0) / 2.5).ln();
     if den <= 0.0 {
         return 1.0;
     }
@@ -70,15 +73,17 @@ pub fn smoothed_idf(n_docs: i64, df: i64, kind: QueryTokenKind) -> f64 {
     (1.0 - s * (1.0 - raw)).clamp(0.30, 1.0)
 }
 
-/// Continuous vault-size-adaptive BM25 scale (`N in [5, 50]`).
+/// Calibrated vault-size-adaptive BM25 scale (`N in [5, 50]`).
+/// Uses a conservative small-vault denominator (`+ 5.5`, capped at `0.72`) so small vaults
+/// like `__global__` (`N=14`) never get an artificial `+0.05~+0.08` score boost over mature project vaults.
 pub fn effective_bm25(n_docs: i64, bm25_raw: f64, domain_weight: f64) -> f64 {
     let n = n_docs.max(1) as f64;
     let idf_max = ((n + 0.5) / 1.5).ln().max(0.5);
-    let k_bm25 = (1.8 * idf_max).clamp(3.0, 10.0);
+    let k_bm25 = (1.6 * idf_max).clamp(3.0, 8.5);
     let alpha = ((n - 5.0) / 45.0).clamp(0.0, 1.0);
     let mag = (-bm25_raw).max(0.0);
     let bm25_large = mag / (mag + k_bm25);
-    let bm25_small = domain_weight / (domain_weight + 2.2);
+    let bm25_small = (domain_weight / (domain_weight + 5.5)).min(0.72);
     alpha * bm25_large + (1.0 - alpha) * bm25_small
 }
 

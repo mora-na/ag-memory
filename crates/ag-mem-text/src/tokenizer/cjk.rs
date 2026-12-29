@@ -226,22 +226,33 @@ pub(crate) fn segment_cjk_run(
 }
 
 fn emit_unmatched_segment(seg: &[char], out: &mut Vec<String>) {
-    match seg.len() {
+    // Trim leading/trailing solo stop characters (e.g. 是/有/在/中/上/下/里/用/按) so
+    // unmatched OOV runs do not emit spurious function-word bigrams that dilute coverage.
+    let mut start = 0usize;
+    let mut end = seg.len();
+    while start < end && is_cjk_solo_stop(seg[start]) && !is_core_cjk_noun(seg[start]) {
+        start += 1;
+    }
+    while end > start && is_cjk_solo_stop(seg[end - 1]) && !is_core_cjk_noun(seg[end - 1]) {
+        end -= 1;
+    }
+    let trimmed = &seg[start..end];
+    match trimmed.len() {
         0 => {}
         1 => {
-            let ch = seg[0];
+            let ch = trimmed[0];
             if is_core_cjk_noun(ch) || !is_cjk_solo_stop(ch) {
                 out.push(format!("u_{ch}"));
             }
         }
         2 => {
-            let w: String = seg.iter().collect();
+            let w: String = trimmed.iter().collect();
             if !ZH_STOP_WORDS.contains(w.as_str()) {
                 out.push(w);
             }
         }
         _ => {
-            for win in seg.windows(2) {
+            for win in trimmed.windows(2) {
                 let bg: String = win.iter().collect();
                 if !ZH_STOP_WORDS.contains(bg.as_str()) {
                     out.push(bg);

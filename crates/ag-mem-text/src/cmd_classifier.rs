@@ -423,13 +423,60 @@ fn higher_priority(cur: Option<&'static str>, next: &'static str) -> &'static st
     }
 }
 
-/// Split shell command on unquoted `&&`, `||`, `;`, `|`, and `\n`.
+/// Extract a heredoc delimiter after `<<` (ignoring `<<<` here-strings).
+fn parse_heredoc_delim(chars: &[char], idx: usize) -> Option<(String, usize)> {
+    // chars[idx] == '<' && chars[idx+1] == '<'
+    if chars.get(idx + 2) == Some(&'<') {
+        return None;
+    }
+    let mut j = idx + 2;
+    if chars.get(j) == Some(&'-') {
+        j += 1;
+    }
+    while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+        j += 1;
+    }
+    let quote = match chars.get(j) {
+        Some('\'') => {
+            j += 1;
+            Some('\'')
+        }
+        Some('"') => {
+            j += 1;
+            Some('"')
+        }
+        Some('\\') => {
+            j += 1;
+            None
+        }
+        _ => None,
+    };
+    let start = j;
+    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '-') {
+        j += 1;
+    }
+    if j == start {
+        return None;
+    }
+    let delim: String = chars[start..j].iter().collect();
+    if let Some(q) = quote {
+        if chars.get(j) == Some(&q) {
+            j += 1;
+        }
+    }
+    Some((delim, j))
+}
+
+/// Split shell command on unquoted `&&`, `||`, `;`, `|`, and `\n`,
+/// skipping heredoc bodies (`<< 'EOF' ... EOF`) so inline script content is never
+/// misinterpreted as shell commands or output redirections.
 fn split_shell_segments(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut pending_heredocs: Vec<String> = Vec::new();
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
 
@@ -460,7 +507,44 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
             continue;
         }
         if !in_single && !in_double {
-            if ch == ';' || ch == '\n' {
+            if ch == '<' && chars.get(i + 1) == Some(&'<') {
+                if let Some((delim, next_i)) = parse_heredoc_delim(&chars, i) {
+                    pending_heredocs.push(delim);
+                    for &hc in &chars[i..next_i] {
+                        cur.push(hc);
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+            if ch == '\n' {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+                i += 1;
+                // Consume all pending heredoc bodies line-by-line
+                if !pending_heredocs.is_empty() {
+                    let delims = std::mem::take(&mut pending_heredocs);
+                    for delim in delims {
+                        while i < chars.len() {
+                            let line_start = i;
+                            while i < chars.len() && chars[i] != '\n' {
+                                i += 1;
+                            }
+                            let line: String = chars[line_start..i].iter().collect();
+                            if i < chars.len() && chars[i] == '\n' {
+                                i += 1;
+                            }
+                            if line.trim() == delim {
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if ch == ';' {
                 if !cur.trim().is_empty() {
                     out.push(cur.trim().to_string());
                 }
@@ -498,7 +582,8 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
     out
 }
 
-/// Detect unquoted output redirection (`>`, `>>`, `1>`, `&>`) while ignoring `2>/dev/null` and `2>&1`.
+/// Detect unquoted output redirection (`>`, `>>`, `1>`, `&>`) while ignoring `2>/dev/null`,
+/// `2>&1`, and non-redirect operators (`=>`, `->`, `>=`, `<>`).
 fn segment_has_output_redirect(seg: &str) -> bool {
     let chars: Vec<char> = seg.chars().collect();
     let mut in_single = false;
@@ -528,6 +613,13 @@ fn segment_has_output_redirect(seg: &str) -> bool {
             continue;
         }
         if !in_single && !in_double && ch == '>' {
+            let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+            let next = chars.get(i + 1).copied();
+            // Ignore fat arrow `=>`, thin arrow `->`, comparison `>=`, diamond `<>`
+            if matches!(prev, Some('=' | '-' | '<')) || next == Some('=') {
+                i += 1;
+                continue;
+            }
             let rest: String = chars[i..].iter().collect();
             let rest_trimmed = rest.trim_start_matches('>').trim_start();
             if rest_trimmed.starts_with("/dev/null")
@@ -1150,10 +1242,22 @@ fn classify_single(
                 .any(|a| a.contains("pytest") || a.contains("unittest"))
             {
                 Some("test")
-            } else if has_redir || args.len() > 1 {
-                Some("script")
+            } else if has_redir {
+                Some("file_op")
             } else {
-                None
+                // Skip pure heredoc inline inspection scripts (`python3 - <<'PY' ... PY`, `node - <<'JS'`)
+                // while keeping explicit `python3 -c '...'` / `python3 script.py` classified as `script`.
+                let first_arg = args.get(1).map(String::as_str).unwrap_or("");
+                let is_heredoc_stdin = first_arg == "-"
+                    || args.iter().skip(1).any(|a| a.starts_with("<<"));
+                if is_heredoc_stdin && matches!(prog, "python" | "python3" | "node" | "ruby" | "perl")
+                {
+                    None
+                } else if args.len() > 1 {
+                    Some("script")
+                } else {
+                    None
+                }
             }
         }
         "mkdir" | "touch" | "cp" | "mv" | "chmod" | "chown" | "ln" | "safe-trash"

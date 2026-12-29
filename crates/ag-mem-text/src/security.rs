@@ -179,7 +179,7 @@ const TIER1_RULES: &[RuleSpec] = &[
     },
     RuleSpec {
         name: "generic_password_kv",
-        pattern: r"(?i)\b(?:password|passwd|db_pass|db_password|root_password)\s*[:=]\s*['\x22]?[^\s'\x22,;]{8,128}",
+        pattern: r"(?i)\b(?:password|passwd|db_pass|db_password|root_password)\s*[:=]\s*['\x22]?[^\s'\x22,;\x60，。；、：（）【】「」《》！？“”’]{8,128}",
     },
     RuleSpec {
         name: "generic_secret_kv",
@@ -426,6 +426,7 @@ fn is_code_expression_value(matched: &str) -> bool {
     if val.is_empty() {
         return true;
     }
+    let val_unwrapped = val.trim_end_matches([')', ']', '}']);
     // Function calls, env lookups, template vars, or Rust/TS path expressions
     val.starts_with("env::")
         || val.starts_with("std::env")
@@ -433,11 +434,140 @@ fn is_code_expression_value(matched: &str) -> bool {
         || val.starts_with("os.environ")
         || val.starts_with("System.getenv")
         || (val.starts_with("${") && val.ends_with('}'))
+        || (val.starts_with("{{") && val.ends_with("}}"))
+        || (val.starts_with('<') && val.ends_with('>'))
         || (val.contains('(') && val.ends_with(')'))
         || matches!(
-            val.to_ascii_lowercase().as_str(),
-            "string" | "str" | "option" | "boolean" | "number" | "null" | "none" | "undefined"
+            val_unwrapped.to_ascii_lowercase().as_str(),
+            "string"
+                | "str"
+                | "option"
+                | "boolean"
+                | "number"
+                | "null"
+                | "none"
+                | "nil"
+                | "undefined"
+                | "true"
+                | "false"
+                | "enabled"
+                | "disabled"
+                | "required"
+                | "optional"
+                | "plaintext"
+                | "encrypted"
+                | "masked"
+                | "unchanged"
         )
+}
+
+fn is_cjk_doc_prose_value(matched: &str) -> bool {
+    let Some((_, raw_val)) = matched.split_once(['=', ':']) else {
+        return false;
+    };
+    let val = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
+    if !val.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        return false;
+    }
+    const PROSE_CUES: &[&str] = &[
+        "用于", "用来", "表示", "说明", "字段", "配置", "参数", "校验", "不允许", "禁止",
+        "不可", "不能", "需要", "必须", "默认", "为空", "如果", "支持", "包含", "对应",
+        "的", "与", "或", "及", "时", "中",
+    ];
+    PROSE_CUES.iter().any(|cue| val.contains(cue))
+}
+
+fn is_policy_flag_compound_prefix(full_text: &str, match_start: usize) -> bool {
+    if match_start == 0 {
+        return false;
+    }
+    let bytes = full_text.as_bytes();
+    if !matches!(bytes[match_start - 1], b'-' | b'_') {
+        return false;
+    }
+    let mut start = match_start - 1;
+    while start > 0 && matches!(bytes[start - 1], b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_')
+    {
+        start -= 1;
+    }
+    let prefix = &full_text[start..match_start - 1];
+    if prefix.is_empty() {
+        return false;
+    }
+    const POLICY_SEGMENTS: &[&str] = &[
+        "allow",
+        "enable",
+        "enabled",
+        "disable",
+        "disabled",
+        "require",
+        "required",
+        "enforce",
+        "check",
+        "validate",
+        "plaintext",
+        "plain",
+        "use",
+        "has",
+        "is",
+        "no",
+        "min",
+        "max",
+        "show",
+        "hide",
+        "mask",
+        "redact",
+        "reset",
+        "change",
+        "forgot",
+        "confirm",
+        "skip",
+        "policy",
+        "strength",
+        "complexity",
+        "length",
+        "len",
+        "expire",
+        "expiry",
+        "ttl",
+        "history",
+        "retry",
+        "format",
+        "mode",
+        "strategy",
+        "encoder",
+        "hash",
+        "salt",
+        "field",
+        "param",
+        "column",
+        "label",
+        "prompt",
+        "hint",
+    ];
+    prefix
+        .split(['-', '_'])
+        .filter(|s| !s.is_empty())
+        .any(|seg| {
+            let low = seg.to_ascii_lowercase();
+            POLICY_SEGMENTS.contains(&low.as_str())
+        })
+}
+
+fn is_benign_generic_kv_match(full_text: &str, m: regex::Match<'_>, rule_name: &str) -> bool {
+    if !rule_name.starts_with("generic_") {
+        return false;
+    }
+    // Only exempt hyphen/underscore compound identifiers that are policy/boolean/feature flags
+    // (e.g. `allow-plaintext-password=...`), NEVER real credential keys like `redis-password=...`
+    // or `mysql-password=...` or `admin-password=...`.
+    if is_policy_flag_compound_prefix(full_text, m.start()) {
+        return true;
+    }
+    if rule_name == "generic_password_kv" && is_cjk_doc_prose_value(m.as_str()) {
+        return true;
+    }
+    is_placeholder(m.as_str())
 }
 
 fn is_placeholder(tok: &str) -> bool {
@@ -848,7 +978,7 @@ pub fn detect_secrets(text: &str) -> Vec<SecretFinding> {
         let mut matched_len = 0usize;
         let mut has_real = false;
         for m in tier1_regex(idx).find_iter(text) {
-            if name.starts_with("generic_") && is_placeholder(m.as_str()) {
+            if is_benign_generic_kv_match(text, m, name) {
                 continue;
             }
             has_real = true;
@@ -907,16 +1037,17 @@ pub fn redact_secrets(text: &str, max_len: usize) -> (String, bool) {
         for idx in indices {
             let name = TIER1_RULES[idx].name;
             let re = tier1_regex(idx);
-            let replaced = re.replace_all(&out, |caps: &regex::Captures<'_>| {
-                let s = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                if name.starts_with("generic_") && is_placeholder(s) {
-                    s.to_string()
-                } else {
-                    redacted = true;
-                    "[REDACTED_SECRET]".to_string()
+            let spans: Vec<(usize, usize)> = re
+                .find_iter(&out)
+                .filter(|m| !is_benign_generic_kv_match(&out, *m, name))
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            if !spans.is_empty() {
+                redacted = true;
+                for (s, e) in spans.into_iter().rev() {
+                    out.replace_range(s..e, "[REDACTED_SECRET]");
                 }
-            });
-            out = replaced.into_owned();
+            }
         }
     }
 

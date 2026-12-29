@@ -4,7 +4,8 @@ use crate::scoring::{
 use ag_mem_store::VaultStore;
 use ag_mem_text::{
     char_trigrams, expand_concepts_by_slot, fnv1a_64, fts_oov_pair_expr, is_cjk,
-    tokenize_query, tokenize_query_slots, QueryTokenKind, SynonymsStore,
+    normalize_module_scope_query, tokenize_query, tokenize_query_slots, QueryTokenKind,
+    SynonymsStore,
 };
 use ag_mem_types::{
     path_matches_prefix, AppResult, Config, DriftStatus, MemoryKind, MemoryStatus, Scope,
@@ -125,7 +126,7 @@ pub fn search_vault_with_diagnostics(
 ) -> AppResult<SearchOutput> {
     let limit = opts.limit.clamp(1, 50);
     if opts.query.trim().is_empty() {
-        let mut hits = browse_vault_without_query(vault, project_id, opts, limit)?;
+        let mut hits = browse_vault_without_query(vault, project_id, opts, limit, now)?;
         if opts.include_cold {
             let mut cold = search_cold_archived_like(vault, project_id, &[], opts, 5)?;
             hits.append(&mut cold);
@@ -403,8 +404,14 @@ fn query_fts_candidates(
     opts: &SearchOptions,
     cap: usize,
 ) -> AppResult<Vec<CandidateRow>> {
+    let norm_ms = opts
+        .module_scope
+        .as_deref()
+        .map(normalize_module_scope_query)
+        .filter(|s| !s.is_empty());
+
     let mut sql = String::from(
-        "SELECT
+        "SELECT DISTINCT
             m.id, m.project_id, m.scope, m.scope_branch, m.module_scope, m.revision,
             m.kind, m.status, m.pinned,
             m.title, m.summary, m.paths_json, m.symbols_json, m.importance, m.updated_at,
@@ -419,11 +426,7 @@ fn query_fts_candidates(
     let mut bind_vals: Vec<rusqlite::types::Value> =
         vec![match_expr.to_string().into(), project_id.to_string().into()];
 
-    if opts
-        .module_scope
-        .as_deref()
-        .is_some_and(|ms| !ms.trim().is_empty())
-    {
+    if norm_ms.is_some() {
         sql.push_str(" JOIN memory_scopes ms ON ms.memory_id = m.id");
     }
 
@@ -433,14 +436,14 @@ fn query_fts_candidates(
            AND m.status = 'active'",
     );
 
-    if let Some(ms) = opts
-        .module_scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        sql.push_str(&format!(" AND ms.module_scope = ?{}", bind_vals.len() + 1));
-        bind_vals.push(ms.trim_end_matches('/').to_string().into());
+    if let Some(ms) = norm_ms {
+        let p_eq = bind_vals.len() + 1;
+        let p_like = bind_vals.len() + 2;
+        sql.push_str(&format!(
+            " AND (ms.module_scope = ?{p_eq} OR ms.module_scope LIKE ?{p_like})"
+        ));
+        bind_vals.push(ms.clone().into());
+        bind_vals.push(format!("{ms}/%").into());
     }
 
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {
@@ -495,7 +498,8 @@ fn query_fts_candidates(
     Ok(out)
 }
 
-/// Optional scan of up to 5 `cold_archived` entries when `include_cold = true`.
+/// Optional scan of up to 5 `cold_archived` entries when `include_cold = true`,
+/// honoring ALL `SearchOptions` filters (`module_scope`, `kinds`, `since_ts`, `before_ts`, `scope_branch`, `paths`).
 fn search_cold_archived_like(
     vault: &VaultStore,
     project_id: &str,
@@ -503,16 +507,65 @@ fn search_cold_archived_like(
     opts: &SearchOptions,
     cap: usize,
 ) -> AppResult<Vec<SearchHit>> {
+    let norm_ms = opts
+        .module_scope
+        .as_deref()
+        .map(normalize_module_scope_query)
+        .filter(|s| !s.is_empty());
+
     let mut sql = String::from(
-        "SELECT
+        "SELECT DISTINCT
             m.id, m.project_id, m.scope, m.scope_branch, m.module_scope, m.revision,
             m.kind, m.status, m.pinned, m.title, m.summary, m.paths_json, m.symbols_json,
             m.importance, m.updated_at, s.drift_status
          FROM memories m
-         JOIN memory_state s ON s.memory_id = m.id
-         WHERE m.project_id = ?1 AND m.status = 'cold_archived'",
+         JOIN memory_state s ON s.memory_id = m.id",
     );
+    if norm_ms.is_some() {
+        sql.push_str(" JOIN memory_scopes ms ON ms.memory_id = m.id");
+    }
+    sql.push_str(" WHERE m.project_id = ?1 AND m.status = 'cold_archived'");
+
     let mut binds: Vec<rusqlite::types::Value> = vec![project_id.to_string().into()];
+    if let Some(ms) = norm_ms {
+        let p_eq = binds.len() + 1;
+        let p_like = binds.len() + 2;
+        sql.push_str(&format!(
+            " AND (ms.module_scope = ?{p_eq} OR ms.module_scope LIKE ?{p_like})"
+        ));
+        binds.push(ms.clone().into());
+        binds.push(format!("{ms}/%").into());
+    }
+    if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {
+        let def_br = if opts.default_branch.trim().is_empty() {
+            "main"
+        } else {
+            opts.default_branch.trim()
+        };
+        sql.push_str(&format!(
+            " AND (m.scope_branch = '*' OR m.scope_branch = ?{} OR (m.pinned = 1 AND m.scope_branch = ?{}))",
+            binds.len() + 1,
+            binds.len() + 2
+        ));
+        binds.push(opts.current_branch.clone().into());
+        binds.push(def_br.to_string().into());
+    }
+    if let Some(since) = opts.since_ts {
+        sql.push_str(&format!(" AND m.updated_at >= ?{}", binds.len() + 1));
+        binds.push(since.into());
+    }
+    if let Some(before) = opts.before_ts {
+        sql.push_str(&format!(" AND m.updated_at <= ?{}", binds.len() + 1));
+        binds.push(before.into());
+    }
+    if !opts.kinds.is_empty() {
+        let mut ph = Vec::new();
+        for k in &opts.kinds {
+            ph.push(format!("?{}", binds.len() + 1));
+            binds.push(k.as_str().to_string().into());
+        }
+        sql.push_str(&format!(" AND m.kind IN ({})", ph.join(",")));
+    }
     if !tokens.is_empty() {
         let mut ors = Vec::new();
         for tok in tokens.iter().take(6) {
@@ -525,8 +578,13 @@ fn search_cold_archived_like(
         }
         sql.push_str(&format!(" AND ({})", ors.join(" OR ")));
     }
+    let sql_limit = if opts.paths.is_empty() {
+        cap.min(5)
+    } else {
+        cap.min(5) * 4
+    };
     sql.push_str(&format!(" ORDER BY m.updated_at DESC LIMIT ?{}", binds.len() + 1));
-    binds.push((cap.min(5) as i64).into());
+    binds.push((sql_limit as i64).into());
 
     let mut stmt = vault
         .conn()
@@ -573,7 +631,21 @@ fn search_cold_archived_like(
         .map_err(|e| ag_mem_store::map_sqlite_err("cold_search_q", e))?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| ag_mem_store::map_sqlite_err("cold_search_row", e))?);
+        let hit = r.map_err(|e| ag_mem_store::map_sqlite_err("cold_search_row", e))?;
+        if !opts.paths.is_empty() {
+            let matched = opts.paths.iter().any(|qp| {
+                hit.paths
+                    .iter()
+                    .any(|mp| path_matches_prefix(mp, qp) || path_matches_prefix(qp, mp))
+            });
+            if !matched {
+                continue;
+            }
+        }
+        out.push(hit);
+        if out.len() >= cap.min(5) {
+            break;
+        }
     }
     Ok(out)
 }
@@ -583,9 +655,16 @@ fn browse_vault_without_query(
     project_id: &str,
     opts: &SearchOptions,
     limit: usize,
+    now: i64,
 ) -> AppResult<Vec<SearchHit>> {
+    let norm_ms = opts
+        .module_scope
+        .as_deref()
+        .map(normalize_module_scope_query)
+        .filter(|s| !s.is_empty());
+
     let mut sql = String::from(
-        "SELECT
+        "SELECT DISTINCT
             m.id, m.project_id, m.scope, m.scope_branch, m.module_scope, m.revision,
             m.kind, m.status, m.pinned,
             m.title, m.summary, m.paths_json, m.symbols_json, m.importance, m.updated_at,
@@ -595,24 +674,20 @@ fn browse_vault_without_query(
     );
     let mut bind_vals: Vec<rusqlite::types::Value> = vec![project_id.to_string().into()];
 
-    if opts
-        .module_scope
-        .as_deref()
-        .is_some_and(|ms| !ms.trim().is_empty())
-    {
+    if norm_ms.is_some() {
         sql.push_str(" JOIN memory_scopes ms ON ms.memory_id = m.id");
     }
 
     sql.push_str(" WHERE m.project_id = ?1 AND m.status = 'active'");
 
-    if let Some(ms) = opts
-        .module_scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        sql.push_str(&format!(" AND ms.module_scope = ?{}", bind_vals.len() + 1));
-        bind_vals.push(ms.trim_end_matches('/').to_string().into());
+    if let Some(ms) = norm_ms {
+        let p_eq = bind_vals.len() + 1;
+        let p_like = bind_vals.len() + 2;
+        sql.push_str(&format!(
+            " AND (ms.module_scope = ?{p_eq} OR ms.module_scope LIKE ?{p_like})"
+        ));
+        bind_vals.push(ms.clone().into());
+        bind_vals.push(format!("{ms}/%").into());
     }
 
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {
@@ -668,6 +743,33 @@ fn browse_vault_without_query(
             let paths_json: String = r.get(11)?;
             let symbols_json: String = r.get(12)?;
             let drift_s: String = r.get(15)?;
+            let pinned = r.get::<_, i64>(8)? != 0;
+            let importance: i64 = r.get(13)?;
+            let updated_at: i64 = r.get(14)?;
+            let drift_status = DriftStatus::from_str(&drift_s).unwrap_or(DriftStatus::Ok);
+            let kind = MemoryKind::from_str(&kind_s).unwrap_or(MemoryKind::Gotcha);
+            let age_days = ((now - updated_at).max(0) as f64) / 86_400.0;
+            let recency = 1.0 / (1.0 + age_days / 90.0);
+            let kind_bonus = match kind {
+                MemoryKind::Gotcha => 0.04,
+                MemoryKind::Decision => 0.03,
+                MemoryKind::Convention => 0.02,
+                _ => 0.0,
+            };
+            let drift_pen = match drift_status {
+                DriftStatus::PathMissing | DriftStatus::SymbolMissing => 0.12,
+                DriftStatus::SymbolModified => 0.06,
+                DriftStatus::UnverifiedTtl => 0.08,
+                DriftStatus::FileModified => 0.02,
+                DriftStatus::Ok => 0.0,
+            };
+            let browse_score = (0.50
+                + if pinned { 0.15 } else { 0.0 }
+                + ((importance.clamp(1, 5) - 3) as f64) * 0.04
+                + 0.05 * recency
+                + kind_bonus
+                - drift_pen)
+                .clamp(0.10, 0.95);
             Ok(SearchHit {
                 id: r.get(0)?,
                 project_id: r.get(1)?,
@@ -676,17 +778,17 @@ fn browse_vault_without_query(
                 scope_branch: r.get(3)?,
                 module_scope: r.get(4)?,
                 revision: r.get(5)?,
-                kind: MemoryKind::from_str(&kind_s).unwrap_or(MemoryKind::Gotcha),
+                kind,
                 status: MemoryStatus::from_str(&status_s).unwrap_or(MemoryStatus::Active),
-                pinned: r.get::<_, i64>(8)? != 0,
+                pinned,
                 title: r.get(9)?,
                 summary: r.get(10)?,
                 paths: serde_json::from_str(&paths_json).unwrap_or_default(),
                 symbols: serde_json::from_str(&symbols_json).unwrap_or_default(),
-                importance: r.get(13)?,
-                updated_at: r.get(14)?,
-                drift_status: DriftStatus::from_str(&drift_s).unwrap_or(DriftStatus::Ok),
-                score: 0.5,
+                importance,
+                updated_at,
+                drift_status,
+                score: (browse_score * 10_000.0).round() / 10_000.0,
                 coverage: 1.0,
                 domain_weight: 0.0,
                 matched_via: "filter_browse".to_string(),
@@ -734,7 +836,7 @@ fn find_vocab_typo_matches(
             !t.is_ascii()
                 && !t.starts_with("u_")
                 && t.chars().any(is_cjk)
-                && t.chars().count() >= 2
+                && t.chars().count() >= 3
         })
         .map(|t| (t, char_trigrams(t), t.chars().count()))
         .collect();
@@ -799,9 +901,9 @@ fn find_vocab_typo_matches(
             .iter()
             .map(|x| x.2)
             .min()
-            .unwrap_or(2)
+            .unwrap_or(3)
             .saturating_sub(1)
-            .max(2) as i64;
+            .max(3) as i64;
         let max_len = (cjk_q.iter().map(|x| x.2).max().unwrap_or(6) + 1) as i64;
         let mut stmt = vault
             .conn()
@@ -818,9 +920,12 @@ fn find_vocab_typo_matches(
         for row in rows {
             let term = row.map_err(|e| ag_mem_store::map_sqlite_err("vocab_typo_cjk_row", e))?;
             let t_chars: Vec<char> = term.chars().collect();
+            if t_chars.len() < 3 {
+                continue;
+            }
             let t_set: BTreeSet<char> = t_chars.iter().copied().collect();
             for (qtok, q_grams, q_len) in &cjk_q {
-                if *q_len <= 3 {
+                if *q_len == 3 {
                     let q_set: BTreeSet<char> = qtok.chars().collect();
                     let shared = q_set.intersection(&t_set).count();
                     if shared + 1 >= (*q_len).max(t_chars.len())
@@ -1073,6 +1178,94 @@ pub fn search_staging_scoped_with_paths(
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
     Ok(out)
+}
+
+/// True iff a project search with an explicit non-`_global` `module_scope` should skip `__global__.db`.
+pub fn should_skip_global_for_module_scope(scope: Scope, module_scope: Option<&str>) -> bool {
+    if scope != Scope::Project {
+        return false;
+    }
+    module_scope
+        .map(normalize_module_scope_query)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|ms| ms != "_global")
+}
+
+/// Single Source of Truth for calibrating, filtering, capping, and sorting merged
+/// project + `__global__` search results across MCP (`tools_read.rs`) and CLI (`main.rs`).
+pub fn merge_project_and_global_hits(
+    project_hits: Vec<SearchHit>,
+    mut global_hits: Vec<SearchHit>,
+    is_browse: bool,
+    sort_by: &str,
+    limit: usize,
+) -> Vec<SearchHit> {
+    let proj_hit_count = project_hits.len();
+    let proj_has_fts = project_hits
+        .iter()
+        .any(|h| h.status == MemoryStatus::Active && h.matched_via != "typo_3gram");
+    let proj_top_score = project_hits
+        .iter()
+        .filter(|h| h.status == MemoryStatus::Active)
+        .map(|h| h.score)
+        .fold(0.0f64, f64::max);
+
+    let mult = if is_browse { 0.78 } else { 0.82 };
+    for h in &mut global_hits {
+        if h.status == MemoryStatus::Active {
+            h.score = ((h.score * mult) * 10_000.0).round() / 10_000.0;
+        }
+    }
+
+    if !is_browse {
+        if proj_has_fts {
+            // Never let `__global__` typo fallback results pollute a search where project FTS matched
+            global_hits
+                .retain(|h| h.status != MemoryStatus::Active || h.matched_via != "typo_3gram");
+        }
+        if proj_top_score >= 0.45 {
+            global_hits.retain(|h| {
+                h.status != MemoryStatus::Active
+                    || (h.coverage >= 0.25 && h.domain_weight >= 0.8)
+            });
+        }
+    }
+
+    let max_global_slots = if proj_hit_count >= limit {
+        (limit / 3).max(2)
+    } else {
+        limit.saturating_sub(proj_hit_count).max((limit / 3).max(2))
+    };
+    if global_hits.len() > max_global_slots {
+        global_hits.truncate(max_global_slots);
+    }
+
+    let mut hits = project_hits;
+    hits.extend(global_hits);
+    sort_merged_search_hits(&mut hits, sort_by);
+    hits.truncate(limit);
+    hits
+}
+
+/// Deterministic sort for search hits (Project wins ties over Global BEFORE `updated_at`).
+pub fn sort_merged_search_hits(hits: &mut [SearchHit], sort_by: &str) {
+    if sort_by == "recent" {
+        hits.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| (a.scope == Scope::Global).cmp(&(b.scope == Scope::Global)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    } else {
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| (a.scope == Scope::Global).cmp(&(b.scope == Scope::Global)))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
 }
 
 fn row_to_candidate(r: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateRow> {

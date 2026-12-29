@@ -111,6 +111,79 @@ pub fn evaluate_pair_similarity(
     Some(PairEvalResult { title_sim, all_sim })
 }
 
+/// Composite offline audit & `low_risk_merge` similarity check:
+/// avoids hard-vetoing on arbitrary counts/numbers while rejecting explicit mismatched semver/protocol
+/// version tokens, and reinforces lexical overlap with shared file paths and same-module/same-kind signals.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_audit_pair_similarity(
+    kind_a: MemoryKind,
+    body_a: &str,
+    paths_a: &[String],
+    mod_a: &str,
+    sig_a: &DedupSig,
+    kind_b: MemoryKind,
+    body_b: &str,
+    paths_b: &[String],
+    mod_b: &str,
+    sig_b: &DedupSig,
+    threshold: f64,
+) -> Option<f64> {
+    if !sig_a.version_hashes.is_empty()
+        && !sig_b.version_hashes.is_empty()
+        && sig_a.version_hashes != sig_b.version_hashes
+    {
+        return None;
+    }
+
+    let title_sim = dedup_jaccard(&sig_a.title_hashes, &sig_b.title_hashes);
+    let all_sim = dedup_jaccard(&sig_a.all_hashes, &sig_b.all_hashes);
+    let lex_sim = title_sim.max(all_sim);
+
+    let path_jac = if !paths_a.is_empty() && !paths_b.is_empty() {
+        let sa: HashSet<&str> = paths_a.iter().map(String::as_str).collect();
+        let sb: HashSet<&str> = paths_b.iter().map(String::as_str).collect();
+        let inter = sa.intersection(&sb).count();
+        let uni = sa.len() + sb.len() - inter;
+        if uni > 0 {
+            inter as f64 / uni as f64
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    // Distinct code entities (both declare symbols and symbol sets are completely disjoint,
+    // even inside the same file like `OrderService.create` vs `OrderService.cancel`) are never duplicates.
+    if !sig_a.symbol_hashes.is_empty()
+        && !sig_b.symbol_hashes.is_empty()
+        && dedup_jaccard(&sig_a.symbol_hashes, &sig_b.symbol_hashes) == 0.0
+    {
+        return None;
+    }
+    let same_specific_mod =
+        kind_a == kind_b && mod_a == mod_b && !mod_a.is_empty() && !mod_a.starts_with('_');
+
+    let composite_sim = if path_jac > 0.0 && lex_sim >= 0.25 {
+        (lex_sim.max(0.65 * lex_sim + 0.35 * path_jac)
+            + if same_specific_mod { 0.05 } else { 0.0 })
+        .min(1.0)
+    } else {
+        (lex_sim + if same_specific_mod && lex_sim >= 0.45 { 0.05 } else { 0.0 }).min(1.0)
+    };
+
+    if composite_sim < threshold {
+        return None;
+    }
+    if body_a.chars().count() >= 300 && body_b.chars().count() >= 300 && path_jac < 0.50 {
+        let b1 = body_hashes(body_a);
+        let b2 = body_hashes(body_b);
+        if dedup_jaccard(&b1, &b2) < 0.25 {
+            return None;
+        }
+    }
+    Some(composite_sim)
+}
+
 /// Find top-N write-time near-duplicate candidates (for `reconcile_tickets` CAS).
 #[allow(clippy::too_many_arguments)]
 pub fn find_write_near_duplicates(
@@ -311,7 +384,7 @@ pub fn audit_near_duplicates_cancellable(
     let mut stmt = vault
         .conn()
         .prepare(
-            "SELECT m.id, m.kind, m.pinned, m.title, m.body, idx.dedup_sig_blob
+            "SELECT m.id, m.kind, m.pinned, m.title, m.body, m.paths_json, m.module_scope, idx.dedup_sig_blob
              FROM memories m
              JOIN memory_search_index idx ON idx.doc_id = m.doc_id
              WHERE m.project_id = ?1 AND m.status = 'active'
@@ -323,13 +396,16 @@ pub fn audit_near_duplicates_cancellable(
     let rows = stmt
         .query_map(params![project_id, (MAX_SCAN + 1) as i64], |r| {
             let kind_s: String = r.get(1)?;
-            let blob: Vec<u8> = r.get(5)?;
+            let paths_json: String = r.get(5)?;
+            let blob: Vec<u8> = r.get(7)?;
             Ok((
                 r.get::<_, String>(0)?,
                 MemoryKind::from_str(&kind_s).unwrap_or(MemoryKind::Gotcha),
                 r.get::<_, i64>(2)? != 0,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                serde_json::from_str::<Vec<String>>(&paths_json).unwrap_or_default(),
+                r.get::<_, String>(6)?,
                 decode_dedup_sig_blob(&blob),
             ))
         })
@@ -346,11 +422,14 @@ pub fn audit_near_duplicates_cancellable(
     }
     let scanned_count = items.len();
 
+    // Lower prefix-filter recall threshold slightly so pairs with strong path/module overlap
+    // plus moderate lexical similarity enter candidate evaluation.
+    let cand_threshold = (threshold - 0.15).max(0.30);
     let mut cand_pairs: HashSet<(usize, usize)> = HashSet::new();
     collect_prefix_filter_candidates(
         items.len(),
-        threshold,
-        |i| items[i].5.title_hashes.as_slice(),
+        cand_threshold,
+        |i| items[i].7.title_hashes.as_slice(),
         &mut cand_pairs,
     );
     if let Some(c) = cancel {
@@ -358,10 +437,35 @@ pub fn audit_near_duplicates_cancellable(
     }
     collect_prefix_filter_candidates(
         items.len(),
-        threshold,
-        |i| items[i].5.all_hashes.as_slice(),
+        cand_threshold,
+        |i| items[i].7.all_hashes.as_slice(),
         &mut cand_pairs,
     );
+
+    // Also link pairs sharing >= 1 non-trivial file path or same specific module+kind
+    let mut by_path: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        for p in &item.5 {
+            if !p.is_empty() {
+                by_path.entry(p.as_str()).or_default().push(idx);
+            }
+        }
+    }
+    for posting in by_path.values() {
+        if posting.len() < 2 || posting.len() > 64 {
+            continue;
+        }
+        for a in 0..posting.len() {
+            for &j in &posting[(a + 1)..] {
+                let i = posting[a];
+                if i < j {
+                    cand_pairs.insert((i, j));
+                } else if j < i {
+                    cand_pairs.insert((j, i));
+                }
+            }
+        }
+    }
 
     let mut sorted_cands: Vec<(usize, usize)> = cand_pairs.into_iter().collect();
     sorted_cands.sort_unstable();
@@ -373,31 +477,31 @@ pub fn audit_near_duplicates_cancellable(
                 c.check_cancelled()?;
             }
         }
-        let (id_a, kind_a, pinned_a, title_a, body_a, sig_a) = &items[i];
-        let (id_b, kind_b, pinned_b, title_b, body_b, sig_b) = &items[j];
-        let Some(eval) = evaluate_pair_similarity(
+        let (id_a, kind_a, _pinned_a, title_a, body_a, paths_a, mod_a, sig_a) = &items[i];
+        let (id_b, kind_b, _pinned_b, title_b, body_b, paths_b, mod_b, sig_b) = &items[j];
+
+        let Some(composite_sim) = evaluate_audit_pair_similarity(
             *kind_a,
-            *pinned_a,
             body_a,
+            paths_a,
+            mod_a,
             sig_a,
             *kind_b,
-            *pinned_b,
             body_b,
+            paths_b,
+            mod_b,
             sig_b,
-            false,
-            false,
-            threshold,
             threshold,
         ) else {
             continue;
         };
-        let sim = eval.title_sim.max(eval.all_sim);
+
         pairs.push(DuplicatePair {
             id_a: id_a.clone(),
             id_b: id_b.clone(),
             title_a: title_a.clone(),
             title_b: title_b.clone(),
-            similarity: (sim * 1000.0).round() / 1000.0,
+            similarity: (composite_sim * 1000.0).round() / 1000.0,
             cross_kind: kind_a != kind_b,
         });
     }

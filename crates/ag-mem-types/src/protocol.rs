@@ -64,6 +64,14 @@ pub struct HookPayload {
     pub initial_num_steps: Option<i64>,
     #[serde(default, alias = "toolCall", alias = "tool_call")]
     pub tool_call: Option<HookToolCall>,
+    #[serde(
+        default,
+        alias = "toolResponse",
+        alias = "tool_response",
+        alias = "result",
+        alias = "output"
+    )]
+    pub tool_response: Option<serde_json::Value>,
     #[serde(default)]
     pub error: Option<serde_json::Value>,
     #[serde(default, alias = "stepIdx", alias = "step_idx")]
