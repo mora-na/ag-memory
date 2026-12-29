@@ -325,6 +325,12 @@ pub fn gc_commit_batch_with_telemetry(
             ));
         }
 
+        let vault_scope = if project_id == ag_mem_types::GLOBAL_PROJECT_ID {
+            Scope::Global
+        } else {
+            Scope::Project
+        };
+
         let mut cstmt = v
             .conn()
             .prepare(
@@ -340,7 +346,7 @@ pub fn gc_commit_batch_with_telemetry(
         let mut distinct_branches: BTreeSet<String> = BTreeSet::new();
         for row in conv_rows {
             let (cid, br) = row.map_err(|e| map_sqlite_err("commit_convs_row", e))?;
-            let norm_b = normalize_scope_branch(Scope::Project, Some(&br), &br, default_branch);
+            let norm_b = normalize_scope_branch(vault_scope, Some(&br), &br, default_branch);
             distinct_branches.insert(norm_b);
             convs.push((cid, br));
         }
@@ -365,13 +371,13 @@ pub fn gc_commit_batch_with_telemetry(
                 continue;
             }
             let effective_branch = normalize_scope_branch(
-                Scope::Project,
+                vault_scope,
                 item.scope_branch.as_deref(),
                 &inferred_branch,
                 default_branch,
             );
             let req = RecordRequest {
-                scope: Scope::Project,
+                scope: vault_scope,
                 kind: item.kind,
                 status: item.status,
                 pinned: false,
@@ -456,8 +462,9 @@ pub fn gc_commit_batch_with_telemetry(
         }
 
         // Savepoint-isolated per-item `archive_ids`:
-        // - `PinnedImmutable` remains a hard redline that fails the entire batch.
-        // - Missing/already-archived/invalid IDs roll back ONLY that item into `rejected_items`.
+        // - `PinnedImmutable` (and pre-TX malformed non-`M-*` `InvalidArchiveId`) remain hard redlines
+        //   that fail the entire batch.
+        // - Valid-format `M-*` missing/already-archived/cross-project IDs roll back ONLY that item into `rejected_items`.
         let mut archived = Vec::new();
         for (idx, aid) in archive_ids.iter().enumerate() {
             let clean_aid = aid.trim();
@@ -476,6 +483,7 @@ pub fn gc_commit_batch_with_telemetry(
                         ErrorCode::InvalidArgument
                             | ErrorCode::InvalidArchiveId
                             | ErrorCode::ConflictNotFound
+                            | ErrorCode::ForbiddenWorkspace
                             | ErrorCode::CrossProjectMismatch
                     );
                     if is_business {

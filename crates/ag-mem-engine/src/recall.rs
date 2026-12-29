@@ -438,12 +438,14 @@ fn query_fts_candidates(
 
     if let Some(ms) = norm_ms {
         let p_eq = bind_vals.len() + 1;
-        let p_like = bind_vals.len() + 2;
+        let p_lo = bind_vals.len() + 2;
+        let p_hi = bind_vals.len() + 3;
         sql.push_str(&format!(
-            " AND (ms.module_scope = ?{p_eq} OR ms.module_scope LIKE ?{p_like})"
+            " AND (ms.module_scope = ?{p_eq} OR (ms.module_scope >= ?{p_lo} AND ms.module_scope < ?{p_hi}))"
         ));
         bind_vals.push(ms.clone().into());
-        bind_vals.push(format!("{ms}/%").into());
+        bind_vals.push(format!("{ms}/").into());
+        bind_vals.push(format!("{ms}0").into());
     }
 
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {
@@ -529,12 +531,14 @@ fn search_cold_archived_like(
     let mut binds: Vec<rusqlite::types::Value> = vec![project_id.to_string().into()];
     if let Some(ms) = norm_ms {
         let p_eq = binds.len() + 1;
-        let p_like = binds.len() + 2;
+        let p_lo = binds.len() + 2;
+        let p_hi = binds.len() + 3;
         sql.push_str(&format!(
-            " AND (ms.module_scope = ?{p_eq} OR ms.module_scope LIKE ?{p_like})"
+            " AND (ms.module_scope = ?{p_eq} OR (ms.module_scope >= ?{p_lo} AND ms.module_scope < ?{p_hi}))"
         ));
         binds.push(ms.clone().into());
-        binds.push(format!("{ms}/%").into());
+        binds.push(format!("{ms}/").into());
+        binds.push(format!("{ms}0").into());
     }
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {
         let def_br = if opts.default_branch.trim().is_empty() {
@@ -682,12 +686,14 @@ fn browse_vault_without_query(
 
     if let Some(ms) = norm_ms {
         let p_eq = bind_vals.len() + 1;
-        let p_like = bind_vals.len() + 2;
+        let p_lo = bind_vals.len() + 2;
+        let p_hi = bind_vals.len() + 3;
         sql.push_str(&format!(
-            " AND (ms.module_scope = ?{p_eq} OR ms.module_scope LIKE ?{p_like})"
+            " AND (ms.module_scope = ?{p_eq} OR (ms.module_scope >= ?{p_lo} AND ms.module_scope < ?{p_hi}))"
         ));
         bind_vals.push(ms.clone().into());
-        bind_vals.push(format!("{ms}/%").into());
+        bind_vals.push(format!("{ms}/").into());
+        bind_vals.push(format!("{ms}0").into());
     }
 
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {

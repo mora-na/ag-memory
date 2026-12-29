@@ -2,6 +2,17 @@
 
 All notable changes to `ag-memory` are documented in this file.
 
+## [10.2.1] - 2026-12-30
+
+Targeted reliability patch for `__global__.db` Dreaming, code-slice pagination, `module_scope` SQL prefix filtering, and `archive_ids` contract alignment.
+
+### Fixed
+- **`__global__` Dreaming `upserts[]` scope & branch derivation**: `gc_commit_batch_with_telemetry` now derives `vault_scope` from `project_id == GLOBAL_PROJECT_ID` so `__global__.db` Dreaming commits write `Scope::Global` with `scope_branch = "*"` instead of falsely rejecting host-global items with `DROPPED_SCOPE_MISMATCH`.
+- **`__global__.db` write-lock unification & expired lease cleanup**: Unified MCP `ScopeLockTable` keys via `canonical_vault_lock_key` so `record(scope="global")`, `prepare_dream(project_id="__global__")`, and lease-only `commit_dream(lease_id=...)` all serialize on `"__global__"`; `gc-gate` Loop 1 now also reclaims expired leases in `__global__.db`.
+- **`read_code_slice` line-boundary truncation & blank-line counting**: Applied secret redaction before the `8 KiB` byte budget and clipped strictly at complete `\n` boundaries (with UTF-8-safe single-line fallback), eliminating skipped partial tails on `next_start_line` and preserving exact line counts for trailing or single blank lines.
+- **Exact `module_scope` prefix filtering**: Replaced unescaped `LIKE "{ms}/%"` with binary range predicates (`ms.module_scope >= "{ms}/" AND ms.module_scope < "{ms}0"`) across FTS, `cold_archived`, and no-query browse queries in `recall.rs`, preventing `_` and `%` characters in module names from acting as SQL wildcards.
+- **`archive_ids` savepoint boundary & docs alignment**: Included `ForbiddenWorkspace` in per-item `archive_ids` business-error isolation and aligned `docs/OPERATIONS.md`, `skills/memory-ops/SKILL.md`, and `skills/memory-ops/references/dreaming-and-v11.md` to reflect exact `archive_ids` semantics (valid `M-*` business errors isolated into `rejected_items`; `PinnedImmutable` and malformed non-`M-*` `InvalidArchiveId` reject the batch).
+
 ## [10.2.0] - 2026-12-30
 
 Architectural reliability & precision upgrade across recall, code anchoring, Dreaming FSM, hooks, secret classification, and operational diagnostics (Schema v12 / Config v4 / Envelope v5).

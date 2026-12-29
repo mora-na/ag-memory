@@ -775,6 +775,13 @@ pub fn run_gc_gate_with_opts(
             }
             did_prune = true;
         } else {
+            if (target_project_id.is_none() || target_project_id == Some(GLOBAL_PROJECT_ID))
+                && layout.global_vault_db().exists()
+            {
+                if let Ok(gv) = VaultStore::open_rw(&layout.global_vault_db()) {
+                    let _ = reclaim_expired_leases(&gv, now);
+                }
+            }
             for p in rt.list_projects()? {
                 if !policy.allows_path(&p.root_path) {
                     continue;

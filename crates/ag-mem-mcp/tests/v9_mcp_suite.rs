@@ -1493,6 +1493,28 @@ fn v12_arch_refactor_recall_calibration_module_scope_aliases_and_search_hits() {
     )
     .unwrap();
     let g_lid = g_prep["lease_id"].as_str().expect("global prepare_dream must issue lease").to_string();
+    // ScopeLockTable lock keys for `__global__.db` MUST unify across record(scope=global),
+    // prepare_dream(project_id=__global__), and lease-only commit_dream(lease_id=g_lid).
+    assert_eq!(
+        ag_mem_mcp::dispatch::write_scope_keys(&ctx, "record", &json!({ "scope": "global" })),
+        vec!["__global__".to_string()]
+    );
+    assert_eq!(
+        ag_mem_mcp::dispatch::write_scope_keys(
+            &ctx,
+            "gc_ops",
+            &json!({ "action": "prepare_dream", "project_id": ag_mem_types::GLOBAL_PROJECT_ID })
+        ),
+        vec!["__global__".to_string()]
+    );
+    assert_eq!(
+        ag_mem_mcp::dispatch::write_scope_keys(
+            &ctx,
+            "gc_ops",
+            &json!({ "action": "commit_dream", "lease_id": g_lid })
+        ),
+        vec!["__global__".to_string()]
+    );
     // Lease-only commit_dream (no project_id/workspace_path) MUST locate `__global__.db` via find_vault_for_lease!
     let g_commit = dispatch_tool(
         &ctx,

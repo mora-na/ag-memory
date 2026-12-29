@@ -821,7 +821,7 @@ pub(crate) fn prune_noise_sessions_in_tx(
 }
 
 /// Sandboxed read-only code slice reader for Dreaming sub-tasks.
-/// Enforces active `lease_id`, containment, non-symlink, secret-path block, `<= 80` lines, `<= 4KB`, and redaction.
+/// Enforces active `lease_id`, containment, non-symlink, secret-path block, `<= 100` lines (default 80), `<= 8KB`, and redaction.
 /// Atomically records the read `[start_line, end_line]` range into `gc_leases.evidence_ledger_json`
 /// and increments `gc_leases.read_slices_count` inside a `BEGIN IMMEDIATE` write transaction.
 pub fn read_code_slice(
@@ -887,19 +887,36 @@ pub fn read_code_slice(
     let limit = max_lines.clamp(1, MAX_SLICE_LINES);
     let slice: Vec<&str> = all_lines.iter().copied().skip(sline - 1).take(limit).collect();
     let requested_available = slice.len();
-    let raw = slice.join("\n");
-    let (safe, redacted) = redact_secrets(&raw, MAX_SLICE_BYTES);
-    let returned_lines = if safe.is_empty() {
-        0usize
+    let (safe, redacted, returned_lines, truncated_by_bytes) = if requested_available == 0 {
+        (String::new(), false, 0usize, false)
     } else {
-        safe.lines().count()
+        let raw = slice.join("\n");
+        let (redacted_full, redacted) = redact_secrets(&raw, 0);
+        if redacted_full.len() <= MAX_SLICE_BYTES {
+            (redacted_full, redacted, requested_available, false)
+        } else {
+            // Clip cleanly at the last complete line boundary within MAX_SLICE_BYTES so
+            // `end_line` / `next_start_line` never skip the truncated tail of a line.
+            let mut cut = MAX_SLICE_BYTES;
+            while cut > 0 && !redacted_full.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let prefix = &redacted_full[..cut];
+            if let Some(last_nl) = prefix.rfind('\n') {
+                let kept = &prefix[..last_nl];
+                let line_cnt = 1 + kept.as_bytes().iter().filter(|&&b| b == b'\n').count();
+                (kept.to_string(), redacted, line_cnt, true)
+            } else {
+                // Single line itself exceeds MAX_SLICE_BYTES: return bounded prefix of that 1 line.
+                (clip_utf8_safe(&redacted_full, MAX_SLICE_BYTES), redacted, 1, true)
+            }
+        }
     };
     let end_line = if returned_lines == 0 {
         sline.saturating_sub(1)
     } else {
         sline + returned_lines - 1
     };
-    let truncated_by_bytes = returned_lines < requested_available || raw.len() > MAX_SLICE_BYTES;
     let has_more_lines = returned_lines > 0 && end_line < total_lines;
     let truncated = truncated_by_bytes || (requested_available == limit && has_more_lines);
     let next_start_line: Option<usize> = if has_more_lines {

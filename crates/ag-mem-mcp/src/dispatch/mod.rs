@@ -416,6 +416,15 @@ pub(super) fn resolve_record_write_target(
     })
 }
 
+fn canonical_vault_lock_key(vp: &std::path::Path) -> Option<String> {
+    let fname = vp.file_name().and_then(|n| n.to_str())?;
+    if fname == "__global__.db" {
+        Some("__global__".to_string())
+    } else {
+        Some(fname.to_string())
+    }
+}
+
 fn resolve_single_vault_lock_key(
     ctx: &McpContext,
     ws: Option<&str>,
@@ -427,11 +436,14 @@ fn resolve_single_vault_lock_key(
     }
     if ws.is_some_and(|s| !s.trim().is_empty()) || pid_arg.is_some_and(|s| !s.trim().is_empty()) {
         if let Ok((_, _, vp, _)) = resolve_target(&ctx.layout, ws, pid_arg, scope, false) {
-            if let Some(fname) = vp.file_name().and_then(|n| n.to_str()) {
-                return Some(fname.to_string());
+            if let Some(k) = canonical_vault_lock_key(&vp) {
+                return Some(k);
             }
         }
         if let Some(p) = pid_arg.filter(|s| !s.trim().is_empty()) {
+            if p.trim() == ag_mem_types::GLOBAL_PROJECT_ID {
+                return Some("__global__".to_string());
+            }
             return Some(format!("proj:{}", p.trim()));
         }
         if let Some(w) = ws.filter(|s| !s.trim().is_empty()) {
@@ -447,8 +459,8 @@ pub fn write_scope_keys(ctx: &McpContext, tool_name: &str, args: &Value) -> Vec<
             if plan.scope == Scope::Global {
                 return vec!["__global__".to_string()];
             }
-            if let Some(fname) = plan.vault_path.file_name().and_then(|n| n.to_str()) {
-                return vec![fname.to_string()];
+            if let Some(k) = canonical_vault_lock_key(&plan.vault_path) {
+                return vec![k];
             }
         }
     }
@@ -497,8 +509,8 @@ pub fn write_scope_keys(ctx: &McpContext, tool_name: &str, args: &Value) -> Vec<
             .filter(|s| !s.trim().is_empty())
         {
             if let Ok((vp, _)) = find_vault_for_lease(ctx, None, None, lid) {
-                if let Some(fname) = vp.file_name().and_then(|n| n.to_str()) {
-                    return vec![fname.to_string()];
+                if let Some(k) = canonical_vault_lock_key(&vp) {
+                    return vec![k];
                 }
             }
             return vec![format!("lease:{}", lid.trim())];

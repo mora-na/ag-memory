@@ -1318,3 +1318,236 @@ fn v12_review_fixes_global_dreaming_cjk_typo_merge_tiebreak_and_drift_sync() {
         "FTS5 index must be synced when aux PathExists path is auto-healed: {fts_hits:?}"
     );
 }
+
+#[test]
+fn v12_review_round2_global_upsert_scope_slice_pagination_and_module_scope_escape() {
+    let (_dir, layout, rt, pv, proj, root, cfg) = setup_proj("rev_round2");
+    let now = now_ts();
+    let gv = VaultStore::open_rw(&layout.global_vault_db()).unwrap();
+
+    // 1. `__global__` Dreaming `upserts[]` with host-global paths/keywords MUST NOT be dropped
+    //    as DROPPED_SCOPE_MISMATCH and MUST persist with `scope == Scope::Global` & `scope_branch == "*"`.
+    let old_g = op_record(
+        &gv,
+        ag_mem_types::GLOBAL_PROJECT_ID,
+        "",
+        "*",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Global,
+            kind: MemoryKind::Runbook,
+            title: "Legacy Homebrew binary path".into(),
+            summary: "Older macOS machines used /usr/local/bin/brew for toolchain packages".into(),
+            why_context: "Baseline before Apple Silicon migration".into(),
+            search_aliases: "homebrew brew macos toolchain".into(),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    gv.conn()
+        .execute(
+            "UPDATE memory_state SET drift_status='unverified_ttl', drifted_since=?1 WHERE memory_id=?2",
+            rusqlite::params![now - 50 * 86_400, old_g.memory_id],
+        )
+        .unwrap();
+
+    let b_g = gc_prepare_batch_with_run_id(
+        &gv,
+        Some(&rt),
+        ag_mem_types::GLOBAL_PROJECT_ID,
+        ag_mem_types::GLOBAL_SLUG,
+        "",
+        "gemini-helium-low",
+        20,
+        Some("G-glob-upsert-1"),
+        &cfg,
+    )
+    .unwrap();
+    let lid_g = b_g.lease_id.expect("global lease for upsert");
+    let c_g = gc_commit_batch_with_opts(
+        &gv,
+        Some(&rt),
+        &lid_g,
+        "",
+        "*",
+        &[CommitUpsertItem {
+            kind: MemoryKind::Runbook,
+            status: MemoryStatus::Active,
+            title: "Apple Silicon Homebrew and ~/.gemini/config toolchain paths".into(),
+            summary: "Use /opt/homebrew/bin/brew and ~/.gemini/config for global CLI tools and docker".into(),
+            why_context: "Supersedes legacy Intel /usr/local/bin/brew path after Apple Silicon upgrade".into(),
+            body: String::new(),
+            search_aliases: "homebrew opt brew gemini docker toolchain".into(),
+            paths: vec![],
+            symbols: vec![],
+            tags: vec![],
+            importance: 3,
+            confidence: 0.9,
+            supersedes_id: Some(old_g.memory_id.clone()),
+            scope_branch: None,
+        }],
+        &[],
+        &[],
+        &[],
+        &[],
+        true,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        c_g["written_ids"].as_array().unwrap().len(),
+        1,
+        "global Dreaming upsert must NOT be rejected with DROPPED_SCOPE_MISMATCH: {c_g}"
+    );
+    let new_gid = c_g["written_ids"][0].as_str().unwrap();
+    let stored_new = gv.get_memory(new_gid).unwrap().unwrap();
+    assert_eq!(stored_new.memory.scope, ag_mem_types::Scope::Global);
+    assert_eq!(stored_new.memory.scope_branch, "*");
+    assert_eq!(
+        gv.get_memory(&old_g.memory_id).unwrap().unwrap().memory.status,
+        MemoryStatus::Superseded
+    );
+
+    // 2. `read_code_slice` exact line counting on trailing blank lines, single blank-line slices,
+    //    and clean line-boundary truncation when exceeding 8 KiB.
+    std::fs::create_dir_all(format!("{root}/src/slice")).unwrap();
+    let mut lines_100: Vec<String> = (1..=100)
+        .map(|i| {
+            if i == 80 {
+                String::new() // blank line right at default 80-line boundary
+            } else {
+                format!("let line_{i:03} = {i};")
+            }
+        })
+        .collect();
+    lines_100.push(String::new());
+    std::fs::write(format!("{root}/src/slice/blank_boundary.rs"), lines_100.join("\n")).unwrap();
+
+    let dense_lines: Vec<String> = (1..=90)
+        .map(|i| format!("let dense_{i:03} = \"{}\"; // END_{i:03}", "x".repeat(120)))
+        .collect();
+    std::fs::write(format!("{root}/src/slice/dense_over_8k.rs"), dense_lines.join("\n")).unwrap();
+
+    pv.conn()
+        .execute(
+            "INSERT INTO wal_events(project_id, conversation_id, scope_branch, event_type, tool_name, target_paths_json, payload_json, processed_state, created_at)
+             VALUES (?1, 'c-slice', 'main', 'plan_why', '', '[]', '{\"why\":\"slice pagination\"}', 'pending', ?2)",
+            rusqlite::params![proj.project_id, now - 1000],
+        )
+        .unwrap();
+    let bp = gc_prepare_batch_with_run_id(
+        &pv,
+        Some(&rt),
+        &proj.project_id,
+        &proj.slug,
+        &root,
+        "gemini-helium-low",
+        20,
+        None,
+        &cfg,
+    )
+    .unwrap();
+    let lid_p = bp.lease_id.expect("project lease for slice");
+
+    // 2a. Trailing blank line at line 80 MUST count as line 80 (not 79 / false truncated_by_bytes)
+    let s1 = read_code_slice(&pv, &lid_p, &root, "src/slice/blank_boundary.rs", 1, 80).unwrap();
+    assert_eq!(s1["line_count"], 80, "trailing blank line must be counted: {s1}");
+    assert_eq!(s1["end_line"], 80);
+    assert_eq!(s1["truncated_by_bytes"], false);
+    assert_eq!(s1["truncated"], true);
+    assert_eq!(s1["next_start_line"], 81);
+
+    // 2b. Single blank line slice at line 80 MUST NOT terminate pagination prematurely!
+    let s_blank = read_code_slice(&pv, &lid_p, &root, "src/slice/blank_boundary.rs", 80, 1).unwrap();
+    assert_eq!(s_blank["line_count"], 1, "single blank line slice must have line_count=1: {s_blank}");
+    assert_eq!(s_blank["end_line"], 80);
+    assert_eq!(s_blank["next_start_line"], 81);
+
+    // 2c. Dense slice > 8 KiB MUST clip at a complete line boundary (never mid-line) and resume cleanly!
+    let s_dense = read_code_slice(&pv, &lid_p, &root, "src/slice/dense_over_8k.rs", 1, 90).unwrap();
+    let content_1 = s_dense["content"].as_str().unwrap();
+    let end_1 = s_dense["end_line"].as_u64().unwrap() as usize;
+    assert_eq!(s_dense["truncated_by_bytes"], true);
+    assert!(content_1.len() <= 8192);
+    assert!(
+        content_1.ends_with(&format!("// END_{end_1:03}")),
+        "byte-truncated slice must end on a complete line boundary (end_line={end_1}): tail={:?}",
+        &content_1[content_1.len().saturating_sub(40)..]
+    );
+    let next_start = s_dense["next_start_line"].as_u64().unwrap() as usize;
+    assert_eq!(next_start, end_1 + 1);
+    let s_dense_2 =
+        read_code_slice(&pv, &lid_p, &root, "src/slice/dense_over_8k.rs", next_start, 90).unwrap();
+    assert!(
+        s_dense_2["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("let dense_{next_start:03} =")),
+        "follow-up slice must start cleanly on exact next omitted line"
+    );
+
+    // 3. `module_scope` prefix query with `_` MUST NOT act as SQLite LIKE wildcard (`app_1` vs `appX1`)!
+    std::fs::create_dir_all(format!("{root}/src/app_1/sub")).unwrap();
+    std::fs::create_dir_all(format!("{root}/src/appX1/sub")).unwrap();
+    std::fs::write(format!("{root}/src/app_1/sub/mod.rs"), "pub fn f1() {}\n").unwrap();
+    std::fs::write(format!("{root}/src/appX1/sub/mod.rs"), "pub fn f2() {}\n").unwrap();
+
+    let m_us = op_record(
+        &pv,
+        &proj.project_id,
+        &root,
+        &proj.slug,
+        &RecordRequest {
+            kind: MemoryKind::Gotcha,
+            title: "Underscore module token".into(),
+            summary: "Shared token wildprobe inside app_1 module".into(),
+            why_context: "Verify underscore is literal in module_scope prefix filter".into(),
+            search_aliases: "wildprobe underscore module".into(),
+            paths: vec!["src/app_1/sub/mod.rs".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let _m_other = op_record(
+        &pv,
+        &proj.project_id,
+        &root,
+        &proj.slug,
+        &RecordRequest {
+            kind: MemoryKind::Gotcha,
+            title: "Non-underscore module token".into(),
+            summary: "Shared token wildprobe inside appX1 module".into(),
+            why_context: "Must not match module_scope=app_1 via LIKE wildcard".into(),
+            search_aliases: "wildprobe appx1 module".into(),
+            paths: vec!["src/appX1/sub/mod.rs".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+
+    let ms_hits = ag_mem_engine::search_vault(
+        &pv,
+        &proj.project_id,
+        &ag_mem_engine::SearchOptions {
+            query: "wildprobe".into(),
+            module_scope: Some("app_1".into()),
+            current_branch: "main".into(),
+            default_branch: "main".into(),
+            limit: 10,
+            project_slug: proj.slug.clone(),
+            ..ag_mem_engine::SearchOptions::default()
+        },
+        &cfg,
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        ms_hits.len(),
+        1,
+        "module_scope='app_1' must NOT match 'appX1/sub' via LIKE `_` wildcard: {ms_hits:?}"
+    );
+    assert_eq!(ms_hits[0].id, m_us.memory_id);
+}

@@ -1,7 +1,7 @@
 {
   "name": "ag-memory",
   "displayName": "Project & Temporal Memory (Rust SQLite + MCP)",
-  "version": "10.2.0",
+  "version": "10.2.1",
   "logo": "assets/logo.svg",
   "author": "mora-na",
   "homepage": "https://github.com/mora-na/ag-memory",
