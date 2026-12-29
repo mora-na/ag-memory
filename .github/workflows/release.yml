@@ -273,7 +273,8 @@ jobs:
           import json, sys
           report = json.load(sys.stdin)
           assert report.get("ok") is True, f"doctor top-level ok != true:\n{json.dumps(report, indent=2)}"
-          print(f"doctor OK ({len(report.get(\"checks\", []))} checks)")
+          checks = report.get("checks", [])
+          print(f"doctor OK ({len(checks)} checks)")
           '
 
       - name: Package tarball with plugin assets
