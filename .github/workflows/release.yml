@@ -33,7 +33,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0
@@ -192,7 +192,7 @@ jobs:
             can_exec_native: true
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.preflight.outputs.commit_sha }}
 
@@ -387,7 +387,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout homebrew-tap
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: mora-na/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -504,7 +504,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.preflight.outputs.commit_sha }}
 
@@ -659,7 +659,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.preflight.outputs.commit_sha }}
 
