@@ -1492,9 +1492,16 @@ fn v12_arch_refactor_recall_calibration_module_scope_aliases_and_search_hits() {
         &cancel,
     )
     .unwrap();
+    assert_eq!(g_prep["project_id"], ag_mem_types::GLOBAL_PROJECT_ID);
+    assert_eq!(g_prep["slug"], ag_mem_types::GLOBAL_SLUG);
     let g_lid = g_prep["lease_id"].as_str().expect("global prepare_dream must issue lease").to_string();
     // ScopeLockTable lock keys for `__global__.db` MUST unify across record(scope=global),
-    // prepare_dream(project_id=__global__), and lease-only commit_dream(lease_id=g_lid).
+    // prepare_dream(project_id=__global__ or scope=global), transfer(scope=global),
+    // lease-only commit_dream(lease_id=g_lid), and HitBuffer::flush_all.
+    assert_eq!(
+        ag_mem_mcp::dispatch::ScopeLockTable::canonical_vault_key(&layout.global_vault_db()),
+        Some("__global__".to_string())
+    );
     assert_eq!(
         ag_mem_mcp::dispatch::write_scope_keys(&ctx, "record", &json!({ "scope": "global" })),
         vec!["__global__".to_string()]
@@ -1511,10 +1518,53 @@ fn v12_arch_refactor_recall_calibration_module_scope_aliases_and_search_hits() {
         ag_mem_mcp::dispatch::write_scope_keys(
             &ctx,
             "gc_ops",
+            &json!({ "action": "prepare_dream", "scope": "global" })
+        ),
+        vec!["__global__".to_string()]
+    );
+    assert_eq!(
+        ag_mem_mcp::dispatch::write_scope_keys(
+            &ctx,
+            "gc_ops",
             &json!({ "action": "commit_dream", "lease_id": g_lid })
         ),
         vec!["__global__".to_string()]
     );
+    let xfer_keys = ag_mem_mcp::dispatch::write_scope_keys(
+        &ctx,
+        "mutate",
+        &json!({
+            "action": "transfer",
+            "scope": "global",
+            "target_workspace_path": root
+        }),
+    );
+    assert!(
+        xfer_keys.contains(&"__global__".to_string()) && xfer_keys.len() == 2,
+        "transfer from scope='global' must lock BOTH '__global__' and target vault: {xfer_keys:?}"
+    );
+    // Verify HitBuffer::flush_all actually serializes on ScopeLockTable("__global__")
+    {
+        ctx.hit_buffer
+            .record(vec![(layout.global_vault_db(), g_id.clone())], now + 1);
+        let gmtx = ctx.scope_locks.get("__global__");
+        let guard = gmtx.lock().unwrap();
+        let hb = ctx.hit_buffer.clone();
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fin_bg = finished.clone();
+        let handle = std::thread::spawn(move || {
+            let n = hb.flush_all();
+            fin_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            n
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::SeqCst),
+            "HitBuffer::flush_all for __global__.db must block while ScopeLockTable('__global__') is held"
+        );
+        drop(guard);
+        assert_eq!(handle.join().unwrap(), 1);
+    }
     // Lease-only commit_dream (no project_id/workspace_path) MUST locate `__global__.db` via find_vault_for_lease!
     let g_commit = dispatch_tool(
         &ctx,
@@ -1533,4 +1583,35 @@ fn v12_arch_refactor_recall_calibration_module_scope_aliases_and_search_hits() {
     let gst_after = rt_rw.get_gc_state(ag_mem_types::GLOBAL_PROJECT_ID).unwrap();
     assert_eq!(gst_after.dispatch_state, "idle");
     assert!(gst_after.last_audit_at > 0, "global periodic audit must update last_audit_at");
+
+    // `prepare_dream(scope="global")` (without project_id) MUST target `__global__.db` directly
+    // and NOT fall through to `pick_ready_project_for_dream`!
+    let mut gst_reset = rt_rw.get_gc_state(ag_mem_types::GLOBAL_PROJECT_ID).unwrap();
+    gst_reset.last_audit_at = 0;
+    rt_rw.save_gc_state(&gst_reset).unwrap();
+    gv.conn()
+        .execute(
+            "UPDATE memory_state SET drift_status='unverified_ttl', drifted_since=?1 WHERE memory_id=?2",
+            rusqlite::params![old_ts, g_id],
+        )
+        .unwrap();
+    let g_prep_scope = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "action": "prepare_dream", "scope": "global" }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(g_prep_scope["project_id"], ag_mem_types::GLOBAL_PROJECT_ID);
+    assert_eq!(g_prep_scope["slug"], ag_mem_types::GLOBAL_SLUG);
+    let g_lid_2 = g_prep_scope["lease_id"]
+        .as_str()
+        .expect("prepare_dream(scope='global') must issue a global lease");
+    let _ = dispatch_tool(
+        &ctx,
+        "gc_ops",
+        &json!({ "action": "release_lease", "lease_id": g_lid_2 }),
+        &cancel,
+    )
+    .unwrap();
 }

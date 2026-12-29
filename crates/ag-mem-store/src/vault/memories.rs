@@ -303,7 +303,7 @@ impl VaultStore {
         if norm.is_empty() {
             return Ok(Vec::new());
         }
-        let prefix = format!("{norm}/%");
+        let (prefix_lo, prefix_hi) = ag_mem_text::module_scope_prefix_bounds(&norm);
         let total_active: i64 = self
             .conn()
             .query_row(
@@ -321,8 +321,8 @@ impl VaultStore {
                      JOIN memory_scopes ms ON ms.memory_id = m.id
                      WHERE m.project_id = ?1
                        AND m.status = 'active'
-                       AND (ms.module_scope = ?2 OR ms.module_scope LIKE ?3)",
-                    params![project_id, norm, prefix],
+                       AND (ms.module_scope = ?2 OR (ms.module_scope >= ?3 AND ms.module_scope < ?4))",
+                    params![project_id, norm, prefix_lo, prefix_hi],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
@@ -341,15 +341,16 @@ impl VaultStore {
                    AND m.status = 'active'
                    AND m.kind = 'gotcha'
                    AND s.drift_status NOT IN ('path_missing', 'symbol_missing')
-                   AND (ms.module_scope = ?2 OR ms.module_scope LIKE ?3)
+                   AND (ms.module_scope = ?2 OR (ms.module_scope >= ?3 AND ms.module_scope < ?4))
                  ORDER BY m.pinned DESC, m.importance DESC, m.updated_at DESC
-                 LIMIT ?4",
+                 LIMIT ?5",
             )
             .map_err(|e| map_sqlite_err("list_module_gotchas_prep", e))?;
         let rows = stmt
-            .query_map(params![project_id, norm, prefix, limit.max(1) as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map(
+                params![project_id, norm, prefix_lo, prefix_hi, limit.max(1) as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
             .map_err(|e| map_sqlite_err("list_module_gotchas_q", e))?;
         let mut out = Vec::new();
         for r in rows {

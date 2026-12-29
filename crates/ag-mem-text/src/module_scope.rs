@@ -148,6 +148,14 @@ pub fn normalize_module_scope_query(raw: &str) -> String {
     }
 }
 
+/// Compute exact UTF-8 binary range bounds `[lo, hi)` matching every child `module_scope`
+/// prefixed by `"{norm_ms}/"`. Because `'/'` is ASCII `0x2F` and `'0'` is `0x30`,
+/// `col >= lo AND col < hi` matches strictly `"{norm_ms}/..."` under SQLite's default
+/// `BINARY` collation without treating `_` or `%` as SQL `LIKE` wildcards.
+pub fn module_scope_prefix_bounds(norm_ms: &str) -> (String, String) {
+    (format!("{norm_ms}/"), format!("{norm_ms}0"))
+}
+
 /// Assign primary `module_scope` and full `memory_scopes` rows for a memory.
 ///
 /// Rules:

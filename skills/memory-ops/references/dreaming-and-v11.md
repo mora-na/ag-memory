@@ -1,4 +1,4 @@
-# ag-memory v10.2.1 Reference (Schema v12 / Config v4 / Envelope v5): Attribution, Dreaming, Gates & Rollback
+# ag-memory v10.2.2 Reference (Schema v12 / Config v4 / Envelope v5): Attribution, Dreaming, Gates & Rollback
 
 ## Core Architecture (Schema v11 → v12 Reliability & Anchor Layering)
 - **Server-Authoritative Multi-Batch FSM (`Envelope v5`)**: `prepare_dream` exposes `batch_index/max_batches`, `remaining_eligible_sessions/wal_events`, `total/selected_triggerable_tasks`, and `estimated_remaining_batches`; `commit_dream` derives mutually exclusive `stop_reason` (`client_final_batch|work_exhausted|no_progress|batch_budget_reached|more_work`) enforcing `has_more_batches ⇔ settle_outcome.is_none()`. `GateReconcile` protects inter-batch gaps using `gc_leases.committed_at` and `min(inter_batch_grace_sec, dispatch_timeout_sec).max(15)`.

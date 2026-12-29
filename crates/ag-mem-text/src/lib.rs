@@ -10,8 +10,9 @@ pub mod tokenizer;
 pub use cmd_classifier::{analyze_command, classify_command, CommandAnalysis, CommandClassification, TechStack};
 pub use concept_graph::{expand_concepts, expand_concepts_by_slot, ConceptExpansion};
 pub use module_scope::{
-    assign_module_scopes, derive_path_module, normalize_module_scope_query, ModuleScopeAssignment,
-    MAX_SCOPES_PER_MEMORY, SCOPE_CROSS_MODULE, SCOPE_GLOBAL, SCOPE_PROJECT,
+    assign_module_scopes, derive_path_module, module_scope_prefix_bounds,
+    normalize_module_scope_query, ModuleScopeAssignment, MAX_SCOPES_PER_MEMORY,
+    SCOPE_CROSS_MODULE, SCOPE_GLOBAL, SCOPE_PROJECT,
 };
 pub use path_extract::extract_explicit_paths_from_text;
 pub use rule_corpus::{RuleCorpus, RuleShadowCheck};

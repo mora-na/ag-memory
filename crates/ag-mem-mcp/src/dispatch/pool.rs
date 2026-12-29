@@ -18,6 +18,18 @@ impl ScopeLockTable {
         Self::default()
     }
 
+    /// Single Source of Truth mapping a vault SQLite path to its canonical `ScopeLockTable` key
+    /// so all MCP write tools, Dreaming lease lookups, and `HitBuffer` flushes serialize on the
+    /// exact same lock key (notably `"__global__"` for `__global__.db`).
+    pub fn canonical_vault_key(vp: &Path) -> Option<String> {
+        let fname = vp.file_name().and_then(|n| n.to_str())?;
+        if fname == "__global__.db" {
+            Some("__global__".to_string())
+        } else {
+            Some(fname.to_string())
+        }
+    }
+
     pub fn get(&self, key: &str) -> Arc<Mutex<()>> {
         let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = g.get(key).and_then(Weak::upgrade) {

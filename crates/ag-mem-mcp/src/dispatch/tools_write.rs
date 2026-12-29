@@ -491,17 +491,22 @@ pub(super) fn tool_gc_ops(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let (pid, slug, root_path, vp) = if ws.is_some() || pid_arg.is_some() {
-                let (_, wctx, vp, pid) =
-                    resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
-                check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
-                let slug = wctx.as_ref().map(|c| c.slug.clone()).unwrap_or_default();
-                let rp = wctx
-                    .as_ref()
-                    .map(|c| c.root_path.clone())
-                    .unwrap_or_default();
-                (pid, slug, rp, vp)
-            } else {
+            let (pid, slug, root_path, vp) =
+                if sc == Scope::Global || ws.is_some() || pid_arg.is_some() {
+                    let (res_sc, wctx, vp, pid) =
+                        resolve_target(&ctx.layout, ws, pid_arg, sc, false)?;
+                    check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
+                    let slug = if res_sc == Scope::Global {
+                        GLOBAL_SLUG.to_string()
+                    } else {
+                        wctx.as_ref().map(|c| c.slug.clone()).unwrap_or_default()
+                    };
+                    let rp = wctx
+                        .as_ref()
+                        .map(|c| c.root_path.clone())
+                        .unwrap_or_default();
+                    (pid, slug, rp, vp)
+                } else {
                 let Some(picked) =
                     pick_ready_project_for_dream(&ctx.layout, cfg, now_ts(), &ctx.policy)?
                 else {

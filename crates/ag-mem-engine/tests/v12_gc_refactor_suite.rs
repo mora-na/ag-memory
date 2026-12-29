@@ -1550,4 +1550,122 @@ fn v12_review_round2_global_upsert_scope_slice_pagination_and_module_scope_escap
         "module_scope='app_1' must NOT match 'appX1/sub' via LIKE `_` wildcard: {ms_hits:?}"
     );
     assert_eq!(ms_hits[0].id, m_us.memory_id);
+
+    // 4. `VaultStore::list_module_gotchas` MUST also use binary range bounds (not unescaped LIKE):
+    //    seed enough memories so total_active > 12 (bypassing small-project suppression) and verify
+    //    `app_1` returns ONLY `app_1` gotcha and NEVER `appX1/sub` gotcha!
+    for i in 0..12 {
+        op_record(
+            &pv,
+            &proj.project_id,
+            &root,
+            &proj.slug,
+            &RecordRequest {
+                kind: MemoryKind::Convention,
+                title: format!("Filler convention number {i}"),
+                summary: format!("Distinct filler note {i} for threshold"),
+                why_context: format!("Ensure total_active > 12 ({i})"),
+                search_aliases: format!("filler_{i} threshold"),
+                ..RecordRequest::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+    }
+    let mod_gotchas = pv
+        .list_module_gotchas(&proj.project_id, "app_1", 10)
+        .unwrap();
+    assert_eq!(
+        mod_gotchas.len(),
+        1,
+        "list_module_gotchas('app_1') must NOT match 'appX1/sub' via LIKE `_` wildcard: {mod_gotchas:?}"
+    );
+    assert_eq!(mod_gotchas[0].0, m_us.memory_id);
+
+    // 5. `search_cold_archived_like` MUST escape `_` in query tokens (ESCAPE '\') so `q_7`
+    //    does NOT match `qX7`!
+    let c_us = op_record(
+        &pv,
+        &proj.project_id,
+        &root,
+        &proj.slug,
+        &RecordRequest {
+            kind: MemoryKind::Gotcha,
+            title: "Cold q_7 literal marker".into(),
+            summary: "Archived entry containing literal q_7 identifier".into(),
+            why_context: "Test cold LIKE escape".into(),
+            search_aliases: "q_7 cold".into(),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let c_other = op_record(
+        &pv,
+        &proj.project_id,
+        &root,
+        &proj.slug,
+        &RecordRequest {
+            kind: MemoryKind::Gotcha,
+            title: "Cold qX7 decoy marker".into(),
+            summary: "Archived entry containing qX7 instead of underscore".into(),
+            why_context: "Must not match q_7 via LIKE wildcard".into(),
+            search_aliases: "qX7 cold".into(),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    for cid in [&c_us.memory_id, &c_other.memory_id] {
+        pv.conn()
+            .execute(
+                "UPDATE memories SET status = 'cold_archived' WHERE id = ?1",
+                [cid],
+            )
+            .unwrap();
+    }
+    let cold_hits = ag_mem_engine::search_vault(
+        &pv,
+        &proj.project_id,
+        &ag_mem_engine::SearchOptions {
+            query: "q_7".into(),
+            include_cold: true,
+            current_branch: "main".into(),
+            default_branch: "main".into(),
+            limit: 10,
+            project_slug: proj.slug.clone(),
+            ..ag_mem_engine::SearchOptions::default()
+        },
+        &cfg,
+        None,
+        now,
+    )
+    .unwrap();
+    let cold_ids: Vec<&str> = cold_hits.iter().map(|h| h.id.as_str()).collect();
+    assert!(
+        cold_ids.contains(&c_us.memory_id.as_str()),
+        "cold search must find literal q_7: {cold_ids:?}"
+    );
+    assert!(
+        !cold_ids.contains(&c_other.memory_id.as_str()),
+        "cold search for 'q_7' must NOT match 'qX7' via unescaped `_`: {cold_ids:?}"
+    );
+
+    // 6. `read_code_slice` exact-boundary check: when lines 1..2 equal EXACTLY 8192 bytes
+    //    followed by `\n` and line 3, BOTH lines 1 and 2 must be preserved without dropping line 2.
+    let exact_l1 = "a".repeat(4096);
+    let exact_l2 = "b".repeat(4095); // 4096 + 1 ('\n') + 4095 == 8192 bytes
+    let exact_l3 = "line_three_marker";
+    std::fs::write(
+        format!("{root}/src/slice/exact_8k_boundary.rs"),
+        format!("{exact_l1}\n{exact_l2}\n{exact_l3}\n"),
+    )
+    .unwrap();
+    let s_exact =
+        read_code_slice(&pv, &lid_p, &root, "src/slice/exact_8k_boundary.rs", 1, 10).unwrap();
+    assert_eq!(s_exact["line_count"], 2);
+    assert_eq!(s_exact["end_line"], 2);
+    assert_eq!(s_exact["truncated_by_bytes"], true);
+    assert_eq!(s_exact["next_start_line"], 3);
+    assert_eq!(s_exact["content"].as_str().unwrap().len(), 8192);
 }

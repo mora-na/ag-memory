@@ -1,6 +1,6 @@
 {
   "name": "@mora-na/ag-memory-darwin-x64",
-  "version": "10.2.1",
+  "version": "10.2.2",
   "description": "Prebuilt macOS Intel (x86_64) binary for @mora-na/ag-memory",
   "license": "MIT",
   "os": [

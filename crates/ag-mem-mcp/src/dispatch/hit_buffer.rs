@@ -224,11 +224,9 @@ impl HitBuffer {
             if !vp.exists() {
                 continue;
             }
-            let scope_key = vp
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("__default__");
-            let mtx = self.scope_locks.get(scope_key);
+            let scope_key = ScopeLockTable::canonical_vault_key(&vp)
+                .unwrap_or_else(|| "__default__".to_string());
+            let mtx = self.scope_locks.get(&scope_key);
             let _guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
 
             let batch_args: Vec<(String, i64, i64)> =

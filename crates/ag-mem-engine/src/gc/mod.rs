@@ -902,7 +902,11 @@ pub fn read_code_slice(
                 cut -= 1;
             }
             let prefix = &redacted_full[..cut];
-            if let Some(last_nl) = prefix.rfind('\n') {
+            if redacted_full.as_bytes().get(cut) == Some(&b'\n') {
+                // `prefix` already ends right on a complete line boundary.
+                let line_cnt = 1 + prefix.as_bytes().iter().filter(|&&b| b == b'\n').count();
+                (prefix.to_string(), redacted, line_cnt, true)
+            } else if let Some(last_nl) = prefix.rfind('\n') {
                 let kept = &prefix[..last_nl];
                 let line_cnt = 1 + kept.as_bytes().iter().filter(|&&b| b == b'\n').count();
                 (kept.to_string(), redacted, line_cnt, true)

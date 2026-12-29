@@ -416,15 +416,6 @@ pub(super) fn resolve_record_write_target(
     })
 }
 
-fn canonical_vault_lock_key(vp: &std::path::Path) -> Option<String> {
-    let fname = vp.file_name().and_then(|n| n.to_str())?;
-    if fname == "__global__.db" {
-        Some("__global__".to_string())
-    } else {
-        Some(fname.to_string())
-    }
-}
-
 fn resolve_single_vault_lock_key(
     ctx: &McpContext,
     ws: Option<&str>,
@@ -436,7 +427,7 @@ fn resolve_single_vault_lock_key(
     }
     if ws.is_some_and(|s| !s.trim().is_empty()) || pid_arg.is_some_and(|s| !s.trim().is_empty()) {
         if let Ok((_, _, vp, _)) = resolve_target(&ctx.layout, ws, pid_arg, scope, false) {
-            if let Some(k) = canonical_vault_lock_key(&vp) {
+            if let Some(k) = ScopeLockTable::canonical_vault_key(&vp) {
                 return Some(k);
             }
         }
@@ -459,7 +450,7 @@ pub fn write_scope_keys(ctx: &McpContext, tool_name: &str, args: &Value) -> Vec<
             if plan.scope == Scope::Global {
                 return vec!["__global__".to_string()];
             }
-            if let Some(k) = canonical_vault_lock_key(&plan.vault_path) {
+            if let Some(k) = ScopeLockTable::canonical_vault_key(&plan.vault_path) {
                 return vec![k];
             }
         }
@@ -467,12 +458,21 @@ pub fn write_scope_keys(ctx: &McpContext, tool_name: &str, args: &Value) -> Vec<
     if tool_name == "mutate"
         && args.get("action").and_then(Value::as_str) == Some("transfer")
     {
+        let src_scope = if args
+            .get("scope")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("global"))
+        {
+            Scope::Global
+        } else {
+            Scope::Project
+        };
         let (ws, _) = ctx.effective_workspace(args);
         let pid_arg = args.get("project_id").and_then(Value::as_str);
         let dst_ws = args.get("target_workspace_path").and_then(Value::as_str);
         let dst_pid = args.get("target_project_id").and_then(Value::as_str);
         let mut keys = Vec::new();
-        if let Some(k) = resolve_single_vault_lock_key(ctx, ws, pid_arg, Scope::Project) {
+        if let Some(k) = resolve_single_vault_lock_key(ctx, ws, pid_arg, src_scope) {
             keys.push(k);
         }
         if let Some(k) = resolve_single_vault_lock_key(ctx, dst_ws, dst_pid, Scope::Project) {
@@ -509,7 +509,7 @@ pub fn write_scope_keys(ctx: &McpContext, tool_name: &str, args: &Value) -> Vec<
             .filter(|s| !s.trim().is_empty())
         {
             if let Ok((vp, _)) = find_vault_for_lease(ctx, None, None, lid) {
-                if let Some(k) = canonical_vault_lock_key(&vp) {
+                if let Some(k) = ScopeLockTable::canonical_vault_key(&vp) {
                     return vec![k];
                 }
             }

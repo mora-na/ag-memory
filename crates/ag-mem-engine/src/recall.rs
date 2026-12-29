@@ -4,8 +4,8 @@ use crate::scoring::{
 use ag_mem_store::VaultStore;
 use ag_mem_text::{
     char_trigrams, expand_concepts_by_slot, fnv1a_64, fts_oov_pair_expr, is_cjk,
-    normalize_module_scope_query, tokenize_query, tokenize_query_slots, QueryTokenKind,
-    SynonymsStore,
+    module_scope_prefix_bounds, normalize_module_scope_query, tokenize_query, tokenize_query_slots,
+    QueryTokenKind, SynonymsStore,
 };
 use ag_mem_types::{
     path_matches_prefix, AppResult, Config, DriftStatus, MemoryKind, MemoryStatus, Scope,
@@ -440,12 +440,13 @@ fn query_fts_candidates(
         let p_eq = bind_vals.len() + 1;
         let p_lo = bind_vals.len() + 2;
         let p_hi = bind_vals.len() + 3;
+        let (lo, hi) = module_scope_prefix_bounds(&ms);
         sql.push_str(&format!(
             " AND (ms.module_scope = ?{p_eq} OR (ms.module_scope >= ?{p_lo} AND ms.module_scope < ?{p_hi}))"
         ));
         bind_vals.push(ms.clone().into());
-        bind_vals.push(format!("{ms}/").into());
-        bind_vals.push(format!("{ms}0").into());
+        bind_vals.push(lo.into());
+        bind_vals.push(hi.into());
     }
 
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {
@@ -533,12 +534,13 @@ fn search_cold_archived_like(
         let p_eq = binds.len() + 1;
         let p_lo = binds.len() + 2;
         let p_hi = binds.len() + 3;
+        let (lo, hi) = module_scope_prefix_bounds(&ms);
         sql.push_str(&format!(
             " AND (ms.module_scope = ?{p_eq} OR (ms.module_scope >= ?{p_lo} AND ms.module_scope < ?{p_hi}))"
         ));
         binds.push(ms.clone().into());
-        binds.push(format!("{ms}/").into());
-        binds.push(format!("{ms}0").into());
+        binds.push(lo.into());
+        binds.push(hi.into());
     }
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {
         let def_br = if opts.default_branch.trim().is_empty() {
@@ -573,12 +575,17 @@ fn search_cold_archived_like(
     if !tokens.is_empty() {
         let mut ors = Vec::new();
         for tok in tokens.iter().take(6) {
-            let p = format!("%{tok}%");
+            let escaped = tok
+                .to_ascii_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let p = format!("%{escaped}%");
             let idx = binds.len() + 1;
             ors.push(format!(
-                "(LOWER(m.title) LIKE ?{idx} OR LOWER(m.summary) LIKE ?{idx} OR LOWER(m.search_aliases) LIKE ?{idx})"
+                "(LOWER(m.title) LIKE ?{idx} ESCAPE '\\' OR LOWER(m.summary) LIKE ?{idx} ESCAPE '\\' OR LOWER(m.search_aliases) LIKE ?{idx} ESCAPE '\\')"
             ));
-            binds.push(p.to_ascii_lowercase().into());
+            binds.push(p.into());
         }
         sql.push_str(&format!(" AND ({})", ors.join(" OR ")));
     }
@@ -688,12 +695,13 @@ fn browse_vault_without_query(
         let p_eq = bind_vals.len() + 1;
         let p_lo = bind_vals.len() + 2;
         let p_hi = bind_vals.len() + 3;
+        let (lo, hi) = module_scope_prefix_bounds(&ms);
         sql.push_str(&format!(
             " AND (ms.module_scope = ?{p_eq} OR (ms.module_scope >= ?{p_lo} AND ms.module_scope < ?{p_hi}))"
         ));
         bind_vals.push(ms.clone().into());
-        bind_vals.push(format!("{ms}/").into());
-        bind_vals.push(format!("{ms}0").into());
+        bind_vals.push(lo.into());
+        bind_vals.push(hi.into());
     }
 
     if !opts.include_cross_branch && !opts.current_branch.is_empty() && opts.current_branch != "*" {

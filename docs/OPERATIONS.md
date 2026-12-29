@@ -1,4 +1,4 @@
-# `ag-memory` Operations Runbook (v10.2.1 / Schema v12 / Config v4 / Envelope v5)
+# `ag-memory` Operations Runbook (v10.2.2 / Schema v12 / Config v4 / Envelope v5)
 
 ## 1. Installation & PATH
 
