@@ -171,12 +171,12 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             npm_pkg: ag-memory-darwin-arm64
             expected_file_re: "Mach-O 64-bit executable arm64"
             can_exec_native: true
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             npm_pkg: ag-memory-darwin-x64
             expected_file_re: "Mach-O 64-bit executable x86_64"
             can_exec_native: false
