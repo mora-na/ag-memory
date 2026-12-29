@@ -288,7 +288,7 @@ fn is_excluded_workspace_with_data(path: &Path, data_dir: Option<&Path>) -> bool
     let s = real.to_string_lossy();
     if matches!(
         s.as_ref(),
-        "/" | "/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp" | "/var" | "/private/var" | "/Users"
+        "/" | "/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp" | "/var" | "/private/var" | "/Users" | "/home"
     ) {
         return true;
     }
@@ -309,6 +309,7 @@ fn is_excluded_workspace_with_data(path: &Path, data_dir: Option<&Path>) -> bool
             ".docker",
             "Library/Keychains",
             ".Trash",
+            ".local/share/Trash",
         ];
         for rel in home_prefixes {
             let blocked = std::fs::canonicalize(real_home.join(rel))
@@ -348,7 +349,16 @@ fn is_excluded_workspace_with_data(path: &Path, data_dir: Option<&Path>) -> bool
             return true;
         }
     }
-    s.contains("/.Trash/") || s.ends_with("/.Trash")
+    if let Ok(trash_dir) = crate::fs_sec::resolve_trash_dir() {
+        let rt = canonicalize_or_normalize(&trash_dir);
+        if real == rt || real.starts_with(&rt) {
+            return true;
+        }
+    }
+    s.contains("/.Trash/")
+        || s.ends_with("/.Trash")
+        || s.contains("/.local/share/Trash/")
+        || s.ends_with("/.local/share/Trash")
 }
 
 fn is_excluded_workspace(path: &Path) -> bool {

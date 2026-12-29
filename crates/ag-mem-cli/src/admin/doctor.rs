@@ -9,7 +9,7 @@ use ag_mem_store::{
     move_to_trash, OpenProfile, RuntimeStore, VaultStore, WorkspacePolicy,
 };
 use ag_mem_text::SynonymsStore;
-use ag_mem_types::{now_ts, AppResult, DataLayout, CONFIG_VERSION, SCHEMA_VERSION};
+use ag_mem_types::{now_ts, sha256_hex, AppResult, DataLayout, CONFIG_VERSION, SCHEMA_VERSION};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -135,6 +135,89 @@ fn verify_mcp_config(
         "unexpanded_plugin_root": is_unexpanded,
         "has_ag_memory_dir_env": val.pointer("/mcpServers/store/env/AG_MEMORY_DIR").is_some(),
     }))
+}
+
+fn read_binary_version_str(path: &Path) -> Option<String> {
+    let out = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace()
+        .find(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(ToString::to_string)
+}
+
+fn check_plugin_binary_skew(plugin_dir: &Path) -> serde_json::Value {
+    let plugin_bin = plugin_dir.join("bin/ag-memory");
+    let current_ver = env!("CARGO_PKG_VERSION").to_string();
+    let current_exe = std::env::current_exe().ok();
+    let current_hash = current_exe
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|b| sha256_hex(&b));
+
+    let plugin_bin_hash = std::fs::read(&plugin_bin).ok().map(|b| sha256_hex(&b));
+    let plugin_bin_ver = if plugin_bin.is_file() {
+        read_binary_version_str(&plugin_bin)
+    } else {
+        None
+    };
+    let plugin_json_ver = std::fs::read_to_string(plugin_dir.join("plugin.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(ToString::to_string));
+
+    let mut issues: Vec<String> = Vec::new();
+    if !plugin_bin.is_file() {
+        issues.push(format!("plugin binary missing at {}", plugin_bin.display()));
+    } else {
+        if let Some(ref pver) = plugin_bin_ver {
+            if pver != &current_ver {
+                issues.push(format!(
+                    "plugin binary version ({pver}) differs from running CLI ({current_ver})"
+                ));
+            }
+            if let Some(ref pjver) = plugin_json_ver {
+                if pjver != pver {
+                    issues.push(format!(
+                        "plugin.json version ({pjver}) differs from plugin binary version ({pver})"
+                    ));
+                }
+            }
+        } else {
+            issues.push("failed to execute plugin binary --version".to_string());
+        }
+        if let (Some(ref ch), Some(ref ph)) = (&current_hash, &plugin_bin_hash) {
+            if ch != ph {
+                issues.push(
+                    "plugin binary sha256 differs from running CLI binary".to_string(),
+                );
+            }
+        }
+    }
+
+    let ok = issues.is_empty();
+    serde_json::json!({
+        "check": "plugin_binary_skew",
+        "ok": ok,
+        "cli_version": current_ver,
+        "plugin_bin_version": plugin_bin_ver,
+        "plugin_json_version": plugin_json_ver,
+        "issues": issues,
+        "hint": if ok {
+            None
+        } else {
+            Some(format!(
+                "run 'ag-memory install --target {}' to re-sync plugin binary and assets",
+                plugin_dir.display()
+            ))
+        },
+    })
 }
 
 fn check_orphan_plugin_data(layout: &DataLayout) -> Option<String> {
@@ -361,6 +444,7 @@ pub fn cmd_doctor(
     if !rt_ok || !rt_ver_ok || !gv_ok || !gv_ver_ok || !tel_ok {
         ok_all = false;
     }
+    let neither_db = !layout.runtime_db().exists() && !layout.global_vault_db().exists();
     checks.push(serde_json::json!({
         "check": "storage_planes",
         "ok": rt_ok && rt_ver_ok && gv_ok && gv_ver_ok && tel_ok,
@@ -374,6 +458,11 @@ pub fn cmd_doctor(
         "telemetry_schema_version": tel_ver,
         "data_dir": layout.root.display().to_string(),
         "orphan_plugin_data_warning": check_orphan_plugin_data(layout),
+        "hint": if neither_db {
+            Some("Data directory not initialized yet; run 'ag-memory init' first")
+        } else {
+            None
+        },
     }));
 
     // 4. Project vaults + independent sidecar_sandbox & sidecar_config checks
@@ -827,6 +916,13 @@ pub fn cmd_doctor(
             ok_all = false;
         }
         checks.push(mcp_check);
+
+        // Dual-dimension plugin binary skew check (catches brew/npm upgrades & half-applied installs)
+        let skew_check = check_plugin_binary_skew(&pd);
+        if !skew_check["ok"].as_bool().unwrap_or(false) {
+            ok_all = false;
+        }
+        checks.push(skew_check);
     }
 
     // 6. Optional cross-project attribution check (fix ONLY rehomes split WAL; never auto-transfers memories)

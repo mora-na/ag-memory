@@ -1,0 +1,48 @@
+{
+  "name": "@mora-na/ag-memory",
+  "version": "10.1.0",
+  "description": "Offline, zero-ML, zero-network SQLite WAL/FTS5 project & global memory engine for AI coding agents (MCP + CLI)",
+  "license": "MIT",
+  "mcpName": "io.github.mora-na/ag-memory",
+  "bin": {
+    "ag-memory": "bin/ag-memory.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mora-na/ag-memory.git",
+    "directory": "npm/ag-memory"
+  },
+  "homepage": "https://github.com/mora-na/ag-memory",
+  "bugs": {
+    "url": "https://github.com/mora-na/ag-memory/issues"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "memory",
+    "sqlite",
+    "fts5",
+    "coding-agent",
+    "codex",
+    "claude-code",
+    "cursor",
+    "antigravity"
+  ],
+  "optionalDependencies": {
+    "@mora-na/ag-memory-darwin-arm64": "10.1.0",
+    "@mora-na/ag-memory-darwin-x64": "10.1.0",
+    "@mora-na/ag-memory-linux-x64": "10.1.0",
+    "@mora-na/ag-memory-linux-arm64": "10.1.0"
+  }
+}

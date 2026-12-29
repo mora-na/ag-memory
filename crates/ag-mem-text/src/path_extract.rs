@@ -176,21 +176,21 @@ mod tests {
 
     #[test]
     fn extracts_abs_and_file_uris_while_respecting_negation_and_anchors() {
-        let txt = "Fix /Users/panpan/work/projects/ag-memory/src/lib.rs:42 and file:///Users/panpan/work/projects/ag-memory/Cargo.toml#L10-L12 (do NOT touch /Users/panpan/work/projects/bdcgl_new/pom.xml). Also ignore /opt/homebrew/bin/cargo and 不要修改 /Users/panpan/work/projects/zk-new/README.md.";
+        let txt = "Fix /Users/dev/work/projects/ag-memory/src/lib.rs:42 and file:///Users/dev/work/projects/ag-memory/Cargo.toml#L10-L12 (do NOT touch /Users/dev/work/projects/repo_alpha/pom.xml). Also ignore /opt/homebrew/bin/cargo and 不要修改 /Users/dev/work/projects/repo_beta/README.md.";
         let paths = extract_explicit_paths_from_text(txt);
         assert_eq!(
             paths,
             vec![
-                "/Users/panpan/work/projects/ag-memory/src/lib.rs",
-                "/Users/panpan/work/projects/ag-memory/Cargo.toml",
+                "/Users/dev/work/projects/ag-memory/src/lib.rs",
+                "/Users/dev/work/projects/ag-memory/Cargo.toml",
             ]
         );
     }
 
     #[test]
     fn new_sentence_clears_prior_negation_window() {
-        let txt = "Do not touch /Users/panpan/work/projects/bdcgl_new. Now edit /Users/panpan/work/projects/ag-memory/Cargo.toml";
+        let txt = "Do not touch /Users/dev/work/projects/repo_alpha. Now edit /Users/dev/work/projects/ag-memory/Cargo.toml";
         let paths = extract_explicit_paths_from_text(txt);
-        assert_eq!(paths, vec!["/Users/panpan/work/projects/ag-memory/Cargo.toml"]);
+        assert_eq!(paths, vec!["/Users/dev/work/projects/ag-memory/Cargo.toml"]);
     }
 }

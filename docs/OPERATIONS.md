@@ -1,4 +1,4 @@
-# `ag-memory` Operations Runbook (v10.0.0 / Schema v12 / Config v4 / Envelope v5)
+# `ag-memory` Operations Runbook (v10.1.0 / Schema v12 / Config v4 / Envelope v5)
 
 ## 1. Installation & PATH
 
@@ -109,11 +109,13 @@ Commands: `ag-memory synonyms check | show | init | test "<query>"`.
 
 `ag-memory restore` intentionally fails closed (`SCHEMA_MISMATCH`) on an older snapshot so mismatched planes are never mixed. To roll back cleanly using the pre-migration backup created at `${DATA_DIR}/backups/pre-v12-<ts>/`:
 
-1. Move the live v12 data planes aside using `safe-trash` (never `rm`):
+1. Move the live v12 data planes aside reversibly (to Trash on macOS/Linux, or a backup folder — never `rm`):
    ```bash
-   safe-trash "${DATA_DIR}/runtime.db" "${DATA_DIR}/runtime.db-wal" "${DATA_DIR}/runtime.db-shm" \
+   # macOS:
+   /usr/bin/trash "${DATA_DIR}/runtime.db" "${DATA_DIR}/runtime.db-wal" "${DATA_DIR}/runtime.db-shm" \
      "${DATA_DIR}/telemetry.db" "${DATA_DIR}/telemetry.db-wal" "${DATA_DIR}/telemetry.db-shm" \
      "${DATA_DIR}/config.toml" "${DATA_DIR}/vaults"/*.db "${DATA_DIR}/vaults"/*.db-wal "${DATA_DIR}/vaults"/*.db-shm
+   # Linux: replace `/usr/bin/trash` with `gio trash` (or `trash-put`), or `mv` them to a timestamped backup directory.
    ```
    *(Skip any `-wal`/`-shm` files that do not exist.)*
 2. Restore the full pre-v12 snapshot (all 3 planes + config):

@@ -592,7 +592,7 @@ pub fn partition_pending_wal_sessions(
         non_noise_pending += evs.len();
         let min_ts = evs.first().map(|e| e.created_at).unwrap_or(0);
         let last_stop_idx = evs.iter().rposition(|e| e.event_type == "turn_stop");
-        let has_open_tail = last_stop_idx.is_none_or(|i| i + 1 < evs.len());
+        let has_open_tail = last_stop_idx.map_or(true, |i| i + 1 < evs.len());
 
         if !has_open_tail || force_hot || cfg.gc.quiescence_sec <= 0 {
             out.eligible.push((min_ts, cid, evs));
@@ -679,7 +679,7 @@ pub(crate) fn compute_session_signal_score(evs: &[WalEventRecord]) -> (f64, bool
     let last_stop_pos = order
         .iter()
         .rposition(|&i| evs[i].event_type == "turn_stop");
-    let has_open_tail = last_stop_pos.is_none_or(|p| p + 1 < order.len());
+    let has_open_tail = last_stop_pos.map_or(true, |p| p + 1 < order.len());
     let completed_ts = last_stop_pos
         .map(|p| evs[order[p]].created_at)
         .unwrap_or(0);

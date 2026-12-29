@@ -30,7 +30,7 @@ pub use code_anchor::{
 pub use config_store::ConfigStore;
 pub use fs_sec::{
     assert_not_symlink, ensure_dir_secure, evict_old_backups, move_to_trash, open_file_nofollow,
-    write_file_atomic_secure, BackupEvictionReport,
+    resolve_trash_dir, write_file_atomic_secure, BackupEvictionReport,
 };
 pub use git_ctx::{
     allowed_workspaces_from_env, canonical_remote_hash_from_url, ctx_from_project_record,

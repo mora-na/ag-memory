@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Version, Secret Scan & Schema Checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check single-source versions
+        run: bash scripts/bump-version.sh --check
+
+      - name: Run gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+      - name: Validate server.json syntax & schema fields
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          data = json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))
+          assert data["$schema"] == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+          assert data["name"].startswith("io.github.")
+          pkg = data["packages"][0]
+          assert pkg["transport"]["type"] == "stdio"
+          assert pkg["packageArguments"] == [{"type": "positional", "value": "mcp"}]
+          print("server.json basic schema checks OK")
+          PY
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Verify no hard-delete syscalls in src/
+        run: |
+          if grep -rnE 'remove_file|remove_dir_all|libc::unlink' crates/*/src/ | grep -vE ':[0-9]+:[[:space:]]*//'; then
+            echo "ERROR: hard-delete call found in crates/*/src/" >&2
+            exit 1
+          fi

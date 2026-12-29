@@ -93,8 +93,10 @@ pub(super) fn tool_search(
     let mut resolved_slug = String::new();
 
     let mut resolved_scope_out = scope;
+    let mut used_default_ws = false;
     if scope == Scope::Project {
-        let ws = args.get("workspace_path").and_then(Value::as_str);
+        let (ws, used_def) = ctx.effective_workspace(args);
+        used_default_ws = used_def;
         let pid_arg = args.get("project_id").and_then(Value::as_str);
         let (res_sc, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
         resolved_scope_out = res_sc;
@@ -277,6 +279,9 @@ pub(super) fn tool_search(
     if !search_warnings.is_empty() {
         out_val["warnings"] = json!(search_warnings);
     }
+    if used_default_ws {
+        out_val["default_workspace_used"] = json!(true);
+    }
     Ok(out_val)
 }
 
@@ -333,12 +338,13 @@ pub(super) fn tool_get(
             .unwrap_or("project"),
     )
     .map_err(AppError::invalid)?;
+    let (ws_eff, used_default_ws) = ctx.effective_workspace(args);
+    let pid_arg = args.get("project_id").and_then(Value::as_str);
     let (mut pv_opt, root_path, resolved_pid, resolved_slug) = if scope == Scope::Project
-        && (args.get("workspace_path").is_some() || args.get("project_id").is_some())
+        && (ws_eff.is_some() || pid_arg.is_some())
     {
-        let ws = args.get("workspace_path").and_then(Value::as_str);
-        let pid_arg = args.get("project_id").and_then(Value::as_str);
-        let (_, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, Scope::Project, false)?;
+        let (_, wctx, vp, pid) =
+            resolve_target(&ctx.layout, ws_eff, pid_arg, Scope::Project, false)?;
         let rp = wctx
             .as_ref()
             .map(|c| c.root_path.clone())
@@ -409,6 +415,9 @@ pub(super) fn tool_get(
             detail_json: json!({ "count": hit_targets.len() }).to_string(),
             ..ToolMetricRecord::default()
         });
+    }
+    if used_default_ws {
+        val["default_workspace_used"] = json!(true);
     }
     Ok(val)
 }

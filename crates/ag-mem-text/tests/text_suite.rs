@@ -176,12 +176,17 @@ fn security_engine_no_false_positives_and_linear_time() {
     // Must catch real Tier-1 & Tier-2 secrets
     let secrets = [
         "AKIAIOSFODNN7EXAMPLE",
-        "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234",
-        "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890",
-        "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
-        "postgres://admin:S3cr3tP@ssw0rd99@db.internal:5432/app",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "api_secret = \"aB9$kL2mN8pQ4rS7tU1vW5xY3zZ6qW\"",
+        concat!("ghp_", "1234567890abcdefghij", "klmnopqrstuvwxyz1234"),
+        concat!("sk-proj-", "abcdefghijklmnopqrst", "uvwxyz1234567890"),
+        concat!(
+            "Authorization: Bearer ",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        ),
+        concat!("postgres://", "admin:S3cr3tP@ssw0rd99", "@db.internal:5432/app"),
+        concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
+        concat!("api_secret = ", "\"aB9$kL2mN8pQ4rS7tU1vW5xY3zZ6qW\""),
     ];
     for sec in secrets {
         assert!(contains_secret(sec), "missed secret: {sec}");
@@ -240,43 +245,47 @@ fn security_prefilter_zero_false_negatives_across_all_45_rules_and_tier2() {
         ),
         (
             "github_pat_classic",
-            "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+            concat!("ghp_", "1234567890abcdef", "ghijklmnopqrstuvwxyz"),
         ),
-        ("github_pat_fine", "github_pat_1234567890abcdefghijkl"),
-        ("gitlab_pat", "glpat-1234567890abcdefghij"),
-        ("gitlab_runner", "glrt-1234567890abcdefghij"),
-        ("openai_key", "sk-1234567890abcdefghijklmn"),
-        ("anthropic_key", "sk-ant-1234567890abcdefghijklmn"),
+        ("github_pat_fine", concat!("github_pat_", "1234567890abcdef", "ghijkl")),
+        ("gitlab_pat", concat!("glpat-", "1234567890abcdef", "ghij")),
+        ("gitlab_runner", concat!("glrt-", "1234567890abcdef", "ghij")),
+        ("openai_key", concat!("sk-", "1234567890abcdef", "ghijklmn")),
+        ("anthropic_key", concat!("sk-ant-", "1234567890abcdef", "ghijklmn")),
         (
             "google_api_key",
-            "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            concat!("AIzaSy", "A1234567890abcdef", "ghijklmnopqrstuv"),
         ),
-        ("slack_token", "xoxb-1234567890abcdefgh"),
-        ("slack_app_token", "xapp-1-1234567890abcdefghij"),
+        ("slack_token", concat!("xoxb-", "1234567890abcdef", "gh")),
+        ("slack_app_token", concat!("xapp-1-", "1234567890abcdef", "ghij")),
         (
             "slack_webhook",
-            "https://hooks.slack.com/services/T12345678/B12345678/1234567890abcdefghij",
+            concat!(
+                "https://hooks.slack.com/services/",
+                "T12345678/B12345678/",
+                "1234567890abcdefghij"
+            ),
         ),
-        ("stripe_live_key", "sk_live_1234567890abcdefghij"),
-        ("stripe_webhook", "whsec_1234567890abcdefghijklmn"),
+        ("stripe_live_key", concat!("sk_live_", "1234567890abcdef", "ghij")),
+        ("stripe_webhook", concat!("whsec_", "1234567890abcdef", "ghijklmn")),
         (
             "twilio_key",
             concat!("SK", "0123456789abcdef", "0123456789abcdef"),
         ),
         (
             "sendgrid_key",
-            "SG.0123456789abcdef.0123456789abcdefghijklmn",
+            concat!("SG.", "0123456789abcdef.", "0123456789abcdefghijklmn"),
         ),
         (
             "mailgun_key",
             concat!("key-", "0123456789abcdef", "0123456789abcdef"),
         ),
-        ("npm_token", "npm_1234567890abcdefghijklmnopqrst"),
+        ("npm_token", concat!("npm_", "1234567890abcdef", "ghijklmnopqrst")),
         (
             "pypi_token",
-            "pypi-AgEI1234567890abcdefghijklmnopqrst",
+            concat!("pypi-AgEI", "1234567890abcdef", "ghijklmnopqrst"),
         ),
-        ("huggingface_token", "hf_1234567890abcdefghijklmn"),
+        ("huggingface_token", concat!("hf_", "1234567890abcdef", "ghijklmn")),
         (
             "supabase_token",
             "sbp_0123456789abcdef0123456789abcdef",
@@ -294,10 +303,13 @@ fn security_prefilter_zero_false_negatives_across_all_45_rules_and_tier2() {
             "discord_webhook",
             "https://discord.com/api/webhooks/1234567890123456/1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN",
         ),
-        ("private_key_pem", "-----BEGIN PRIVATE KEY-----"),
+        (
+            "private_key_pem",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+        ),
         (
             "jwt_token",
-            "eyJ0123456789.eyJ0123456789.0123456789",
+            concat!("eyJ0123456789.", "eyJ0123456789.", "0123456789"),
         ),
         ("db_uri_creds", "amqp://a:123456@"),
         ("http_basic_url_creds", "http://a:12345678@h"),
@@ -357,7 +369,11 @@ fn security_prefilter_zero_false_negatives_across_all_45_rules_and_tier2() {
         ),
         (
             "age_secret_key",
-            "AGE-SECRET-KEY-1QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHCE",
+            concat!(
+                "AGE-SECRET-KEY-",
+                "1QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L",
+                "QPZRY9X8GF2TVDW0S3JN54KHCE"
+            ),
         ),
     ];
     assert_eq!(

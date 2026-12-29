@@ -284,7 +284,7 @@ fn cli_end_to_end_lifecycle_pin_guard_hooks_and_plugin_manifest() {
     assert_eq!(gl_check["ok"], true, "gitleaks check failed: {gl_check}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn pty_anti_bypass_blocks_script_and_python_pty_even_with_clean_env() {
     let dir = tempfile::tempdir().unwrap();
@@ -311,13 +311,10 @@ fn pty_anti_bypass_blocks_script_and_python_pty_even_with_clean_env() {
         }
     };
 
-    // 1. `/usr/bin/script` PTY wrapper with ALL agent env vars stripped MUST be blocked!
-    let mut script_cmd = Command::new("/usr/bin/script");
-    clear_agent_envs(&mut script_cmd);
-    script_cmd.args([
-        "-q",
-        "/dev/null",
-        bin(),
+    // 1. `script` PTY wrapper with ALL agent env vars stripped MUST be blocked!
+    // BSD `script` (macOS) takes `-q /dev/null <cmd> <args...>`;
+    // util-linux `script` (Linux) takes `-q -e -c <shell-cmd> /dev/null`.
+    let add_pin_args = [
         "--data-dir",
         data_dir.to_str().unwrap(),
         "add-pin",
@@ -333,7 +330,26 @@ fn pty_anti_bypass_blocks_script_and_python_pty_even_with_clean_env() {
         "Security test",
         "--aliases",
         "pty bypass test",
-    ]);
+    ];
+    #[cfg(target_os = "macos")]
+    let mut script_cmd = {
+        let mut cmd = Command::new("/usr/bin/script");
+        cmd.arg("-q").arg("/dev/null").arg(bin()).args(add_pin_args);
+        cmd
+    };
+    #[cfg(target_os = "linux")]
+    let mut script_cmd = {
+        let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let mut parts = Vec::with_capacity(add_pin_args.len() + 1);
+        parts.push(sh_quote(bin()));
+        parts.extend(add_pin_args.iter().map(|a| sh_quote(a)));
+        let joined = parts.join(" ");
+        let mut cmd = Command::new("script");
+        cmd.args(["-q", "-e", "-c", &joined, "/dev/null"]);
+        cmd
+    };
+    clear_agent_envs(&mut script_cmd);
+    script_cmd.stdin(std::process::Stdio::null());
     let script_out = script_cmd.output().unwrap();
     assert!(
         !script_out.status.success(),
@@ -371,6 +387,7 @@ sys.exit(os.waitstatus_to_exitcode(status))
 "#;
     let mut py_cmd = Command::new("python3");
     clear_agent_envs(&mut py_cmd);
+    py_cmd.stdin(std::process::Stdio::null());
     py_cmd.args([
         "-c",
         py_script,
@@ -682,7 +699,11 @@ fn cli_full_matrix_install_config_synonyms_lifecycle_closure_and_restore() {
         std::env::var("PATH").unwrap_or_default()
     );
 
+    let fake_home = dir.path().join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
     let inst = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
         .env("PATH", &path_with_fake)
         .args([
             "--data-dir",
@@ -717,7 +738,14 @@ fn cli_full_matrix_install_config_synonyms_lifecycle_closure_and_restore() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|v| v.as_str().unwrap_or("").contains(".Trash")));
+        .any(|v| {
+            let s = v.as_str().unwrap_or("");
+            if cfg!(target_os = "macos") {
+                s.contains(".Trash")
+            } else {
+                s.ends_with("/Trash") || s.contains("/Trash/")
+            }
+        }));
     assert!(!sc_json["sandbox"]["read_only_paths"]
         .as_array()
         .unwrap()
@@ -879,7 +907,11 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
         std::env::var("PATH").unwrap_or_default()
     );
 
+    let fake_home = dir.path().join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
     let inst = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
         .env("PATH", &path_with_fake)
         .args([
             "--data-dir",
@@ -939,6 +971,9 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
 
     // Doctor passes on installed plugin AND catches extra untracked file!
     let doc_ok = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
+        .env("PATH", &path_with_fake)
         .args([
             "--data-dir",
             data_dir.to_str().unwrap(),
@@ -1019,7 +1054,7 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
         .collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "ag-memory_store");
-    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "10.0.0");
+    assert_eq!(lines[0]["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
 
     // Backup v2 -> Record -> Atomic staging restore -> verify reverted
@@ -1136,5 +1171,217 @@ fn v7_ac2_ac23_mcp_binary_handshake_legacy_trash_cron_tz_and_backup_v2_restore()
         hyp.status.success(),
         "hyphen free-text record failed: {}",
         String::from_utf8_lossy(&hyp.stderr)
+    );
+}
+
+#[test]
+fn doctor_detects_plugin_binary_skew_and_schema_newer_than_binary_error_is_actionable() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let plugin_dir = dir.path().join("plugin");
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    // Auto-detect --source from cwd when omitted
+    let inst = Command::new(bin())
+        .current_dir(repo_root)
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "install",
+            "--target",
+            plugin_dir.to_str().unwrap(),
+            "--binary",
+            bin(),
+            "--no-sidecar",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inst.status.success(),
+        "install auto-source failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+
+    // Fresh install has zero skew
+    let doc_ok = Command::new(bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "doctor",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            dir.path().join("no_sidecar").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let j_ok: Value = serde_json::from_slice(&doc_ok.stdout).unwrap();
+    let skew_ok = j_ok["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "plugin_binary_skew")
+        .expect("plugin_binary_skew check present");
+    assert_eq!(skew_ok["ok"], true, "skew check failed: {skew_ok}");
+
+    // Tamper plugin.json version -> plugin_binary_skew MUST report ok == false
+    let mut pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("plugin.json")).unwrap())
+            .unwrap();
+    pj["version"] = serde_json::json!("99.0.0");
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&pj).unwrap(),
+    )
+    .unwrap();
+    let doc_skew = Command::new(bin())
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "doctor",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--sidecar-dir",
+            dir.path().join("no_sidecar").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let j_skew: Value = serde_json::from_slice(&doc_skew.stdout).unwrap();
+    let skew_bad = j_skew["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "plugin_binary_skew")
+        .unwrap();
+    assert_eq!(skew_bad["ok"], false, "expected skew mismatch: {skew_bad}");
+    assert_eq!(j_skew["ok"], false);
+
+    // Schema newer than binary MUST emit actionable re-sync guidance
+    let newer_db = dir.path().join("newer.db");
+    let conn = rusqlite::Connection::open(&newer_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+         INSERT INTO vault_meta VALUES ('schema_version', '999');",
+    )
+    .unwrap();
+    let err = ag_mem_store::schema::init_vault_schema(&conn).unwrap_err();
+    assert_eq!(err.code(), ag_mem_types::ErrorCode::SchemaMismatch);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("newer than this binary") && msg.contains("ag-memory install"),
+        "unexpected error msg: {msg}"
+    );
+}
+
+#[test]
+fn pure_mcp_zero_init_cold_start_and_doctor_ok() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("fresh_mcp_data"); // intentionally does NOT exist yet!
+    let repo_dir = dir.path().join("cold_repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::write(repo_dir.join(".ag-memory-root"), "").unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["--data-dir", data_dir.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in [
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "resources/read",
+                "params": { "uri": "memory://projects" }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "inspect", "arguments": { "action": "status" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "record", "arguments": {
+                    "workspace_path": repo_dir.to_str().unwrap(),
+                    "kind": "decision",
+                    "title": "Cold start test",
+                    "summary": "Verify zero-init pure MCP cold start works",
+                    "why_context": "First-run UX guarantee"
+                }}
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "search", "arguments": {
+                    "workspace_path": repo_dir.to_str().unwrap(),
+                    "query": "cold start"
+                }}
+            }),
+        ] {
+            writeln!(stdin, "{req}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "mcp stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5, "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(lines[0]["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(lines[1]["result"]["contents"].is_array());
+    assert!(lines[2]["result"]["content"].is_array());
+    assert_eq!(lines[3]["result"]["isError"], false);
+    assert_eq!(lines[4]["result"]["isError"], false);
+
+    // Doctor MUST report ok: true right after pure MCP cold start without ever running `ag-memory init`!
+    let fake_home = dir.path().join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let doc = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "doctor",
+            "--sidecar-dir",
+            dir.path().join("no_sidecar").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let j: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(j["ok"], true, "doctor failed after cold MCP start: {j}");
+
+    // Unwritable / non-directory data root MUST fail fast with exit code 1 and clear diagnostic.
+    let bad_root = dir.path().join("occupied_file");
+    std::fs::write(&bad_root, b"not a directory").unwrap();
+    let bad_mcp = Command::new(bin())
+        .env_remove("AG_MEMORY_DEFAULT_WORKSPACE")
+        .env_remove("AG_MEMORY_ALLOWED_WORKSPACES")
+        .args(["--data-dir", bad_root.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        !bad_mcp.status.success(),
+        "mcp must fail fast when data directory cannot be initialized"
+    );
+    assert_eq!(bad_mcp.status.code(), Some(1));
+    let bad_stderr = String::from_utf8_lossy(&bad_mcp.stderr);
+    assert!(
+        bad_stderr.contains("failed to initialize data directory"),
+        "expected init failure diagnostic on stderr, got: {bad_stderr}"
     );
 }

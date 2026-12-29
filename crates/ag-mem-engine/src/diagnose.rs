@@ -256,7 +256,7 @@ pub fn op_diagnose(
             plans
                 .into_iter()
                 .filter(|p| {
-                    project_id.is_none_or(|t| p.src_project_id == t || p.dst_project_id == t)
+                    project_id.map_or(true, |t| p.src_project_id == t || p.dst_project_id == t)
                 })
                 .count()
         })

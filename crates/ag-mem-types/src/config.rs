@@ -920,7 +920,7 @@ mod tests {
         let raw_v2 = r#"
 config_version = 2
 [gc]
-sidecar_read_only_paths = ["/Users/panpan/work/projects"]
+sidecar_read_only_paths = ["/Users/dev/work/projects"]
 spawn_guard_sec = 300
 [optimizer]
 enabled = true

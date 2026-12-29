@@ -115,7 +115,7 @@ fn ac4_scope_mismatch_catches_5_gemini_samples_and_spares_repo_memories() {
     assert!(!ok.mismatched, "repo-anchored memory must NOT false-positive");
 }
 
-/// AC-5: 23 boilerplate parroting bodies (bdcgl_new pattern) + 14 normal bodies
+/// AC-5: 23 boilerplate parroting bodies (repetitive template pattern) + 14 normal bodies
 #[test]
 fn ac5_body_information_gain_catches_23_boilerplate_and_spares_14_normal() {
     let mut boilerplate_caught = 0usize;
@@ -261,9 +261,9 @@ fn ac9_three_zone_index_map_200_memories_under_2400_chars() {
         &RecordRequest {
             scope: Scope::Global,
             kind: MemoryKind::Convention,
-            title: "全局 safe-trash 删除规范".to_string(),
-            summary: "禁止 rm，统一使用 safe-trash".to_string(),
-            search_aliases: "safe-trash delete rm 删除规范".to_string(),
+            title: "全局 trash 删除规范".to_string(),
+            summary: "禁止 rm，统一使用 trash 移入回收站".to_string(),
+            search_aliases: "trash delete rm 删除规范".to_string(),
             importance: 5,
             ..RecordRequest::default()
         },

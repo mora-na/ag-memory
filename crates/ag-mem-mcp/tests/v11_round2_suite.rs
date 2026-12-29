@@ -16,7 +16,7 @@ fn setup_two_repos() -> (tempfile::TempDir, DataLayout, PathBuf, PathBuf) {
     let layout = DataLayout::new(dir.path().join("data"));
     ensure_data_layout(&layout).unwrap();
 
-    let repo_a = dir.path().join("bdcgl_new");
+    let repo_a = dir.path().join("repo_alpha");
     std::fs::create_dir_all(repo_a.join("src/main/java/com/acme")).unwrap();
     std::fs::write(repo_a.join("pom.xml"), "<project></project>\n").unwrap();
     std::fs::write(
@@ -51,7 +51,7 @@ fn quality_gate_checks_real_disk_existence_and_respects_unreadable_roots() {
         "Use /opt/homebrew/bin/brew on macOS",
         "Local workstation environment note",
         "",
-        "bdcgl_new",
+        "repo_alpha",
     );
     assert!(
         rep_missing.mismatched,
@@ -67,7 +67,7 @@ fn quality_gate_checks_real_disk_existence_and_respects_unreadable_roots() {
         "Use /opt/homebrew/bin/brew on macOS",
         "Local workstation environment note",
         "",
-        "bdcgl_new",
+        "repo_alpha",
     );
     assert!(
         !rep_offline.mismatched,
@@ -585,4 +585,143 @@ fn crash_safe_wal_rehome_preserves_chronology_skips_native_cmd_and_prepare_dream
         .map(Result::unwrap)
         .collect();
     assert_eq!(a_pending_types, vec!["cmd_fail"]);
+}
+
+#[test]
+fn resolve_target_remains_fail_closed_and_default_workspace_is_safe_and_consistent() {
+    let (_dir, layout, repo_a, repo_b) = setup_two_repos();
+    let root_a = repo_a.to_string_lossy().into_owned();
+    let b_file = repo_b
+        .join("crates/core/src/attribution.rs")
+        .to_string_lossy()
+        .into_owned();
+    let _ = resolve_workspace(&root_a, None).unwrap();
+    let _ = resolve_workspace(&repo_b.to_string_lossy(), None).unwrap();
+
+    // 1. resolve_target MUST still return MissingScope when workspace_path & project_id are omitted
+    let err = ag_mem_engine::resolve_target(&layout, None, None, Scope::Project, false)
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::MissingScope);
+
+    // 2. McpContext with opt-in default_workspace == repo_a
+    let ctx_def = McpContext::with_policy_and_default(
+        layout.clone(),
+        WorkspacePolicy::Unrestricted,
+        Some(root_a.clone()),
+    );
+    let cancel = CancelToken::new();
+
+    // write_scope_keys MUST match explicit workspace_path for record / mutate / tier0_sweep
+    let lock_def_rec = write_scope_keys(&ctx_def, "record", &json!({ "kind": "gotcha" }));
+    let lock_exp_rec = write_scope_keys(
+        &ctx_def,
+        "record",
+        &json!({ "kind": "gotcha", "workspace_path": root_a }),
+    );
+    assert_eq!(lock_def_rec, lock_exp_rec);
+
+    let lock_def_mut = write_scope_keys(&ctx_def, "mutate", &json!({ "action": "archive" }));
+    let lock_exp_mut = write_scope_keys(
+        &ctx_def,
+        "mutate",
+        &json!({ "action": "archive", "workspace_path": root_a }),
+    );
+    assert_eq!(lock_def_mut, lock_exp_mut);
+
+    let lock_def_swp = write_scope_keys(&ctx_def, "gc_ops", &json!({ "action": "tier0_sweep" }));
+    let lock_exp_swp = write_scope_keys(
+        &ctx_def,
+        "gc_ops",
+        &json!({ "action": "tier0_sweep", "workspace_path": root_a }),
+    );
+    assert_eq!(lock_def_swp, lock_exp_swp);
+
+    // Record project memory using default workspace -> succeeds and sets default_workspace_used=true
+    let rec = dispatch_tool(
+        &ctx_def,
+        "record",
+        &json!({
+            "kind": "decision",
+            "title": "Billing lock timeout",
+            "summary": "Use 30s distributed lock TTL for billing updates",
+            "why_context": "Prevents deadlock under transient DB hiccups",
+            "paths": ["src/main/java/com/acme/BillingApp.java"]
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(rec["default_workspace_used"], true, "rec: {rec}");
+    let mid = rec["memory_id"].as_str().unwrap().to_string();
+
+    // Global record still works cleanly and does NOT claim default_workspace_used
+    let grec = dispatch_tool(
+        &ctx_def,
+        "record",
+        &json!({
+            "scope": "global",
+            "kind": "convention",
+            "title": "Shared test rule",
+            "summary": "Run focused tests before opening a pull request",
+            "why_context": "Keeps CI feedback fast"
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert!(grec.get("default_workspace_used").is_none());
+    let gid = grec["memory_id"].as_str().unwrap().to_string();
+
+    // Search -> Get finds BOTH project memory and global memory via default workspace
+    let sr = dispatch_tool(&ctx_def, "search", &json!({ "query": "billing lock" }), &cancel).unwrap();
+    assert_eq!(sr["default_workspace_used"], true);
+    assert!(sr["hits"].as_array().unwrap().iter().any(|h| h["id"] == mid));
+
+    let gr = dispatch_tool(&ctx_def, "get", &json!({ "ids": [mid, gid] }), &cancel).unwrap();
+    assert_eq!(gr["default_workspace_used"], true);
+    assert_eq!(gr["memories"].as_array().unwrap().len(), 2, "get: {gr}");
+
+    // Foreign path under default_workspace MUST fail closed with CROSS_PROJECT_MISMATCH (no silent auto-redirect!)
+    let ctx_b_seed = McpContext::with_policy(layout.clone(), WorkspacePolicy::Unrestricted);
+    let _ = dispatch_tool(
+        &ctx_b_seed,
+        "record",
+        &json!({
+            "workspace_path": repo_b.to_string_lossy(),
+            "kind": "architecture",
+            "title": "Seed B",
+            "summary": "Register repo_b for ownership detection",
+            "why_context": "Ensures sibling project exists",
+            "paths": ["crates/core/src/attribution.rs"]
+        }),
+        &cancel,
+    )
+    .unwrap();
+
+    let foreign_err = dispatch_tool(
+        &ctx_def,
+        "record",
+        &json!({
+            "kind": "gotcha",
+            "title": "Wrong repo path",
+            "summary": "Must fail closed when default_workspace points to repo_a",
+            "why_context": "Never silently redirect under implicit default workspace",
+            "paths": [b_file]
+        }),
+        &cancel,
+    )
+    .unwrap_err();
+    assert_eq!(foreign_err.code(), ErrorCode::CrossProjectMismatch);
+
+    // Mutate via default workspace works cleanly
+    let mut_out = dispatch_tool(
+        &ctx_def,
+        "mutate",
+        &json!({
+            "action": "feedback",
+            "memory_id": mid,
+            "verdict": "useful"
+        }),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(mut_out["default_workspace_used"], true);
 }

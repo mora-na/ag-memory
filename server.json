@@ -1,0 +1,49 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.mora-na/ag-memory",
+  "title": "ag-memory",
+  "description": "Zero-ML, zero-network local SQLite WAL/FTS5 project & global memory engine for AI coding agents",
+  "version": "10.1.0",
+  "repository": {
+    "url": "https://github.com/mora-na/ag-memory",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@mora-na/ag-memory",
+      "version": "10.1.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "AG_MEMORY_DIR",
+          "description": "Override local SQLite data directory (default: ~/.local/share/ag-memory)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "AG_MEMORY_DEFAULT_WORKSPACE",
+          "description": "Optional default workspace path for single-repo MCP clients (omit for multi-root fail-closed safety)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "AG_MEMORY_ALLOWED_WORKSPACES",
+          "description": "Optional colon-separated allowlist of permitted workspace directories (fail-closed when set)",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,766 @@
+name: Release
+
+# Security invariant: NEVER trigger from issue_comment or pull_request_target (npm OIDC safety).
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v10.1.0; dispatch from that Tag ref for OIDC/SLSA binding)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256_AMD64: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  GITLEAKS_SHA256_ARM64: "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+  MCP_PUBLISHER_VERSION: "v1.8.48"
+  MCP_PUBLISHER_SHA256_AMD64: "480095a6fff36b0e55ab1298098d998460af706dc290d35be22629b81abb0f7d"
+  MCP_PUBLISHER_SHA256_ARM64: "c9c0e41e4bdad80ed65b5edd4c7c6297176d426120b32ebdb375e6dba835904f"
+
+jobs:
+  preflight:
+    name: Preflight Gates
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+
+      - name: Extract and verify tag vs manifests
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "ERROR: invalid release tag '$TAG' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          VER="${BASH_REMATCH[1]}"
+          TAG_SHA="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [[ "$TAG_SHA" != "$HEAD_SHA" ]]; then
+            echo "ERROR: checked out HEAD ($HEAD_SHA) != tag ${TAG} ($TAG_SHA)" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${GITHUB_REF}" != "refs/tags/${TAG}" ]]; then
+            echo "::warning::workflow_dispatch ran from '${GITHUB_REF}' instead of 'refs/tags/${TAG}'; re-run with 'Use workflow from: Tag ${TAG}' for strict OIDC/SLSA attestation binding."
+          fi
+          bash scripts/bump-version.sh --check
+          CARGO_VER="$(python3 -c 'import re,pathlib; t=pathlib.Path("Cargo.toml").read_text(); print(re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", t).group(1))')"
+          if [[ "$VER" != "$CARGO_VER" ]]; then
+            echo "ERROR: tag version ($VER) != Cargo.toml ($CARGO_VER)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Secret scan (gitleaks tree + history)
+        run: |
+          TMPG="$(mktemp -d)"
+          trap 'rm -rf "$TMPG"' EXIT
+          case "$(uname -m)" in
+            x86_64)
+              GL_ARCH="x64"
+              GL_SHA="$GITLEAKS_SHA256_AMD64"
+              ;;
+            aarch64|arm64)
+              GL_ARCH="arm64"
+              GL_SHA="$GITLEAKS_SHA256_ARM64"
+              ;;
+            *)
+              echo "ERROR: unsupported runner arch $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          TARBALL="gitleaks_${GITLEAKS_VERSION}_linux_${GL_ARCH}.tar.gz"
+          curl -fsSL -o "${TMPG}/${TARBALL}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${TARBALL}"
+          echo "${GL_SHA}  ${TMPG}/${TARBALL}" | sha256sum -c -
+          tar -xzf "${TMPG}/${TARBALL}" -C "$TMPG" gitleaks
+          chmod +x "${TMPG}/gitleaks"
+          # Scan both the checked-out repository tree and full git history (tag pushes can have empty event commits).
+          "${TMPG}/gitleaks" dir --redact --config .gitleaks.toml .
+          "${TMPG}/gitleaks" git --redact --config .gitleaks.toml .
+
+      - name: Validate server.json offline schema & fields
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - "$VER" <<'PY'
+          import json, pathlib, sys
+          ver = sys.argv[1]
+          data = json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))
+          assert data["$schema"] == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+          assert data["name"] == "io.github.mora-na/ag-memory"
+          assert data["version"] == ver, f"server.json version={data['version']} != {ver}"
+          pkg = data["packages"][0]
+          assert pkg["registryType"] == "npm"
+          assert pkg["identifier"] == "@mora-na/ag-memory"
+          assert pkg["version"] == ver, f"server.json packages[0].version={pkg['version']} != {ver}"
+          assert pkg["transport"]["type"] == "stdio"
+          assert pkg["packageArguments"] == [{"type": "positional", "value": "mcp"}]
+          print(f"server.json offline checks OK ({ver})")
+          PY
+
+      - name: Verify no hard-delete syscalls in src/
+        run: |
+          if grep -rnE 'remove_file|remove_dir_all|libc::unlink' crates/*/src/ | grep -vE ':[0-9]+:[[:space:]]*//'; then
+            echo "ERROR: hard-delete call found in crates/*/src/" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy and unit/integration tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
+
+      - name: Validate server.json with mcp-publisher (online Registry gate)
+        if: ${{ vars.ENABLE_MCP_REGISTRY == 'true' }}
+        run: |
+          TMPM="$(mktemp -d)"
+          trap 'rm -rf "$TMPM"' EXIT
+          case "$(uname -m)" in
+            x86_64)
+              MCP_ARCH="amd64"
+              MCP_SHA="$MCP_PUBLISHER_SHA256_AMD64"
+              ;;
+            aarch64|arm64)
+              MCP_ARCH="arm64"
+              MCP_SHA="$MCP_PUBLISHER_SHA256_ARM64"
+              ;;
+            *)
+              echo "ERROR: unsupported runner arch $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          TARBALL="mcp-publisher_linux_${MCP_ARCH}.tar.gz"
+          curl -fsSL -o "${TMPM}/${TARBALL}" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${TARBALL}"
+          echo "${MCP_SHA}  ${TMPM}/${TARBALL}" | sha256sum -c -
+          tar -xzf "${TMPM}/${TARBALL}" -C "$TMPM" mcp-publisher
+          chmod +x "${TMPM}/mcp-publisher"
+          "${TMPM}/mcp-publisher" validate server.json
+
+  build-matrix:
+    name: Build (${{ matrix.target }})
+    needs: preflight
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            npm_pkg: ag-memory-darwin-arm64
+            expected_file_re: "Mach-O 64-bit executable arm64"
+            can_exec_native: true
+          - target: x86_64-apple-darwin
+            os: macos-14
+            npm_pkg: ag-memory-darwin-x64
+            expected_file_re: "Mach-O 64-bit executable x86_64"
+            can_exec_native: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            npm_pkg: ag-memory-linux-x64
+            expected_file_re: "ELF 64-bit LSB.*x86-64"
+            can_exec_native: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            npm_pkg: ag-memory-linux-arm64
+            expected_file_re: "ELF 64-bit LSB.*ARM aarch64"
+            can_exec_native: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.commit_sha }}
+
+      - name: Install musl tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked -p ag-mem-cli --target ${{ matrix.target }}
+
+      - name: Verify architecture & sign (macOS ad-hoc Stage 1)
+        if: runner.os == 'macOS'
+        env:
+          EXPECTED_FILE_RE: ${{ matrix.expected_file_re }}
+        run: |
+          BIN="target/${{ matrix.target }}/release/ag-memory"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          if ! printf '%s\n' "$FILE_OUT" | grep -qE "$EXPECTED_FILE_RE"; then
+            echo "ERROR: unexpected macOS binary architecture (expected /${EXPECTED_FILE_RE}/)" >&2
+            exit 1
+          fi
+          codesign --force --sign - "$BIN"
+          codesign --verify --verbose=2 "$BIN"
+
+      - name: Verify architecture & static linkage (Linux)
+        if: runner.os == 'Linux'
+        env:
+          EXPECTED_FILE_RE: ${{ matrix.expected_file_re }}
+        run: |
+          BIN="target/${{ matrix.target }}/release/ag-memory"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          if ! printf '%s\n' "$FILE_OUT" | grep -qE "$EXPECTED_FILE_RE"; then
+            echo "ERROR: unexpected Linux binary architecture (expected /${EXPECTED_FILE_RE}/)" >&2
+            exit 1
+          fi
+          LDD_OUT="$(LC_ALL=C ldd "$BIN" 2>&1 || true)"
+          echo "$LDD_OUT"
+          if ! printf '%s\n' "$LDD_OUT" | grep -qE "not a dynamic executable|statically linked"; then
+            echo "ERROR: expected statically linked musl binary, found dynamic dependencies" >&2
+            exit 1
+          fi
+          if readelf -d "$BIN" 2>/dev/null | grep -q '(NEEDED)'; then
+            echo "ERROR: ELF binary declares dynamic NEEDED libraries" >&2
+            readelf -d "$BIN" >&2
+            exit 1
+          fi
+
+      - name: Native smoke test (init + strict doctor JSON)
+        if: ${{ matrix.can_exec_native }}
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          BIN="target/${{ matrix.target }}/release/ag-memory"
+          TMPD="$(mktemp -d)"
+          trap 'rm -rf "$TMPD"' EXIT
+          mkdir -p "$TMPD/home"
+          VER_OUT="$("$BIN" --version)"
+          echo "$VER_OUT"
+          printf '%s\n' "$VER_OUT" | grep -Fq "$VER"
+          HOME="$TMPD/home" "$BIN" --data-dir "$TMPD/data" init
+          HOME="$TMPD/home" "$BIN" --data-dir "$TMPD/data" doctor | python3 -c '
+          import json, sys
+          report = json.load(sys.stdin)
+          assert report.get("ok") is True, f"doctor top-level ok != true:\n{json.dumps(report, indent=2)}"
+          print(f"doctor OK ({len(report.get(\"checks\", []))} checks)")
+          '
+
+      - name: Package tarball with plugin assets
+        run: |
+          TAG="${{ needs.preflight.outputs.tag }}"
+          NAME="ag-memory-${TAG}-${{ matrix.target }}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}/share/ag-memory"
+          cp "target/${{ matrix.target }}/release/ag-memory" "${STAGE}/ag-memory"
+          chmod 755 "${STAGE}/ag-memory"
+          cp LICENSE README.md "${STAGE}/"
+          cp plugin.json hooks.json mcp_config.json README.md "${STAGE}/share/ag-memory/"
+          cp -r rules skills templates assets docs "${STAGE}/share/ag-memory/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+
+      - name: Tarball install auto-detect smoke test
+        if: ${{ matrix.can_exec_native }}
+        run: |
+          TAG="${{ needs.preflight.outputs.tag }}"
+          NAME="ag-memory-${TAG}-${{ matrix.target }}"
+          TARBALL_ABS="$(pwd)/dist/${NAME}.tar.gz"
+          TMPD="$(mktemp -d)"
+          trap 'rm -rf "$TMPD"' EXIT
+          mkdir -p "$TMPD/extract" "$TMPD/home"
+          tar -xzf "$TARBALL_ABS" -C "$TMPD/extract"
+          # Run from an unrelated directory with isolated HOME to verify `<exe_dir>/share/ag-memory` auto-detection.
+          (
+            cd "$TMPD"
+            HOME="$TMPD/home" XDG_DATA_HOME="$TMPD/home/.local/share" \
+              "$TMPD/extract/${NAME}/ag-memory" \
+              --data-dir "$TMPD/data" \
+              install --no-sidecar --target "$TMPD/plugin"
+          )
+          HOME="$TMPD/home" XDG_DATA_HOME="$TMPD/home/.local/share" \
+            "$TMPD/plugin/bin/ag-memory" \
+            --data-dir "$TMPD/data" \
+            doctor --plugin-dir "$TMPD/plugin" --sidecar-dir "$TMPD/no-sidecar" | python3 -c '
+          import json, sys
+          report = json.load(sys.stdin)
+          assert report.get("ok") is True, f"tarball install doctor failed:\n{json.dumps(report, indent=2)}"
+          print("tarball install + doctor OK")
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          retention-days: 7
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [preflight, build-matrix]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      sha_darwin_arm64: ${{ steps.sums.outputs.darwin_arm64 }}
+      sha_darwin_x64: ${{ steps.sums.outputs.darwin_x64 }}
+      sha_linux_x64: ${{ steps.sums.outputs.linux_x64 }}
+      sha_linux_arm64: ${{ steps.sums.outputs.linux_arm64 }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS.txt
+        id: sums
+        working-directory: dist
+        run: |
+          TAG="${{ needs.preflight.outputs.tag }}"
+          sha256sum *.tar.gz | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          echo "darwin_arm64=$(sha256sum ag-memory-${TAG}-aarch64-apple-darwin.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "darwin_x64=$(sha256sum ag-memory-${TAG}-x86_64-apple-darwin.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "linux_x64=$(sha256sum ag-memory-${TAG}-x86_64-unknown-linux-musl.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "linux_arm64=$(sha256sum ag-memory-${TAG}-aarch64-unknown-linux-musl.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SLSA Build Provenance attestations
+        uses: actions/attest@v4
+        with:
+          subject-path: "dist/*.tar.gz"
+
+      - name: Create or update GitHub Release (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT_SHA: ${{ needs.preflight.outputs.commit_sha }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; updating assets and ensuring published state"
+            gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --draft=false
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt \
+              --draft \
+              --target "$COMMIT_SHA" \
+              --title "ag-memory ${TAG}" \
+              --generate-notes
+            gh release edit "$TAG" --draft=false
+          fi
+
+  publish-homebrew:
+    name: Update Homebrew Tap
+    needs: [preflight, github-release]
+    if: ${{ vars.ENABLE_HOMEBREW_TAP == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: mora-na/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Render Formula/ag-memory.rb
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          SHA_DARWIN_ARM64: ${{ needs.github-release.outputs.sha_darwin_arm64 }}
+          SHA_DARWIN_X64: ${{ needs.github-release.outputs.sha_darwin_x64 }}
+          SHA_LINUX_ARM64: ${{ needs.github-release.outputs.sha_linux_arm64 }}
+          SHA_LINUX_X64: ${{ needs.github-release.outputs.sha_linux_x64 }}
+        run: |
+          mkdir -p tap/Formula
+          python3 - <<'PY'
+          import os, pathlib, textwrap
+
+          template = textwrap.dedent("""\
+          class AgMemory < Formula
+            desc "Offline SQLite WAL/FTS5 memory engine for AI coding agents"
+            homepage "https://github.com/mora-na/ag-memory"
+            version "__VER__"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/mora-na/ag-memory/releases/download/__TAG__/ag-memory-__TAG__-aarch64-apple-darwin.tar.gz"
+                sha256 "__SHA_DARWIN_ARM64__"
+              end
+              on_intel do
+                url "https://github.com/mora-na/ag-memory/releases/download/__TAG__/ag-memory-__TAG__-x86_64-apple-darwin.tar.gz"
+                sha256 "__SHA_DARWIN_X64__"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/mora-na/ag-memory/releases/download/__TAG__/ag-memory-__TAG__-aarch64-unknown-linux-musl.tar.gz"
+                sha256 "__SHA_LINUX_ARM64__"
+              end
+              on_intel do
+                url "https://github.com/mora-na/ag-memory/releases/download/__TAG__/ag-memory-__TAG__-x86_64-unknown-linux-musl.tar.gz"
+                sha256 "__SHA_LINUX_X64__"
+              end
+            end
+
+            def install
+              bin.install "ag-memory"
+              pkgshare.install Dir["share/ag-memory/*"]
+            end
+
+            def caveats
+              <<~EOS
+                For MCP-only clients (Codex, Claude Code, Cursor):
+                  #{opt_bin}/ag-memory mcp
+
+                For Antigravity full plugin (Hooks + 3-Zone Index + Dreaming Sidecar):
+                  #{opt_bin}/ag-memory install --target ~/.gemini/config/plugins/ag-memory
+
+                Re-run `ag-memory install --target ~/.gemini/config/plugins/ag-memory` after
+                `brew upgrade ag-memory` to keep the plugin binary in sync.
+              EOS
+            end
+
+            test do
+              require "json"
+              require "shellwords"
+              assert_match version.to_s, shell_output("#{Shellwords.escape(bin/"ag-memory")} --version")
+              data = testpath/"data"
+              system bin/"ag-memory", "--data-dir", data, "init"
+              report = JSON.parse(shell_output("#{Shellwords.escape(bin/"ag-memory")} --data-dir #{Shellwords.escape(data)} doctor"))
+              assert_equal true, report["ok"], "doctor failed: #{report}"
+            end
+          end
+          """)
+
+          replacements = {
+              "__VER__": os.environ["VER"],
+              "__TAG__": os.environ["TAG"],
+              "__SHA_DARWIN_ARM64__": os.environ["SHA_DARWIN_ARM64"],
+              "__SHA_DARWIN_X64__": os.environ["SHA_DARWIN_X64"],
+              "__SHA_LINUX_ARM64__": os.environ["SHA_LINUX_ARM64"],
+              "__SHA_LINUX_X64__": os.environ["SHA_LINUX_X64"],
+          }
+          rendered = template
+          for key, val in replacements.items():
+              assert val, f"missing env value for {key}"
+              rendered = rendered.replace(key, val)
+
+          assert "__" not in rendered, "unreplaced placeholder in rendered formula"
+          assert "`ag-memory install --target ~/.gemini/config/plugins/ag-memory`" in rendered
+          assert "`brew upgrade ag-memory`" in rendered
+          pathlib.Path("tap/Formula/ag-memory.rb").write_text(rendered, encoding="utf-8")
+          PY
+          ruby -c tap/Formula/ag-memory.rb
+
+      - name: Commit and push formula update
+        working-directory: tap
+        run: |
+          TAG="${{ needs.preflight.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/ag-memory.rb
+          git diff --cached --quiet || (git commit -m "ag-memory ${TAG}" && git push)
+
+  publish-npm:
+    name: Publish npm Packages (OIDC)
+    needs: [preflight, github-release]
+    if: ${{ vars.ENABLE_NPM_PUBLISH == 'true' }}
+    runs-on: ubuntu-24.04
+    environment: npm-release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.commit_sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      # NOTE: Do NOT set `registry-url` here; actions/setup-node writes an empty NODE_AUTH_TOKEN
+      # placeholder to .npmrc which interferes with npm Trusted Publishing (OIDC).
+      - name: Setup Node 24 (ships npm >= 11.5.1 for OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify npm version >= 11.5.1
+        run: |
+          NPM_VER="$(npm --version)"
+          echo "node=$(node --version) npm=${NPM_VER}"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) {
+              console.error("npm >= 11.5.1 required for Trusted Publishing OIDC, got " + process.argv[1]);
+              process.exit(1);
+            }
+          ' "$NPM_VER"
+
+      - name: Populate platform binaries with explicit chmod 755
+        run: |
+          TAG="${{ needs.preflight.outputs.tag }}"
+          TMP_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$TMP_STAGE"' EXIT
+          declare -A MAP=(
+            ["aarch64-apple-darwin"]="ag-memory-darwin-arm64"
+            ["x86_64-apple-darwin"]="ag-memory-darwin-x64"
+            ["x86_64-unknown-linux-musl"]="ag-memory-linux-x64"
+            ["aarch64-unknown-linux-musl"]="ag-memory-linux-arm64"
+          )
+          for TARGET in "${!MAP[@]}"; do
+            PKG="${MAP[$TARGET]}"
+            NAME="ag-memory-${TAG}-${TARGET}"
+            mkdir -p "npm/${PKG}/bin"
+            tar -xzf "dist/${NAME}.tar.gz" -C "$TMP_STAGE"
+            cp "${TMP_STAGE}/${NAME}/ag-memory" "npm/${PKG}/bin/ag-memory"
+            chmod 755 "npm/${PKG}/bin/ag-memory"
+            cp LICENSE "npm/${PKG}/LICENSE"
+          done
+          cp README.md LICENSE npm/ag-memory/
+          chmod 755 npm/ag-memory/bin/ag-memory.js
+
+      # NOTE: npm >= 11.5.1 with `id-token: write` performs OIDC Trusted Publishing and
+      # generates provenance automatically for public packages with `repository.url` + `repository.directory`.
+      - name: Publish 4 platform sub-packages (idempotent)
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          for PKG in ag-memory-darwin-arm64 ag-memory-darwin-x64 ag-memory-linux-x64 ag-memory-linux-arm64; do
+            SCOPE_PKG="@mora-na/${PKG}"
+            PUBLISHED_VER="$(npm view "${SCOPE_PKG}@${VER}" version 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ "$PUBLISHED_VER" == "$VER" ]]; then
+              echo "Skipping ${SCOPE_PKG}@${VER} (already published)"
+              continue
+            fi
+            npm publish "./npm/${PKG}" --access public
+          done
+
+      - name: Wait for platform packages to be visible on npm
+        run: |
+          VER="${{ needs.preflight.outputs.version }}"
+          for PKG in @mora-na/ag-memory-darwin-arm64 @mora-na/ag-memory-darwin-x64 @mora-na/ag-memory-linux-x64 @mora-na/ag-memory-linux-arm64; do
+            GOT_VER=""
+            for i in $(seq 1 24); do
+              GOT_VER="$(npm view "${PKG}@${VER}" version 2>/dev/null | tr -d '[:space:]' || true)"
+              if [[ "$GOT_VER" == "$VER" ]]; then
+                break
+              fi
+              sleep 5
+            done
+            if [[ "$GOT_VER" != "$VER" ]]; then
+              echo "ERROR: ${PKG}@${VER} not visible on npm after retry window (got '${GOT_VER}')" >&2
+              exit 1
+            fi
+            echo "Verified ${PKG}@${GOT_VER}"
+          done
+
+      - name: Publish main package @mora-na/ag-memory (idempotent)
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          PUBLISHED_VER="$(npm view "@mora-na/ag-memory@${VER}" version 2>/dev/null | tr -d '[:space:]' || true)"
+          if [[ "$PUBLISHED_VER" == "$VER" ]]; then
+            echo "Skipping @mora-na/ag-memory@${VER} (already published)"
+          else
+            npm publish ./npm/ag-memory --access public
+          fi
+
+      - name: End-to-end npx MCP round-trip & SIGTERM smoke test
+        run: |
+          VER="${{ needs.preflight.outputs.version }}"
+          GOT_MCP=""
+          for i in $(seq 1 24); do
+            GOT_MCP="$(npm view "@mora-na/ag-memory@${VER}" mcpName 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ "$GOT_MCP" == "io.github.mora-na/ag-memory" ]]; then
+              break
+            fi
+            sleep 5
+          done
+          if [[ "$GOT_MCP" != "io.github.mora-na/ag-memory" ]]; then
+            echo "ERROR: @mora-na/ag-memory@${VER} mcpName mismatch after retry window (got '${GOT_MCP}')" >&2
+            exit 1
+          fi
+          TMPD="$(mktemp -d)"
+          trap 'rm -rf "$TMPD"' EXIT
+          AG_MEMORY_DIR="$TMPD/data" python3 - "$VER" <<'PY'
+          import json, signal, subprocess, sys
+          ver = sys.argv[1]
+          p = subprocess.Popen(
+              ["npx", "-y", f"@mora-na/ag-memory@{ver}", "mcp"],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+              text=True, bufsize=1,
+          )
+          def send(obj):
+              p.stdin.write(json.dumps(obj) + "\n")
+              p.stdin.flush()
+              line = p.stdout.readline()
+              return json.loads(line)
+          init = send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1.0"}}})
+          assert init["result"]["serverInfo"]["name"] == "ag-memory_store", init
+          tools = send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+          assert len(tools["result"]["tools"]) == 6, tools
+          p.send_signal(signal.SIGTERM)
+          rc = p.wait(timeout=5)
+          assert rc == 0, f"expected clean SIGTERM exit 0, got {rc}"
+          print("npx MCP smoke test OK")
+          PY
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: [preflight, github-release, publish-npm]
+    if: >-
+      ${{
+        always()
+        && !cancelled()
+        && vars.ENABLE_MCP_REGISTRY == 'true'
+        && needs.preflight.result == 'success'
+        && needs.github-release.result == 'success'
+        && (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped')
+      }}
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.commit_sha }}
+
+      - name: Verify npm mcpName metadata is live
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          python3 - "$VER" <<'PY'
+          import json, sys, time, urllib.request
+
+          ver = sys.argv[1]
+          url = f"https://registry.npmjs.org/@mora-na%2Fag-memory/{ver}"
+          last_err = None
+          for attempt in range(1, 13):
+              try:
+                  with urllib.request.urlopen(url, timeout=15) as resp:
+                      meta = json.loads(resp.read().decode("utf-8"))
+                  if meta.get("mcpName") == "io.github.mora-na/ag-memory":
+                      print(f"Verified npm mcpName for @mora-na/ag-memory@{ver}")
+                      sys.exit(0)
+                  last_err = f"unexpected mcpName={meta.get('mcpName')!r}"
+              except Exception as exc:
+                  last_err = str(exc)
+              if attempt < 12:
+                  time.sleep(5)
+
+          print(f"ERROR: npm mcpName verification failed: {last_err}", file=sys.stderr)
+          sys.exit(1)
+          PY
+
+      - name: Validate and publish server.json via GitHub OIDC
+        run: |
+          TMPM="$(mktemp -d)"
+          trap 'rm -rf "$TMPM"' EXIT
+          case "$(uname -m)" in
+            x86_64)
+              MCP_ARCH="amd64"
+              MCP_SHA="$MCP_PUBLISHER_SHA256_AMD64"
+              ;;
+            aarch64|arm64)
+              MCP_ARCH="arm64"
+              MCP_SHA="$MCP_PUBLISHER_SHA256_ARM64"
+              ;;
+            *)
+              echo "ERROR: unsupported runner arch $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          TARBALL="mcp-publisher_linux_${MCP_ARCH}.tar.gz"
+          curl -fsSL -o "${TMPM}/${TARBALL}" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${TARBALL}"
+          echo "${MCP_SHA}  ${TMPM}/${TARBALL}" | sha256sum -c -
+          tar -xzf "${TMPM}/${TARBALL}" -C "$TMPM" mcp-publisher
+          chmod +x "${TMPM}/mcp-publisher"
+          "${TMPM}/mcp-publisher" validate server.json
+          "${TMPM}/mcp-publisher" login github-oidc
+          "${TMPM}/mcp-publisher" publish --skip-existing server.json
+
+      - name: Verify live Registry v0.1 version record (strict JSON match)
+        env:
+          VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          python3 - "$VER" <<'PY'
+          import json, sys, time, urllib.parse, urllib.request
+
+          ver = sys.argv[1]
+          name = "io.github.mora-na/ag-memory"
+          enc_name = urllib.parse.quote(name, safe="")
+          enc_ver = urllib.parse.quote(ver, safe="")
+          url = f"https://registry.modelcontextprotocol.io/v0.1/servers/{enc_name}/versions/{enc_ver}"
+
+          last_err = None
+          for attempt in range(1, 13):
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "ag-memory-release-verify"})
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                  srv = data.get("server") if isinstance(data, dict) and "server" in data else data
+                  meta = (data.get("_meta") or {}).get("io.modelcontextprotocol.registry/official") or {}
+                  if not isinstance(srv, dict):
+                      last_err = f"unexpected response shape: {type(srv).__name__}"
+                  elif srv.get("name") != name or srv.get("version") != ver:
+                      last_err = f"mismatch: name={srv.get('name')!r}, version={srv.get('version')!r}"
+                  elif meta and meta.get("status") != "active":
+                      last_err = f"unexpected registry status={meta.get('status')!r}"
+                  else:
+                      pkgs = srv.get("packages") or []
+                      if any(
+                          p.get("registryType") == "npm"
+                          and p.get("identifier") == "@mora-na/ag-memory"
+                          and p.get("version") == ver
+                          for p in pkgs
+                      ):
+                          print(f"Verified MCP Registry live record: {name}@{ver}")
+                          sys.exit(0)
+                      last_err = f"expected npm package @mora-na/ag-memory@{ver} missing in packages={pkgs!r}"
+              except Exception as exc:
+                  last_err = str(exc)
+              if attempt < 12:
+                  time.sleep(5)
+
+          print(f"ERROR: MCP Registry verification failed: {last_err}", file=sys.stderr)
+          sys.exit(1)
+          PY

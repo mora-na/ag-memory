@@ -69,7 +69,7 @@ fn setup_two_repos() -> (tempfile::TempDir, DataLayout, PathBuf, PathBuf) {
     let layout = DataLayout::new(dir.path().join("data"));
     ensure_data_layout(&layout).unwrap();
 
-    let repo_a = dir.path().join("bdcgl_new");
+    let repo_a = dir.path().join("repo_alpha");
     std::fs::create_dir_all(repo_a.join("src/main/java")).unwrap();
     std::fs::write(repo_a.join("pom.xml"), "<project></project>\n").unwrap();
     std::fs::write(repo_a.join("src/main/java/App.java"), "class App {}\n").unwrap();

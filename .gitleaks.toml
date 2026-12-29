@@ -1,0 +1,13 @@
+title = "ag-memory gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic secret-detector test fixtures (zero real credentials)"
+paths = [
+  '''^crates/ag-mem-text/tests/text_suite\.rs$''',
+  '''^crates/ag-mem-engine/tests/(v9_engine_suite|v12_gc_refactor_suite)\.rs$''',
+  '''^crates/ag-mem-text/src/security\.rs$''',
+  '''^tests/test_(p0_p1_evolution|v5_acceptance|v6_1_hardening)\.py$''',
+]

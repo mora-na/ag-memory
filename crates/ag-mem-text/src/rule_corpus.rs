@@ -58,14 +58,21 @@ impl RuleCorpus {
         }
     }
 
-    /// Discover always-on rule files from `~/.gemini/`, enabled plugins' `rules/*.md`,
-    /// and the optional project root `AGENTS.md` / `GEMINI.md`.
+    /// Discover always-on rule files from `~/.gemini/`, `~/.claude/CLAUDE.md`,
+    /// `~/.codex/AGENTS.md`, enabled plugins' `rules/*.md`, and the optional
+    /// project root `AGENTS.md` / `GEMINI.md` / `CLAUDE.md` (never `SKILL.md`).
     pub fn load_default(project_root: Option<&Path>) -> Self {
         let mut files: BTreeSet<PathBuf> = BTreeSet::new();
         if let Some(home) = dirs::home_dir() {
             let gem = home.join(".gemini");
             for rel in ["GEMINI.md", "AGENTS.md", "config/AGENTS.md", "config/GEMINI.md"] {
                 let p = gem.join(rel);
+                if p.is_file() {
+                    files.insert(p);
+                }
+            }
+            for rel in [".claude/CLAUDE.md", ".codex/AGENTS.md"] {
+                let p = home.join(rel);
                 if p.is_file() {
                     files.insert(p);
                 }
@@ -95,7 +102,7 @@ impl RuleCorpus {
             }
         }
         if let Some(root) = project_root {
-            for rel in ["AGENTS.md", "GEMINI.md"] {
+            for rel in ["AGENTS.md", "GEMINI.md", "CLAUDE.md"] {
                 let p = root.join(rel);
                 if p.is_file() {
                     files.insert(p);
@@ -242,7 +249,7 @@ mod tests {
         let agents = dir.path().join("AGENTS.md");
         std::fs::write(
             &agents,
-            "# Safety\nNever run rm or rmdir directly; always use safe-trash to move files to Trash atomically.\n",
+            "# Safety\nNever run rm or rmdir directly; always use trash to move files to Trash atomically.\n",
         )
         .unwrap();
         let skill = dir.path().join("SKILL.md");
@@ -258,7 +265,7 @@ mod tests {
             MemoryKind::Convention,
             false,
             "Never run rm or rmdir directly",
-            "Always use safe-trash to move files to Trash atomically",
+            "Always use trash to move files to Trash atomically",
             "",
         );
         assert!(dup.shadowed, "expected shadowed: {dup:?}");
@@ -268,7 +275,7 @@ mod tests {
             MemoryKind::Architecture,
             false,
             "Never run rm or rmdir directly",
-            "Always use safe-trash to move files to Trash atomically",
+            "Always use trash to move files to Trash atomically",
             "",
         );
         assert!(!arch.shadowed);

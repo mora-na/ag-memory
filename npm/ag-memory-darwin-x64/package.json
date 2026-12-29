@@ -1,0 +1,25 @@
+{
+  "name": "@mora-na/ag-memory-darwin-x64",
+  "version": "10.1.0",
+  "description": "Prebuilt macOS Intel (x86_64) binary for @mora-na/ag-memory",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "preferUnplugged": true,
+  "files": [
+    "bin/",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mora-na/ag-memory.git",
+    "directory": "npm/ag-memory-darwin-x64"
+  }
+}

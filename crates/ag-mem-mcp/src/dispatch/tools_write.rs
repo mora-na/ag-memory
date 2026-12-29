@@ -166,7 +166,11 @@ pub(super) fn tool_record(
     meta.project_id = pid.clone();
     meta.slug = resolved_slug.clone();
     emit_record_outcome_metrics(ctx, now, &pid, &resolved_slug, &req.title, &out);
-    Ok(serde_json::to_value(out)?)
+    let mut val = serde_json::to_value(out)?;
+    if plan.used_default_workspace {
+        val["default_workspace_used"] = json!(true);
+    }
+    Ok(val)
 }
 
 fn emit_record_outcome_metrics(
@@ -219,7 +223,7 @@ pub(super) fn tool_mutate(
             .unwrap_or("project"),
     )
     .map_err(AppError::invalid)?;
-    let ws = args.get("workspace_path").and_then(Value::as_str);
+    let (ws, used_default_ws) = ctx.effective_workspace(args);
     let pid_arg = args.get("project_id").and_then(Value::as_str);
     let (_, wctx, vp, pid) = resolve_target(&ctx.layout, ws, pid_arg, scope, false)?;
     check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
@@ -259,12 +263,16 @@ pub(super) fn tool_mutate(
         // keep_pin is ALWAYS false on MCP; pinned transfers require verified human CLI --keep-pin.
         let outcome =
             op_transfer_memory(&ctx.layout, &pid, &dst_pid, mid, false, &ctx.policy, cfg)?;
-        return Ok(serde_json::to_value(outcome)?);
+        let mut val = serde_json::to_value(outcome)?;
+        if used_default_ws {
+            val["default_workspace_used"] = json!(true);
+        }
+        return Ok(val);
     }
 
     let vault = VaultStore::open_with_profile_rw(&vp, OpenProfile::McpRw)?;
 
-    match action {
+    let mut out_val = match action {
         "update" => {
             let mid = args
                 .get("memory_id")
@@ -381,7 +389,11 @@ pub(super) fn tool_mutate(
             )
         }
         other => Err(AppError::invalid(format!("unknown mutate action: {other}"))),
+    }?;
+    if used_default_ws {
+        out_val["default_workspace_used"] = json!(true);
     }
+    Ok(out_val)
 }
 
 pub(super) fn tool_gc_ops(
@@ -405,8 +417,9 @@ pub(super) fn tool_gc_ops(
 
     match action {
         "tier0_sweep" => {
+            let (ws_eff, used_default_ws) = ctx.effective_workspace(args);
             let (res_sc, wctx, vp, pid) =
-                resolve_target(&ctx.layout, ws, pid_arg, sc, false)?;
+                resolve_target(&ctx.layout, ws_eff, pid_arg, sc, false)?;
             check_project_allowed(ctx, wctx.as_ref().map(|c| c.root_path.as_str()))?;
             meta.project_id = pid.clone();
             meta.slug = wctx
@@ -441,7 +454,11 @@ pub(super) fn tool_gc_ops(
                 cfg.drift.gc_sweep_deadline_sec * 1000,
                 &ctx.policy,
             )?;
-            Ok(serde_json::to_value(rep)?)
+            let mut val = serde_json::to_value(rep)?;
+            if used_default_ws {
+                val["default_workspace_used"] = json!(true);
+            }
+            Ok(val)
         }
         "prepare_dream" => {
             let model_tier = args

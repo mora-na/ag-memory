@@ -725,7 +725,7 @@ fn remote_url_normalization_and_project_root_qualification_gate() {
     assert!(ag_mem_store::normalize_git_remote_url("file:///tmp/repo").is_none());
     assert!(ag_mem_store::normalize_git_remote_url("/tmp/repo").is_none());
 
-    // Empty dir (like /Users/panpan/work/projects/gemini) MUST fail qualification gate
+    // Empty dir MUST fail qualification gate
     let dir = tempfile::tempdir().unwrap();
     let empty = dir.path().join("empty_ws");
     std::fs::create_dir_all(&empty).unwrap();

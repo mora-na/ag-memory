@@ -534,8 +534,8 @@ fn text_mentions_slug_outside_dotpath(low: &str, slug_low: &str) -> bool {
         let next = low[end..].chars().next();
         // Ignore `~/.gemini/` or `/.config/` style host dotfiles matching a short project slug
         let is_dotpath = prev == Some('.');
-        let left_ok = !is_dotpath && prev.is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        let right_ok = next.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let left_ok = !is_dotpath && prev.map_or(true, |c| !c.is_alphanumeric() && c != '_');
+        let right_ok = next.map_or(true, |c| !c.is_alphanumeric() && c != '_');
         if left_ok && right_ok {
             return true;
         }

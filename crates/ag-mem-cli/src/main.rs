@@ -7,7 +7,7 @@ use ag_mem_engine::{
     SearchOptions,
 };
 use ag_mem_hooks::run_hook_cli;
-use ag_mem_mcp::run_mcp_stdio;
+use ag_mem_mcp::run_mcp_stdio_with_default_workspace;
 use ag_mem_store::{
     ensure_data_layout, normalize_scope_branch, write_file_atomic_secure, OpenProfile,
     RuntimeStore, VaultStore, WorkspacePolicy,
@@ -125,7 +125,11 @@ enum Commands {
     /// Execute an Antigravity lifecycle hook (session-start | pre-invocation | post-tool-use | stop)
     Hook { mode: String },
     /// Run pure-std cancellable MCP stdio server
-    Mcp,
+    Mcp {
+        /// Optional default workspace root for single-repo MCP clients (precedence: --workspace > AG_MEMORY_DEFAULT_WORKSPACE)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Periodic GC gate check (coord_leases, priority-tiered Dreaming readiness, __global__ sweep, prune, backup, optional spawn)
     GcGate {
         #[arg(long, default_value = "cron")]
@@ -494,8 +498,9 @@ enum Commands {
     /// Install/sync plugin assets, native binary, data layout, and sidecar.json with MANIFEST.sha256
     #[command(visible_alias = "install-plugin")]
     Install {
+        /// Source directory containing plugin.json (auto-detected from ../share/ag-memory or ./ when omitted)
         #[arg(long)]
-        source: PathBuf,
+        source: Option<PathBuf>,
         #[arg(long)]
         target: PathBuf,
         #[arg(long)]
@@ -519,8 +524,8 @@ fn main() {
             let code = run_hook_cli(&mode, &layout);
             std::process::exit(code);
         }
-        Commands::Mcp => {
-            let code = run_mcp_stdio(layout);
+        Commands::Mcp { workspace } => {
+            let code = run_mcp_stdio_with_default_workspace(layout, workspace);
             std::process::exit(code);
         }
         other => match run_cli_cmd(other, &layout) {
@@ -1575,15 +1580,133 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
             no_sidecar,
         } => {
             let bin = binary.unwrap_or_else(admin::default_binary_path);
+            let resolved_source = match source {
+                Some(s) => s,
+                None => auto_detect_plugin_source(&bin)?,
+            };
             admin::cmd_install_plugin(
                 layout,
-                &source,
+                &resolved_source,
                 &bin,
                 &target,
                 sidecar_dir.as_deref(),
                 no_sidecar,
             )
         }
-        Commands::Hook { .. } | Commands::Mcp => unreachable!(),
+        Commands::Hook { .. } | Commands::Mcp { .. } => unreachable!(),
+    }
+}
+
+fn auto_detect_plugin_source(bin_path: &std::path::Path) -> AppResult<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    detect_plugin_source_from(bin_path, &cwd)
+}
+
+fn detect_plugin_source_from(
+    bin_path: &std::path::Path,
+    cwd: &std::path::Path,
+) -> AppResult<PathBuf> {
+    let resolved_bin = if bin_path.is_absolute() {
+        bin_path.to_path_buf()
+    } else {
+        cwd.join(bin_path)
+    };
+    let mut exe_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = resolved_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        exe_dirs.push(parent.to_path_buf());
+    }
+    if let Ok(canon_bin) = std::fs::canonicalize(&resolved_bin) {
+        if let Some(parent) = canon_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let p = parent.to_path_buf();
+            if !exe_dirs.iter().any(|existing| existing == &p) {
+                exe_dirs.push(p);
+            }
+        }
+    }
+
+    for exe_dir in &exe_dirs {
+        for rel in ["share/ag-memory", "../share/ag-memory"] {
+            let candidate = exe_dir.join(rel);
+            if candidate.join("plugin.json").is_file() {
+                return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+    }
+
+    if cwd.join("plugin.json").is_file() {
+        return Ok(std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()));
+    }
+
+    Err(AppError::invalid(
+        "could not auto-detect plugin source directory (checked <exe_dir>/share/ag-memory, <exe_dir>/../share/ag-memory, and ./); pass --source <dir>",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_plugin_source_supports_tarball_homebrew_symlink_and_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_cwd = dir.path().join("empty_cwd");
+        std::fs::create_dir_all(&empty_cwd).unwrap();
+
+        // 1. Extracted GitHub Release tarball layout: <exe_dir>/share/ag-memory/plugin.json
+        let tarball = dir.path().join("ag-memory-v10.1.0");
+        std::fs::create_dir_all(tarball.join("share/ag-memory")).unwrap();
+        let tarball_bin = tarball.join("ag-memory");
+        std::fs::write(&tarball_bin, b"").unwrap();
+        std::fs::write(tarball.join("share/ag-memory/plugin.json"), b"{}").unwrap();
+        let detected = detect_plugin_source_from(&tarball_bin, &empty_cwd).unwrap();
+        assert_eq!(
+            detected,
+            std::fs::canonicalize(tarball.join("share/ag-memory")).unwrap()
+        );
+
+        // 2. Relative binary name anchored to cwd resolves `<cwd>/share/ag-memory`
+        let detected_rel =
+            detect_plugin_source_from(std::path::Path::new("ag-memory"), &tarball).unwrap();
+        assert_eq!(detected_rel, detected);
+        let detected_dot_rel =
+            detect_plugin_source_from(std::path::Path::new("./ag-memory"), &tarball).unwrap();
+        assert_eq!(detected_dot_rel, detected);
+
+        // 3. Symlinked binary in another directory resolves canonical tarball share/ag-memory
+        let link_dir = dir.path().join("usr_local_bin");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link_bin = link_dir.join("ag-memory");
+        std::os::unix::fs::symlink(&tarball_bin, &link_bin).unwrap();
+        let detected_link = detect_plugin_source_from(&link_bin, &empty_cwd).unwrap();
+        assert_eq!(detected_link, detected);
+
+        // 3. Homebrew prefix layout: <prefix>/bin/ag-memory + <prefix>/share/ag-memory/plugin.json
+        let prefix = dir.path().join("homebrew_prefix");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("share/ag-memory")).unwrap();
+        let brew_bin = prefix.join("bin/ag-memory");
+        std::fs::write(&brew_bin, b"").unwrap();
+        std::fs::write(prefix.join("share/ag-memory/plugin.json"), b"{}").unwrap();
+        let detected_brew = detect_plugin_source_from(&brew_bin, &empty_cwd).unwrap();
+        assert_eq!(
+            detected_brew,
+            std::fs::canonicalize(prefix.join("share/ag-memory")).unwrap()
+        );
+
+        // 4. Source checkout fallback via cwd
+        let checkout = dir.path().join("repo_checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join("plugin.json"), b"{}").unwrap();
+        let isolated_bin = dir.path().join("isolated/ag-memory");
+        std::fs::create_dir_all(isolated_bin.parent().unwrap()).unwrap();
+        std::fs::write(&isolated_bin, b"").unwrap();
+        let detected_cwd = detect_plugin_source_from(&isolated_bin, &checkout).unwrap();
+        assert_eq!(detected_cwd, std::fs::canonicalize(&checkout).unwrap());
+
+        // 5. Missing everywhere returns actionable error
+        let err = detect_plugin_source_from(&isolated_bin, &empty_cwd).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("<exe_dir>/share/ag-memory"), "unexpected err: {msg}");
+        assert!(msg.contains("<exe_dir>/../share/ag-memory"), "unexpected err: {msg}");
     }
 }

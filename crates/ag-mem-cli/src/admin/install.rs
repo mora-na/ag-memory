@@ -163,6 +163,8 @@ pub fn collect_sidecar_ro_paths(
     ro.insert(agentapi_dir.display().to_string());
     if Path::new("/private/var/db/timezone").is_dir() {
         ro.insert("/private/var/db/timezone".to_string());
+    } else if Path::new("/usr/share/zoneinfo").is_dir() {
+        ro.insert("/usr/share/zoneinfo".to_string());
     } else if Path::new("/etc/localtime").exists() {
         ro.insert("/etc/localtime".to_string());
     }
@@ -219,9 +221,7 @@ pub(crate) fn render_sidecar_value(
     let agentapi_dir = agentapi_bin
         .parent()
         .ok_or_else(|| AppError::invalid("unable to determine agentapi parent directory"))?;
-    let trash_dir = dirs::home_dir()
-        .ok_or_else(|| AppError::invalid("unable to resolve HOME for .Trash"))?
-        .join(".Trash");
+    let trash_dir = ag_mem_store::resolve_trash_dir()?;
 
     let cron_expr = effective_sidecar_cron(cfg);
     let gc_model = if is_valid_gc_model(&cfg.gc.model) {

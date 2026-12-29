@@ -757,17 +757,25 @@ fn check_schema_version_once(conn: &Connection, meta_table: &str) -> AppResult<S
     }
 }
 
+fn schema_mismatch_error(meta_table: &str, found: u32, with_hint: bool) -> AppError {
+    let msg = if found > SCHEMA_VERSION {
+        format!(
+            "database schema v{found} in {meta_table} is newer than this binary (supports v{SCHEMA_VERSION}); upgrade ag-memory and re-sync your plugin via 'ag-memory install --target ~/.gemini/config/plugins/ag-memory'"
+        )
+    } else if with_hint {
+        format!(
+            "incompatible schema version {found} in {meta_table} (expected {SCHEMA_VERSION}); run `ag-memory install` or `ag-memory doctor --fix` to migrate"
+        )
+    } else {
+        format!("incompatible schema version {found} in {meta_table} (expected {SCHEMA_VERSION})")
+    };
+    AppError::coded(ErrorCode::SchemaMismatch, msg)
+}
+
 pub fn init_vault_schema(conn: &Connection) -> AppResult<()> {
     match check_schema_version_once(conn, "vault_meta")? {
         SchemaCheck::Match => return Ok(()),
-        SchemaCheck::Incompatible(v) => {
-            return Err(AppError::coded(
-                ErrorCode::SchemaMismatch,
-                format!(
-                    "incompatible schema version {v} in vault_meta (expected {SCHEMA_VERSION}); run `ag-memory install` or `ag-memory doctor --fix` to migrate"
-                ),
-            ));
-        }
+        SchemaCheck::Incompatible(v) => return Err(schema_mismatch_error("vault_meta", v, true)),
         SchemaCheck::Uninitialized => {}
     }
     conn.execute_batch("BEGIN IMMEDIATE;")
@@ -776,12 +784,7 @@ pub fn init_vault_schema(conn: &Connection) -> AppResult<()> {
         match check_schema_version_once(conn, "vault_meta")? {
             SchemaCheck::Match => return Ok(()),
             SchemaCheck::Incompatible(v) => {
-                return Err(AppError::coded(
-                    ErrorCode::SchemaMismatch,
-                    format!(
-                        "incompatible schema version {v} in vault_meta (expected {SCHEMA_VERSION})"
-                    ),
-                ));
+                return Err(schema_mismatch_error("vault_meta", v, false));
             }
             SchemaCheck::Uninitialized => {}
         }
@@ -823,12 +826,7 @@ pub fn init_runtime_schema(conn: &Connection) -> AppResult<()> {
     match check_schema_version_once(conn, "runtime_meta")? {
         SchemaCheck::Match => return Ok(()),
         SchemaCheck::Incompatible(v) => {
-            return Err(AppError::coded(
-                ErrorCode::SchemaMismatch,
-                format!(
-                    "incompatible schema version {v} in runtime_meta (expected {SCHEMA_VERSION}); run `ag-memory install` or `ag-memory doctor --fix` to migrate"
-                ),
-            ));
+            return Err(schema_mismatch_error("runtime_meta", v, true));
         }
         SchemaCheck::Uninitialized => {}
     }
@@ -838,12 +836,7 @@ pub fn init_runtime_schema(conn: &Connection) -> AppResult<()> {
         match check_schema_version_once(conn, "runtime_meta")? {
             SchemaCheck::Match => return Ok(()),
             SchemaCheck::Incompatible(v) => {
-                return Err(AppError::coded(
-                    ErrorCode::SchemaMismatch,
-                    format!(
-                        "incompatible schema version {v} in runtime_meta (expected {SCHEMA_VERSION})"
-                    ),
-                ));
+                return Err(schema_mismatch_error("runtime_meta", v, false));
             }
             SchemaCheck::Uninitialized => {}
         }
@@ -874,12 +867,7 @@ pub fn init_telemetry_schema(conn: &Connection) -> AppResult<()> {
     match check_schema_version_once(conn, "telemetry_meta")? {
         SchemaCheck::Match => return Ok(()),
         SchemaCheck::Incompatible(v) => {
-            return Err(AppError::coded(
-                ErrorCode::SchemaMismatch,
-                format!(
-                    "incompatible schema version {v} in telemetry_meta (expected {SCHEMA_VERSION}); run `ag-memory install` or `ag-memory doctor --fix` to migrate"
-                ),
-            ));
+            return Err(schema_mismatch_error("telemetry_meta", v, true));
         }
         SchemaCheck::Uninitialized => {}
     }
@@ -889,12 +877,7 @@ pub fn init_telemetry_schema(conn: &Connection) -> AppResult<()> {
         match check_schema_version_once(conn, "telemetry_meta")? {
             SchemaCheck::Match => return Ok(()),
             SchemaCheck::Incompatible(v) => {
-                return Err(AppError::coded(
-                    ErrorCode::SchemaMismatch,
-                    format!(
-                        "incompatible schema version {v} in telemetry_meta (expected {SCHEMA_VERSION})"
-                    ),
-                ));
+                return Err(schema_mismatch_error("telemetry_meta", v, false));
             }
             SchemaCheck::Uninitialized => {}
         }
@@ -928,12 +911,7 @@ pub fn verify_schema_version(conn: &Connection, meta_table: &str) -> AppResult<(
             Ok(ver) => {
                 let parsed = ver.parse::<u32>().unwrap_or(0);
                 if parsed != SCHEMA_VERSION {
-                    return Err(AppError::coded(
-                        ErrorCode::SchemaMismatch,
-                        format!(
-                            "incompatible schema version {parsed} in {meta_table} (expected {SCHEMA_VERSION})"
-                        ),
-                    ));
+                    return Err(schema_mismatch_error(meta_table, parsed, false));
                 }
                 return Ok(());
             }

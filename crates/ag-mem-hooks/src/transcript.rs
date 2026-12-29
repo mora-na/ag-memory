@@ -7,12 +7,24 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-const GATE_PREFIXES: &[&str] = &[
-    "GOAL: Try to falsify",
-    "GOAL: Independently decide whether each frozen AC",
-    "WORKER (run_workflow,",
-    "[plan review]",
-];
+/// Optional comma- or newline-separated prompt prefixes indicating an isolated gate/worker session,
+/// loaded dynamically from `AG_MEMORY_GATE_PREFIXES` (empty by default).
+pub(crate) fn configured_gate_prefixes_from_raw(raw: &str) -> Vec<String> {
+    raw.split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn has_configured_gate_prefix_from_raw(trimmed_in: &str, raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    configured_gate_prefixes_from_raw(raw)
+        .iter()
+        .any(|p| trimmed_in.starts_with(p.as_str()))
+}
 
 const MAX_INCREMENTAL_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SINGLE_LINE_BYTES: usize = 512 * 1024;
@@ -101,6 +113,25 @@ pub struct IsolationFlags {
 /// - `RootConfirmed`: matching env IDs OR transcript begins with explicit user message.
 /// - `UnknownPending`: neither authoritative env nor user transcript seen yet (e.g. `SYSTEM_SDK`-only start).
 pub fn classify_isolation(payload: &HookPayload, is_session_start: bool) -> IsolationFlags {
+    let gate_prefixes = std::env::var("AG_MEMORY_GATE_PREFIXES").ok();
+    let env_conv = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
+    let env_root = std::env::var("ANTIGRAVITY_ROOT_CONVERSATION_ID").ok();
+    classify_isolation_with_env(
+        payload,
+        is_session_start,
+        gate_prefixes.as_deref(),
+        env_conv.as_deref(),
+        env_root.as_deref(),
+    )
+}
+
+pub(crate) fn classify_isolation_with_env(
+    payload: &HookPayload,
+    is_session_start: bool,
+    gate_prefixes_raw: Option<&str>,
+    env_conv: Option<&str>,
+    env_root: Option<&str>,
+) -> IsolationFlags {
     let traj = payload.trajectory_source.as_deref().unwrap_or("");
     let parent_id = payload.parent_conversation_id.as_deref().unwrap_or("");
     let last_in = payload.last_user_input.as_deref().unwrap_or("");
@@ -111,7 +142,7 @@ pub fn classify_isolation(payload: &HookPayload, is_session_start: bool) -> Isol
     let is_structural_gate = is_gc
         || !parent_id.is_empty()
         || traj.ends_with("SUBAGENT")
-        || GATE_PREFIXES.iter().any(|p| trimmed_in.starts_with(p));
+        || has_configured_gate_prefix_from_raw(trimmed_in, gate_prefixes_raw);
 
     if is_structural_gate {
         return IsolationFlags {
@@ -122,10 +153,10 @@ pub fn classify_isolation(payload: &HookPayload, is_session_start: bool) -> Isol
         };
     }
 
-    let env_conv = std::env::var("ANTIGRAVITY_CONVERSATION_ID").unwrap_or_default();
-    let env_root = std::env::var("ANTIGRAVITY_ROOT_CONVERSATION_ID").unwrap_or_default();
-    if !env_conv.trim().is_empty() && !env_root.trim().is_empty() {
-        let is_sub = env_conv.trim() != env_root.trim();
+    let env_conv = env_conv.unwrap_or("").trim();
+    let env_root = env_root.unwrap_or("").trim();
+    if !env_conv.is_empty() && !env_root.is_empty() {
+        let is_sub = env_conv != env_root;
         return IsolationFlags {
             state: if is_sub {
                 IsolationState::SubagentConfirmed
@@ -1073,5 +1104,47 @@ mod tests {
         // Non-matching tokens (uppercase hex, wrong length, glued to alnum) stay intact.
         let untouched = redact_ephemeral_cas_tokens("ART-b0d8655741fa RT-B0D8655741FA RT-1234");
         assert_eq!(untouched, "ART-b0d8655741fa RT-B0D8655741FA RT-1234");
+    }
+
+    #[test]
+    fn gate_prefixes_default_empty_and_parse_env_override() {
+        assert!(configured_gate_prefixes_from_raw("").is_empty());
+        assert_eq!(
+            configured_gate_prefixes_from_raw("  WORKER: , REVIEW:\nCHECKLIST:  \n\n"),
+            vec!["WORKER:", "REVIEW:", "CHECKLIST:"]
+        );
+
+        let payload = HookPayload {
+            last_user_input: Some("CUSTOM_GATE: verify this design".to_string()),
+            ..HookPayload::default()
+        };
+
+        // Pure env injection isolates the test from inherited agent/subagent session env vars.
+        let flags_default = classify_isolation_with_env(&payload, false, None, None, None);
+        assert!(!flags_default.is_structural_gate);
+        assert!(!flags_default.is_subagent);
+
+        let flags_custom = classify_isolation_with_env(
+            &payload,
+            false,
+            Some("OTHER_GATE:,CUSTOM_GATE:"),
+            None,
+            None,
+        );
+        assert!(flags_custom.is_structural_gate);
+        assert!(flags_custom.is_subagent);
+        assert_eq!(flags_custom.state, IsolationState::SubagentConfirmed);
+
+        let flags_root_env =
+            classify_isolation_with_env(&payload, false, None, Some("conv-1"), Some("conv-1"));
+        assert!(!flags_root_env.is_structural_gate);
+        assert!(!flags_root_env.is_subagent);
+        assert_eq!(flags_root_env.state, IsolationState::RootConfirmed);
+
+        let flags_sub_env =
+            classify_isolation_with_env(&payload, false, None, Some("conv-sub"), Some("conv-1"));
+        assert!(flags_sub_env.is_structural_gate);
+        assert!(flags_sub_env.is_subagent);
+        assert_eq!(flags_sub_env.state, IsolationState::SubagentConfirmed);
     }
 }

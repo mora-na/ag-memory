@@ -33,6 +33,11 @@ pub fn format_date_ymd(ts: i64) -> String {
         .unwrap_or_else(|| "1970-01-01".to_string())
 }
 
+/// Local-time ISO-8601 timestamp without timezone suffix (required by FreeDesktop Trash 1.0 `DeletionDate`).
+pub fn now_local_iso8601() -> String {
+    chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HookPayload {
     #[serde(default, alias = "conversationId", alias = "conversation_id")]
@@ -218,5 +223,25 @@ impl HookOutput {
 
     pub fn user_notice_only(user_markdown: String) -> Self {
         Self::inject_steps(vec![InjectStep::human_only(user_markdown)], false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_local_iso8601_matches_freedesktop_trash_format() {
+        let s = now_local_iso8601();
+        assert_eq!(s.len(), 19, "expected YYYY-MM-DDTHH:MM:SS, got '{s}'");
+        let b = s.as_bytes();
+        assert_eq!(b[4], b'-');
+        assert_eq!(b[7], b'-');
+        assert_eq!(b[10], b'T');
+        assert_eq!(b[13], b':');
+        assert_eq!(b[16], b':');
+        for idx in [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+            assert!(b[idx].is_ascii_digit(), "non-digit at {idx} in '{s}'");
+        }
     }
 }

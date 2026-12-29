@@ -1217,6 +1217,7 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
     let dir = tempfile::tempdir().unwrap();
     let fake_home = dir.path().join("home");
     std::fs::create_dir_all(fake_home.join(".Trash")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".local/share/Trash")).unwrap();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(data_dir.join("vaults")).unwrap();
     let plugin_dir = dir.path().join("plugin");
@@ -1564,6 +1565,7 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
     // Run real v9 -> v10 install!
     let inst_out = Command::new(bin())
         .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
         .env("PATH", &path_with_fake)
         .arg("--data-dir")
         .arg(&data_dir)
@@ -1602,7 +1604,7 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
     let installed_plugin: Value =
         serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("plugin.json")).unwrap())
             .unwrap();
-    assert_eq!(installed_plugin["version"], "10.0.0");
+    assert_eq!(installed_plugin["version"], env!("CARGO_PKG_VERSION"));
 
     // Verify compacted config v4
     let cfg_raw = std::fs::read_to_string(data_dir.join("config.toml")).unwrap();
@@ -1644,6 +1646,7 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
     // Doctor MUST pass with symlinked project_roots covered by canonical sidecar sandbox!
     let doc_out = Command::new(bin())
         .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
         .env("PATH", &path_with_fake)
         .arg("--data-dir")
         .arg(&data_dir)
@@ -1661,13 +1664,14 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
     assert!(doc_out.status.success());
     let doc: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
     assert_eq!(doc["ok"], true, "doctor must pass after v9->v10 upgrade (including symlinked project root): {doc}");
-    assert_eq!(doc["version"], "10.0.0");
+    assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(doc["schema_version"], SCHEMA_VERSION);
 
     // Pre-v10 backup restore MUST fail closed with SCHEMA_MISMATCH
     let bdir_str = inst["migration"]["pre_migration_backup"].as_str().unwrap();
     let mismatch = Command::new(bin())
         .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
         .arg("--data-dir")
         .arg(&data_dir)
         .args(["restore", bdir_str, "--dry-run"])
@@ -1691,6 +1695,7 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
     }
     let doc_orph = Command::new(bin())
         .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
         .env("PATH", &path_with_fake)
         .arg("--data-dir")
         .arg(&data_dir)
@@ -1710,6 +1715,7 @@ fn v9_to_v10_real_upgrade_plugin_trash_symlink_sandbox_and_gc_state_orphan_fix()
 
     let doc_fix = Command::new(bin())
         .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
         .env("PATH", &path_with_fake)
         .arg("--data-dir")
         .arg(&data_dir)

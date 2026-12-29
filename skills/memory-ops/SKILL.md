@@ -9,7 +9,7 @@ description: >-
   memories, or inspect ag-memory health.
 ---
 
-# Project Memory Operations (`memory-ops` — v10.0.0 / Schema v12 / Config v4 / Envelope v5)
+# Project Memory Operations (`memory-ops` — v10.1.0 / Schema v12 / Config v4 / Envelope v5)
 
 See [dreaming-and-v11.md](references/dreaming-and-v11.md) for Schema v12 layered `TypeSignature` anchors, server-authoritative Envelope v5 Dreaming FSM, evidence ledger verification gate, turn-boundary quiescence, savepoint-isolated commits, Schema v11 native cross-project attribution, and 3-plane rollback details.
 

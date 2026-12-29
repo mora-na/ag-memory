@@ -86,14 +86,18 @@ fn is_terminal_host(info: &AncestorInfo) -> bool {
 
     if matches!(
         exe_l,
-        "login" | "sshd" | "terminal" | "iterm2" | "itermserver" | "tmux" | "screen"
-            | "wezterm-gui" | "wezterm" | "alacritty" | "kitty" | "ghostty" | "warp"
-            | "code" | "cursor" | "electron" | "antigravity"
+        "login" | "sshd" | "sshd-session" | "terminal" | "iterm2" | "itermserver" | "tmux"
+            | "screen" | "zellij" | "byobu" | "wezterm-gui" | "wezterm" | "alacritty" | "kitty"
+            | "ghostty" | "warp" | "gnome-terminal-server" | "konsole" | "xfce4-terminal"
+            | "xterm" | "foot" | "ptyxis" | "kgx" | "tilix" | "terminator" | "code" | "cursor"
+            | "electron" | "antigravity"
     ) || matches!(
         comm_l.as_str(),
-        "login" | "sshd" | "terminal" | "iterm2" | "tmux" | "screen"
-            | "wezterm" | "alacritty" | "kitty" | "ghostty" | "warp"
-            | "code" | "cursor" | "electron" | "antigravity"
+        "login" | "sshd" | "sshd-session" | "terminal" | "iterm2" | "tmux" | "screen"
+            | "zellij" | "byobu" | "wezterm" | "alacritty" | "kitty" | "ghostty" | "warp"
+            | "gnome-terminal-server" | "konsole" | "xfce4-terminal" | "xterm" | "foot"
+            | "ptyxis" | "kgx" | "tilix" | "terminator" | "code" | "cursor" | "electron"
+            | "antigravity"
     ) {
         return true;
     }
@@ -235,4 +239,53 @@ impl Drop for HumanPinGuard {
 
 pub fn is_pin_admin_active() -> bool {
     HUMAN_PIN_ADMIN_DEPTH.with(|d| d.get() > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_proc(pid: i32, comm: &str, path: &str) -> AncestorInfo {
+        AncestorInfo {
+            pid,
+            ppid: pid.saturating_sub(100),
+            comm: comm.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    #[test]
+    fn audit_ancestor_chain_accepts_linux_terminals_and_blocks_script_wrappers() {
+        for term in [
+            ("gnome-terminal-server", "/usr/libexec/gnome-terminal-server"),
+            ("konsole", "/usr/bin/konsole"),
+            ("foot", "/usr/bin/foot"),
+            ("zellij", "/usr/bin/zellij"),
+            ("sshd-session", "/usr/lib/openssh/sshd-session"),
+        ] {
+            let chain = vec![
+                mk_proc(200, "bash", "/usr/bin/bash"),
+                mk_proc(100, term.0, term.1),
+            ];
+            assert!(
+                audit_ancestor_chain(&chain).is_ok(),
+                "expected {} to be accepted",
+                term.0
+            );
+        }
+
+        let py_chain = vec![
+            mk_proc(300, "bash", "/usr/bin/bash"),
+            mk_proc(200, "python3", "/usr/bin/python3"),
+            mk_proc(100, "konsole", "/usr/bin/konsole"),
+        ];
+        assert!(audit_ancestor_chain(&py_chain).is_err());
+
+        let bare_node_chain = vec![
+            mk_proc(300, "bash", "/usr/bin/bash"),
+            mk_proc(200, "node", "/usr/bin/node"),
+            mk_proc(100, "konsole", "/usr/bin/konsole"),
+        ];
+        assert!(audit_ancestor_chain(&bare_node_chain).is_err());
+    }
 }

@@ -112,6 +112,7 @@ pub struct McpContext {
     pub config_store: ConfigStore,
     pub synonyms: SynonymsStore,
     pub policy: WorkspacePolicy,
+    pub default_workspace: Option<String>,
     pub ro_pool: VaultRoPool,
     pub hit_buffer: HitBuffer,
     pub scope_locks: ScopeLockTable,
@@ -124,6 +125,14 @@ impl McpContext {
     }
 
     pub fn with_policy(layout: DataLayout, policy: WorkspacePolicy) -> Self {
+        Self::with_policy_and_default(layout, policy, None)
+    }
+
+    pub fn with_policy_and_default(
+        layout: DataLayout,
+        policy: WorkspacePolicy,
+        default_workspace: Option<String>,
+    ) -> Self {
         let synonyms = SynonymsStore::new(layout.synonyms_path());
         let scope_locks = ScopeLockTable::new();
         let hit_buffer = HitBuffer::new(scope_locks.clone());
@@ -135,10 +144,35 @@ impl McpContext {
             config_store,
             synonyms,
             policy,
+            default_workspace,
             ro_pool: VaultRoPool::new(),
             hit_buffer,
             scope_locks,
             telemetry,
+        }
+    }
+
+    /// Resolve effective workspace path: explicit arg > `project_id` / `scope='global'` > opt-in `default_workspace`.
+    /// Returns `(workspace_path, used_default_workspace)`.
+    pub(super) fn effective_workspace<'a>(&'a self, args: &'a Value) -> (Option<&'a str>, bool) {
+        let explicit_ws = args
+            .get("workspace_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let explicit_pid = args
+            .get("project_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let is_global = args
+            .get("scope")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("global"));
+        if explicit_ws.is_some() || explicit_pid.is_some() || is_global {
+            (explicit_ws, false)
+        } else if let Some(ref def) = self.default_workspace {
+            (Some(def.as_str()), true)
+        } else {
+            (None, false)
         }
     }
 }
@@ -229,6 +263,7 @@ pub(super) struct RecordTargetPlan {
     pub project_id: String,
     pub redirected_from_project_id: Option<String>,
     pub redirected_from_slug: Option<String>,
+    pub used_default_workspace: bool,
 }
 
 /// Shared Pre-Lock target resolver used by BOTH `write_scope_keys` and `tool_record`
@@ -245,10 +280,7 @@ pub(super) fn resolve_record_write_target(
             .unwrap_or("project"),
     )
     .map_err(AppError::invalid)?;
-    let ws = args
-        .get("workspace_path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
+    let (ws, used_default) = ctx.effective_workspace(args);
     let pid_arg = args
         .get("project_id")
         .and_then(Value::as_str)
@@ -280,8 +312,9 @@ pub(super) fn resolve_record_write_target(
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.trim().is_empty());
                 let pinned = args.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                // NEVER silently auto-redirect when relying on default_workspace; fail closed instead.
                 let can_auto_redirect =
-                    ws.is_some() && pid_arg.is_none() && !has_supersede && !pinned;
+                    ws.is_some() && !used_default && pid_arg.is_none() && !has_supersede && !pinned;
 
                 match verdict {
                     OwnershipVerdict::MatchTarget => {}
@@ -309,6 +342,7 @@ pub(super) fn resolve_record_write_target(
                                 project_id: new_pid,
                                 redirected_from_project_id: Some(pid),
                                 redirected_from_slug: Some(target_ctx.slug.clone()),
+                                used_default_workspace: false,
                             });
                         }
                         return Err(AppError::coded(
@@ -361,6 +395,7 @@ pub(super) fn resolve_record_write_target(
         project_id: pid,
         redirected_from_project_id: None,
         redirected_from_slug: None,
+        used_default_workspace: used_default,
     })
 }
 
@@ -403,7 +438,7 @@ pub fn write_scope_keys(ctx: &McpContext, tool_name: &str, args: &Value) -> Vec<
     if tool_name == "mutate"
         && args.get("action").and_then(Value::as_str) == Some("transfer")
     {
-        let ws = args.get("workspace_path").and_then(Value::as_str);
+        let (ws, _) = ctx.effective_workspace(args);
         let pid_arg = args.get("project_id").and_then(Value::as_str);
         let dst_ws = args.get("target_workspace_path").and_then(Value::as_str);
         let dst_pid = args.get("target_project_id").and_then(Value::as_str);
@@ -426,7 +461,14 @@ pub fn write_scope_keys(ctx: &McpContext, tool_name: &str, args: &Value) -> Vec<
             return vec!["__global__".to_string()];
         }
     }
-    let ws = args.get("workspace_path").and_then(Value::as_str);
+    let use_default_for_lock = tool_name == "mutate"
+        || (tool_name == "gc_ops"
+            && args.get("action").and_then(Value::as_str) == Some("tier0_sweep"));
+    let ws = if use_default_for_lock {
+        ctx.effective_workspace(args).0
+    } else {
+        args.get("workspace_path").and_then(Value::as_str)
+    };
     let pid_arg = args.get("project_id").and_then(Value::as_str);
     if let Some(k) = resolve_single_vault_lock_key(ctx, ws, pid_arg, Scope::Project) {
         return vec![k];

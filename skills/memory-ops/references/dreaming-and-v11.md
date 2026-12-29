@@ -1,4 +1,4 @@
-# ag-memory v10.0.0 Reference (Schema v12 / Config v4 / Envelope v5): Attribution, Dreaming, Gates & Rollback
+# ag-memory v10.1.0 Reference (Schema v12 / Config v4 / Envelope v5): Attribution, Dreaming, Gates & Rollback
 
 ## Core Architecture (Schema v11 → v12 Reliability & Anchor Layering)
 - **Server-Authoritative Multi-Batch FSM (`Envelope v5`)**: `prepare_dream` exposes `batch_index/max_batches`, `remaining_eligible_sessions/wal_events`, `total/selected_triggerable_tasks`, and `estimated_remaining_batches`; `commit_dream` derives mutually exclusive `stop_reason` (`client_final_batch|work_exhausted|no_progress|batch_budget_reached|more_work`) enforcing `has_more_batches ⇔ settle_outcome.is_none()`. `GateReconcile` protects inter-batch gaps using `gc_leases.committed_at` and `min(inter_batch_grace_sec, dispatch_timeout_sec).max(15)`.
@@ -7,7 +7,7 @@
 - **Single-Request `AnchorScanCache` & Fail-Fast CAS**: `PlanWorkOptions { include_piggyback: false }` skips O(N²) dedup scans on `gc-gate`/`commit_dream`/`settle_dispatch_run`; `settle_dispatch_run_with_plan` checks CAS before disk I/O and reuses precomputed plans.
 - **Structured Tier-2 Secret Classifier & Savepoint Isolation**: ASCII context keywords enforce alphanumeric word boundaries (eliminating `udsnew`→`dsn` false positives), bare `"private"` is replaced by explicit key phrases, and `is_structured_file_path` exempts real repo-relative/absolute source paths while blocking pseudo-paths and high-entropy tokens. `upserts[]`/`alias_patches[]`/`low_risk_merges[]` isolate business errors per item via SQLite savepoints while `archive_ids` keeps strict whole-batch rejection.
 - **Full-Path Telemetry**: `dispatch_tool_with_meta` returns `DispatchOutcome` preserving `project_id`/`slug`/`sub_action`/`lease_id` on errors; `gc-gate` pre-inserts `gc_runs` before spawn and preserves accumulated execution/settle columns via `ON CONFLICT(run_id) DO UPDATE`.
-- **Cross-Version Rollback (`v12 → v11`)**: restore all 3 planes (`runtime.db`, `telemetry.db`, `config.toml`, `synonyms.toml`, and `vaults/*.db`) from `backups/pre-v12-<ts>/` after moving v12 files via `safe-trash`.
+- **Cross-Version Rollback (`v12 → v11`)**: restore all 3 planes (`runtime.db`, `telemetry.db`, `config.toml`, `synonyms.toml`, and `vaults/*.db`) from `backups/pre-v12-<ts>/` after moving v12 files reversibly to Trash (macOS `/usr/bin/trash`, Linux `gio trash` / `trash-put`, or `mv` to a backup folder).
 
 ## Core Architecture (Schema v10 → v11 Native Cross-Project Attribution)
 - **Normalized Session State (`session_seen` + `session_projects`)**: `session_seen` holds conversation-wide fields (15 cols), while `session_projects` tracks per-`(conv_hash, project_id)` activity, `flushed_why_seq`, `last_failed_cats`, `queried_paths`, and 3-Zone index epoch/hash/turn/step/ts. Cross-project work in Container A targeting Project B never collides on cursors or index epochs.
@@ -43,4 +43,4 @@
 - `doctor --check-attribution` audits split-brain WAL sessions and cross-project `PathMissing` relocate candidates; adding `--fix` runs `reconcile_split_wal_sessions` only and prints suggested `ag-memory memory transfer` commands.
 - Default Dreaming model is `gc.model = "gemini-helium-low"`. `doctor` validates `sidecar.json` matches `gc.model`, effective `gc.cron`/`gc.cron_tz`, `allows_user_interactions: false`, `mcp(ag-memory_store/gc_ops)`, contains `{DISPATCH_RUN_ID}`, and omits `mark_gc_complete`.
 - Use `doctor --sync-sidecar` explicitly to re-render `sidecar.json` with `gc.model`, `allows_user_interactions: false`, and parent-prefix deduplicated `read_only_paths`.
-- Cross-version rollback (`v11 → v10`) restores all 3 planes (`runtime.db`, `telemetry.db`, `config.toml`, `synonyms.toml`, and `vaults/*.db`) from `backups/pre-v11-<ts>/` after moving v11 files via `safe-trash`.
+- Cross-version rollback (`v11 → v10`) restores all 3 planes (`runtime.db`, `telemetry.db`, `config.toml`, `synonyms.toml`, and `vaults/*.db`) from `backups/pre-v11-<ts>/` after moving v11 files reversibly to Trash.

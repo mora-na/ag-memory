@@ -95,11 +95,66 @@ impl ServerState {
 
 /// Run the pure-`std` cancellable MCP server over stdio (`STDIN_FILENO` / `STDOUT_FILENO`).
 pub fn run_mcp_stdio(layout: DataLayout) -> i32 {
+    run_mcp_stdio_with_default_workspace(layout, None)
+}
+
+fn ensure_mcp_data_layout(layout: &DataLayout) -> ag_mem_types::AppResult<()> {
+    // Zero-init cold start with zero extra SQLite I/O on warm starts.
+    if !layout.runtime_db().exists()
+        || !layout.global_vault_db().exists()
+        || !layout.config_path().exists()
+    {
+        ag_mem_store::ensure_data_layout(layout)?;
+    }
+    Ok(())
+}
+
+/// Run the pure-`std` cancellable MCP server over stdio with optional default workspace fallback.
+/// Precedence: explicit `--workspace` arg > `AG_MEMORY_DEFAULT_WORKSPACE` env var > `None`.
+pub fn run_mcp_stdio_with_default_workspace(
+    layout: DataLayout,
+    default_workspace: Option<std::path::PathBuf>,
+) -> i32 {
     std::env::set_var("AG_MEMORY_MCP_MODE", "1");
     let policy = WorkspacePolicy::from_env();
-    run_mcp_on_fds_with_policy(
+
+    let raw_default = default_workspace
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AG_MEMORY_DEFAULT_WORKSPACE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+
+    let validated_default = match raw_default {
+        Some(raw) => {
+            let expanded = ag_mem_types::expand_tilde(raw.trim());
+            let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+            let ws_str = canon.to_string_lossy().into_owned();
+            if let Err(err) = policy.check_path(&ws_str) {
+                eprintln!(
+                    "ag-memory mcp: default workspace blocked by WorkspacePolicy: {err}"
+                );
+                return 1;
+            }
+            Some(ws_str)
+        }
+        None => None,
+    };
+
+    if let Err(err) = ensure_mcp_data_layout(&layout) {
+        eprintln!(
+            "ag-memory mcp: failed to initialize data directory '{}': {err}",
+            layout.root.display()
+        );
+        return 1;
+    }
+
+    run_mcp_on_fds_with_policy_and_default(
         layout,
         policy,
+        validated_default,
         libc::STDIN_FILENO,
         Box::new(std::io::stdout()),
         true,
@@ -128,6 +183,18 @@ pub fn run_mcp_on_fds(
 pub fn run_mcp_on_fds_with_policy(
     layout: DataLayout,
     policy: WorkspacePolicy,
+    in_fd: RawFd,
+    writer_sink: Box<dyn Write + Send>,
+    install_signals: bool,
+) -> i32 {
+    run_mcp_on_fds_with_policy_and_default(layout, policy, None, in_fd, writer_sink, install_signals)
+}
+
+/// Run the MCP server with explicit `WorkspacePolicy` and optional validated default workspace.
+pub fn run_mcp_on_fds_with_policy_and_default(
+    layout: DataLayout,
+    policy: WorkspacePolicy,
+    default_workspace: Option<String>,
     in_fd: RawFd,
     mut writer_sink: Box<dyn Write + Send>,
     install_signals: bool,
@@ -166,7 +233,7 @@ pub fn run_mcp_on_fds_with_policy(
     }
 
     let state = Arc::new(ServerState {
-        ctx: McpContext::with_policy(layout, policy),
+        ctx: McpContext::with_policy_and_default(layout, policy, default_workspace),
         inflight: Mutex::new(HashMap::new()),
         next_gen: AtomicU64::new(1),
     });
@@ -801,5 +868,20 @@ mod tests {
         assert_eq!(r1.payload["error"]["code"], -32600);
         assert_eq!(r2.payload["id"], "abc");
         assert_eq!(r2.payload["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn mcp_stdio_fails_fast_when_data_layout_cannot_be_initialized() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_as_root = dir.path().join("not_a_dir");
+        std::fs::write(&file_as_root, b"occupied").unwrap();
+        let layout = DataLayout::new(file_as_root);
+        let err = ensure_mcp_data_layout(&layout)
+            .expect_err("expected error when ensure_data_layout fails on non-directory root");
+        assert!(
+            err.to_string().contains("expected directory")
+                || err.code() == ErrorCode::StorageIo,
+            "unexpected error: {err}"
+        );
     }
 }
