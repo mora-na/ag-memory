@@ -1279,7 +1279,7 @@ fn doctor_detects_plugin_binary_skew_and_schema_newer_than_binary_error_is_actio
 
 #[test]
 fn pure_mcp_zero_init_cold_start_and_doctor_ok() {
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Write};
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("fresh_mcp_data"); // intentionally does NOT exist yet!
     let repo_dir = dir.path().join("cold_repo");
@@ -1295,20 +1295,53 @@ fn pure_mcp_zero_init_cold_start_and_doctor_ok() {
         .unwrap();
 
     {
-        let stdin = child.stdin.as_mut().unwrap();
-        for req in [
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut send_and_recv = |id: i64, req: Value| -> Value {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF waiting for JSON-RPC response id={id}");
+            let resp: Value = serde_json::from_str(&line).unwrap_or_else(|e| {
+                panic!("invalid JSON-RPC response for id={id}: {e}; line={line:?}")
+            });
+            assert_eq!(resp["id"], id, "mismatched response id: {resp}");
+            resp
+        };
+
+        let init_resp = send_and_recv(
+            1,
             serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
             }),
+        );
+        assert_eq!(
+            init_resp["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+
+        let projects_resp = send_and_recv(
+            2,
             serde_json::json!({
                 "jsonrpc": "2.0", "id": 2, "method": "resources/read",
                 "params": { "uri": "memory://projects" }
             }),
+        );
+        assert!(projects_resp["result"]["contents"].is_array());
+
+        let status_resp = send_and_recv(
+            3,
             serde_json::json!({
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": { "name": "inspect", "arguments": { "action": "status" } }
             }),
+        );
+        assert!(status_resp["result"]["content"].is_array());
+
+        let record_resp = send_and_recv(
+            4,
             serde_json::json!({
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": { "name": "record", "arguments": {
@@ -1319,6 +1352,11 @@ fn pure_mcp_zero_init_cold_start_and_doctor_ok() {
                     "why_context": "First-run UX guarantee"
                 }}
             }),
+        );
+        assert_eq!(record_resp["result"]["isError"], false);
+
+        let search_resp = send_and_recv(
+            5,
             serde_json::json!({
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": { "name": "search", "arguments": {
@@ -1326,23 +1364,11 @@ fn pure_mcp_zero_init_cold_start_and_doctor_ok() {
                     "query": "cold start"
                 }}
             }),
-        ] {
-            writeln!(stdin, "{req}").unwrap();
-        }
+        );
+        assert_eq!(search_resp["result"]["isError"], false);
     }
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "mcp stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 5, "stdout: {}", String::from_utf8_lossy(&out.stdout));
-    assert_eq!(lines[0]["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
-    assert!(lines[1]["result"]["contents"].is_array());
-    assert!(lines[2]["result"]["content"].is_array());
-    assert_eq!(lines[3]["result"]["isError"], false);
-    assert_eq!(lines[4]["result"]["isError"], false);
 
     // Doctor MUST report ok: true right after pure MCP cold start without ever running `ag-memory init`!
     let fake_home = dir.path().join("home");
