@@ -198,6 +198,7 @@ fn transfer_memory_variants_guards_and_mcp_concurrent_deadlock_free() {
         false,
         &WorkspacePolicy::Unrestricted,
         &cfg,
+        "",
     )
     .unwrap();
     assert_eq!(tr.action, "transferred");
@@ -229,6 +230,7 @@ fn transfer_memory_variants_guards_and_mcp_concurrent_deadlock_free() {
         false,
         &WorkspacePolicy::Unrestricted,
         &cfg,
+        "",
     )
     .is_err());
 
@@ -260,6 +262,7 @@ fn transfer_memory_variants_guards_and_mcp_concurrent_deadlock_free() {
         false,
         &WorkspacePolicy::Unrestricted,
         &cfg,
+        "",
     )
     .unwrap();
     assert_eq!(tr_gc.action, "transferred");
@@ -297,6 +300,7 @@ fn transfer_memory_variants_guards_and_mcp_concurrent_deadlock_free() {
         false,
         &WorkspacePolicy::Unrestricted,
         &cfg,
+        "",
     )
     .unwrap();
     assert_eq!(tr_cold.action, "transferred");
@@ -388,6 +392,7 @@ fn transfer_memory_variants_guards_and_mcp_concurrent_deadlock_free() {
         false,
         &WorkspacePolicy::Unrestricted,
         &cfg,
+        "",
     )
     .is_err());
 
@@ -434,6 +439,7 @@ fn transfer_memory_variants_guards_and_mcp_concurrent_deadlock_free() {
         false,
         &WorkspacePolicy::Unrestricted,
         &cfg,
+        "",
     )
     .unwrap();
     assert_eq!(tr_rec.action, "reconcile_required");

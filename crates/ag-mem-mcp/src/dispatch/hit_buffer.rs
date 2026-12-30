@@ -150,8 +150,9 @@ impl HitBuffer {
         self.inner
             .0
             .lock()
-            .map(|g| g.pending.len())
-            .unwrap_or(0)
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .len()
     }
 
     /// Background flusher loop running on the dedicated `hit-buffer-flusher` thread.
@@ -178,10 +179,9 @@ impl HitBuffer {
 
     pub fn signal_shutdown(&self) {
         let (lock, cvar) = &*self.inner;
-        if let Ok(mut g) = lock.lock() {
-            g.shutdown = true;
-            cvar.notify_all();
-        }
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.shutdown = true;
+        cvar.notify_all();
     }
 
     pub fn flush_if_due(&self, idle_sec: u64, dirty_limit: usize) -> usize {

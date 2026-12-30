@@ -87,9 +87,8 @@ impl VaultRoPool {
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.entries.remove(path);
-                }
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.entries.remove(path);
                 return Ok(None);
             }
             Err(e) => return Err(AppError::Io(e)),
@@ -131,7 +130,11 @@ impl VaultRoPool {
     }
 
     pub fn cached_len(&self) -> usize {
-        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 }
 

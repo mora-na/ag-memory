@@ -6,9 +6,9 @@ use ag_mem_engine::{
     gc_commit_batch_with_telemetry, gc_prepare_batch_with_context, gc_prune_all, gc_release_lease,
     gc_renew_lease, op_archive, op_feedback, op_propose_pin, op_record, op_resolve_conflict,
     op_restore, op_transfer_memory, op_update_with_policy, pick_ready_project_for_dream,
-    read_code_slice, resolve_target, run_tier0_sweep_with_policy, AliasPatch, CommitUpsertItem,
-    LowRiskMerge, PreparedBatch, RecordOutcome, RecordRequest, ResolutionFields, UpdatePatch,
-    VerificationItem,
+    read_code_slice, resolve_target, run_tier0_sweep_with_policy, AliasPatch, CommitTelemetry,
+    CommitUpsertItem, LowRiskMerge, PreparedBatch, RecordOutcome, RecordRequest, ResolutionFields,
+    UpdatePatch, VerificationItem,
 };
 use ag_mem_store::{normalize_scope_branch, OpenProfile, RuntimeStore, TelemetryStore, VaultStore};
 use ag_mem_types::{
@@ -161,6 +161,7 @@ pub(super) fn tool_record(
             ts: now,
             project_id: pid.clone(),
             slug: resolved_slug.clone(),
+            conv_hash: meta.conv_hash.clone(),
             metric_type: "cross_project_redirect".to_string(),
             detail_json: json!({
                 "from_project_id": from_pid,
@@ -175,7 +176,7 @@ pub(super) fn tool_record(
     }
     meta.project_id = pid.clone();
     meta.slug = resolved_slug.clone();
-    emit_record_outcome_metrics(ctx, now, &pid, &resolved_slug, &req.title, &out);
+    emit_record_outcome_metrics(ctx, now, &pid, &resolved_slug, &meta.conv_hash, &req.title, &out);
     let mut val = serde_json::to_value(out)?;
     if plan.used_default_workspace {
         val["default_workspace_used"] = json!(true);
@@ -188,6 +189,7 @@ fn emit_record_outcome_metrics(
     now: i64,
     pid: &str,
     slug: &str,
+    conv_hash: &str,
     title: &str,
     out: &RecordOutcome,
 ) {
@@ -200,6 +202,7 @@ fn emit_record_outcome_metrics(
             ts: now,
             project_id: pid.to_string(),
             slug: slug.to_string(),
+            conv_hash: conv_hash.to_string(),
             metric_type: "scope_mismatch".to_string(),
             detail_json: json!({ "title": title }).to_string(),
             ..ToolMetricRecord::default()
@@ -210,6 +213,7 @@ fn emit_record_outcome_metrics(
             ts: now,
             project_id: pid.to_string(),
             slug: slug.to_string(),
+            conv_hash: conv_hash.to_string(),
             metric_type: "quality_gate_reject".to_string(),
             detail_json: json!({ "code": out.reject_code }).to_string(),
             ..ToolMetricRecord::default()
@@ -271,8 +275,16 @@ pub(super) fn tool_mutate(
             resolve_target(&ctx.layout, dst_ws, dst_pid_arg, Scope::Project, false)?;
         check_project_allowed(ctx, dst_wctx.as_ref().map(|c| c.root_path.as_str()))?;
         // keep_pin is ALWAYS false on MCP; pinned transfers require verified human CLI --keep-pin.
-        let outcome =
-            op_transfer_memory(&ctx.layout, &pid, &dst_pid, mid, false, &ctx.policy, cfg)?;
+        let outcome = op_transfer_memory(
+            &ctx.layout,
+            &pid,
+            &dst_pid,
+            mid,
+            false,
+            &ctx.policy,
+            cfg,
+            &meta.conv_hash,
+        )?;
         let mut val = serde_json::to_value(outcome)?;
         if used_default_ws {
             val["default_workspace_used"] = json!(true);
@@ -679,7 +691,11 @@ pub(super) fn tool_gc_ops(
                 final_batch,
                 cfg,
                 &ctx.policy,
-                Some((&ctx.layout.telemetry_db(), &cfg.telemetry)),
+                Some(CommitTelemetry {
+                    db_path: &ctx.layout.telemetry_db(),
+                    cfg: &cfg.telemetry,
+                    conv_hash: &meta.conv_hash,
+                }),
                 Some(&ctx.layout),
             )?;
             meta.dispatch_run_id = res
@@ -731,6 +747,7 @@ pub(super) fn tool_gc_ops(
                         ts: now_ts(),
                         project_id: pid_log.clone(),
                         slug: slug_log.clone(),
+                        conv_hash: meta.conv_hash.clone(),
                         metric_type: metric_type.to_string(),
                         detail_json: item.to_string(),
                         ..ToolMetricRecord::default()
@@ -782,7 +799,15 @@ mod tests {
             memory_id: "M-ok".to_string(),
             ..RecordOutcome::default()
         };
-        emit_record_outcome_metrics(&ctx, now_ts(), "proj-123", "acme-svc", "Clean record", &normal);
+        emit_record_outcome_metrics(
+            &ctx,
+            now_ts(),
+            "proj-123",
+            "acme-svc",
+            "ch-ok",
+            "Clean record",
+            &normal,
+        );
 
         let mismatch = RecordOutcome {
             action: "created".to_string(),
@@ -790,7 +815,15 @@ mod tests {
             warnings: vec!["SCOPE_MISMATCH_SUGGEST_GLOBAL: host path".to_string()],
             ..RecordOutcome::default()
         };
-        emit_record_outcome_metrics(&ctx, now_ts(), "proj-123", "acme-svc", "Host path note", &mismatch);
+        emit_record_outcome_metrics(
+            &ctx,
+            now_ts(),
+            "proj-123",
+            "acme-svc",
+            "ch-sm",
+            "Host path note",
+            &mismatch,
+        );
 
         let rej = RecordOutcome {
             action: "rejected".to_string(),
@@ -799,12 +832,21 @@ mod tests {
             ..RecordOutcome::default()
         };
 
-        emit_record_outcome_metrics(&ctx, now_ts(), "proj-123", "acme-svc", "Test reject", &rej);
+        emit_record_outcome_metrics(
+            &ctx,
+            now_ts(),
+            "proj-123",
+            "acme-svc",
+            "ch-rej",
+            "Test reject",
+            &rej,
+        );
         emit_record_outcome_metrics(
             &ctx,
             now_ts(),
             GLOBAL_PROJECT_ID,
             GLOBAL_SLUG,
+            "ch-glob",
             "Global reject",
             &rej,
         );
@@ -812,11 +854,11 @@ mod tests {
         let tel = TelemetryStore::open_ro(&layout.telemetry_db())
             .unwrap()
             .expect("telemetry.db must exist");
-        let rows: Vec<(String, String, String, String)> = tel
+        let rows: Vec<(String, String, String, String, String)> = tel
             .conn()
-            .prepare("SELECT metric_type, project_id, slug, detail_json FROM tool_metrics ORDER BY id ASC")
+            .prepare("SELECT metric_type, project_id, slug, conv_hash, detail_json FROM tool_metrics ORDER BY id ASC")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
@@ -824,14 +866,17 @@ mod tests {
         assert_eq!(rows[0].0, "scope_mismatch");
         assert_eq!(rows[0].1, "proj-123");
         assert_eq!(rows[0].2, "acme-svc");
-        assert!(rows[0].3.contains("Host path note"));
+        assert_eq!(rows[0].3, "ch-sm");
+        assert!(rows[0].4.contains("Host path note"));
         assert_eq!(rows[1].0, "quality_gate_reject");
         assert_eq!(rows[1].1, "proj-123");
         assert_eq!(rows[1].2, "acme-svc");
-        assert!(rows[1].3.contains("REJECTED_TAUTOLOGICAL_WHY"));
+        assert_eq!(rows[1].3, "ch-rej");
+        assert!(rows[1].4.contains("REJECTED_TAUTOLOGICAL_WHY"));
         assert_eq!(rows[2].0, "quality_gate_reject");
         assert_eq!(rows[2].1, GLOBAL_PROJECT_ID);
         assert_eq!(rows[2].2, GLOBAL_SLUG);
-        assert!(rows[2].3.contains("REJECTED_TAUTOLOGICAL_WHY"));
+        assert_eq!(rows[2].3, "ch-glob");
+        assert!(rows[2].4.contains("REJECTED_TAUTOLOGICAL_WHY"));
     }
 }

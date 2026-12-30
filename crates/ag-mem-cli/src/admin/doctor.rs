@@ -968,8 +968,7 @@ pub fn cmd_doctor(
                         let main_sz = std::fs::metadata(dir.join(base))
                             .map(|m| m.len())
                             .unwrap_or(0);
-                        let is_bloated = wal_sz > 2 * 1024 * 1024
-                            || (wal_sz > 512 * 1024 && main_sz > 0 && wal_sz * 2 > main_sz * 3);
+                        let is_bloated = ag_mem_store::is_wal_file_bloated(wal_sz, main_sz);
                         if is_bloated {
                             bloated_wal_files.push(serde_json::json!({
                                 "file": name,

@@ -1668,4 +1668,742 @@ fn v12_review_round2_global_upsert_scope_slice_pagination_and_module_scope_escap
     assert_eq!(s_exact["truncated_by_bytes"], true);
     assert_eq!(s_exact["next_start_line"], 3);
     assert_eq!(s_exact["content"].as_str().unwrap().len(), 8192);
+
+    // 7. `read_code_slice` single-line multi-byte UTF-8 overflow MUST enforce strict 8192-byte cap
+    //    (4000 CJK chars = 12000 bytes > 8192 bytes, even though char count < 8192).
+    let long_cjk_line = "中".repeat(4000);
+    std::fs::write(
+        format!("{root}/src/slice/single_long_cjk.rs"),
+        format!("{long_cjk_line}\nsecond_line\n"),
+    )
+    .unwrap();
+    let s_cjk =
+        read_code_slice(&pv, &lid_p, &root, "src/slice/single_long_cjk.rs", 1, 10).unwrap();
+    let cjk_content = s_cjk["content"].as_str().unwrap();
+    assert!(
+        cjk_content.len() <= 8192,
+        "single-line multibyte slice MUST stay <= 8192 bytes, got {}",
+        cjk_content.len()
+    );
+    assert!(cjk_content.ends_with('…'));
+    assert_eq!(s_cjk["line_count"], 1);
+    assert_eq!(s_cjk["end_line"], 1);
+    assert_eq!(s_cjk["truncated_by_bytes"], true);
+    assert_eq!(s_cjk["next_start_line"], 2);
+}
+
+#[test]
+fn v12_field_omitted_type_signature_marks_field_memory_partial_while_keeping_method_memory_full() {
+    let dir = TempDir::new().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let repo = dir.path().join("spring-svc");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("pom.xml"), "<project/>").unwrap();
+
+    let build_spring_src = |val_default: &str, ret_type: &str| {
+        let mut s = String::from("package com.acme;\n@Service\npublic class OrderSvc {\n");
+        for i in 0..40 {
+            s.push_str(&format!(
+                "    @Value(\"${{app.config.long.property.name.number_{i}:{val_default}}}\")\n    private String longInjectedFieldName_{i};\n"
+            ));
+        }
+        for i in 0..5 {
+            s.push_str(&format!(
+                "    public {ret_type} processOrder_{i}(String orderId) {{ return null; }}\n"
+            ));
+        }
+        s.push_str("}\n");
+        s
+    };
+
+    let java_path = repo.join("src/OrderSvc.java");
+    std::fs::write(&java_path, build_spring_src("defaultA", "OrderResult")).unwrap();
+
+    let root = repo.to_string_lossy().to_string();
+    let ctx = ag_mem_store::resolve_workspace(&root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let now = now_ts();
+    rt.upsert_project(&ctx, now).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&ctx.vault_file)).unwrap();
+    let cfg = Config::default();
+
+    let method_mem = op_record(
+        &pv,
+        &ctx.project_id,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Project,
+            kind: MemoryKind::Architecture,
+            title: "OrderSvc processOrder contract".into(),
+            summary: "processOrder_0 returns OrderResult synchronously".into(),
+            why_context: "Caller expects typed return value from processOrder_0".into(),
+            search_aliases: "OrderSvc processOrder return contract".into(),
+            paths: vec!["src/OrderSvc.java".into()],
+            symbols: vec!["OrderSvc".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+
+    assert_eq!(method_mem.action, "created");
+
+    let field_mem = op_record(
+        &pv,
+        &ctx.project_id,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "OrderSvc @Value property default".into(),
+            summary: "OrderSvc @Value(${app.config.long.property.name.number_0}) defaults to defaultA".into(),
+            why_context: "Changing the @Value fallback breaks local dev bootstrap".into(),
+            search_aliases: "OrderSvc @Value config property fallback".into(),
+            paths: vec!["src/OrderSvc.java".into()],
+            symbols: vec!["OrderSvc".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(field_mem.action, "created");
+
+    // Concrete omitted field identifier WITHOUT generic keywords ("@Value", "field", "字段", "${")
+    let ident_only_field_mem = op_record(
+        &pv,
+        &ctx.project_id,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "OrderSvc longInjectedFieldName_3 must stay non-null".into(),
+            summary: "longInjectedFieldName_3 drives downstream retry routing".into(),
+            why_context: "Nulling longInjectedFieldName_3 breaks canary dispatch".into(),
+            search_aliases: "OrderSvc longInjectedFieldName_3 canary retry".into(),
+            paths: vec!["src/OrderSvc.java".into()],
+            symbols: vec!["OrderSvc".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(ident_only_field_mem.action, "created");
+
+    // Mutate both a @Value default AND method signature, then run Tier-0 sweep so both
+    // TypeSignature anchors transition to `symbol_modified`.
+    std::fs::write(&java_path, build_spring_src("defaultB", "OrderDto")).unwrap();
+    ag_mem_engine::run_tier0_sweep(&pv, Some(&rt), &ctx.project_id, &root, "main", &cfg, 5000)
+        .unwrap();
+
+    let plan = ag_mem_engine::plan_project_dream_work(&pv, &ctx.project_id, &root, &cfg, 0, now).unwrap();
+    let mut tasks = ag_mem_engine::select_maintenance_tasks(&plan);
+    let mut cache = ag_mem_store::AnchorScanCache::new();
+    let ev = ag_mem_engine::build_compact_code_evidence_for_tasks(
+        &pv,
+        &ctx.project_id,
+        &root,
+        &plan,
+        &mut tasks,
+        &std::collections::HashSet::new(),
+        &mut cache,
+    );
+
+    let method_ev = ev
+        .iter()
+        .find(|item| item.memory_id == method_mem.memory_id)
+        .expect("method memory evidence present");
+    assert_eq!(
+        method_ev.anchors[0].evidence_status, "full",
+        "method-focused memory on field-summarized class must stay full"
+    );
+
+    let field_ev = ev
+        .iter()
+        .find(|item| item.memory_id == field_mem.memory_id)
+        .expect("field/@Value memory evidence present");
+    assert_eq!(
+        field_ev.anchors[0].evidence_status, "partial",
+        "@Value/field memory on field-summarized class must downgrade to partial"
+    );
+
+    let ident_ev = ev
+        .iter()
+        .find(|item| item.memory_id == ident_only_field_mem.memory_id)
+        .expect("identifier-only field memory evidence present");
+    assert_eq!(
+        ident_ev.anchors[0].evidence_status, "partial",
+        "memory naming a concrete omitted field identifier without generic field/@Value words must also downgrade to partial"
+    );
+}
+
+#[test]
+fn v12_code_evidence_enforces_strict_byte_cap_on_cjk_modified_symbol() {
+    let dir = TempDir::new().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let repo = dir.path().join("cjk-svc");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname=\"cjk\"\n").unwrap();
+
+    // Build a 10-line Rust function containing 2000 CJK chars (~6000 bytes, > 2800 byte cap,
+    // even though char count < 2800!) so byte-vs-char truncation would overflow MAX_CODE_EVIDENCE_BYTES.
+    let make_cjk_fn = |marker: &str| {
+        let mut s = format!("pub fn process_cjk() -> &'static str {{\n    // {marker}\n");
+        for i in 0..8 {
+            s.push_str(&format!("    let _note_{i} = \"{}\";\n", "中".repeat(250)));
+        }
+        s.push_str(&format!("    \"{marker}\"\n}}\n"));
+        s
+    };
+    let rs_path = repo.join("src/cjk.rs");
+    std::fs::write(&rs_path, make_cjk_fn("v1")).unwrap();
+
+    let root = repo.to_string_lossy().to_string();
+    let ctx = ag_mem_store::resolve_workspace(&root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let now = now_ts();
+    rt.upsert_project(&ctx, now).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&ctx.vault_file)).unwrap();
+    let cfg = Config::default();
+
+    let rec = op_record(
+        &pv,
+        &ctx.project_id,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "CJK function byte cap rule".into(),
+            summary: "process_cjk returns marker string".into(),
+            why_context: "Ensures multibyte snippets respect byte caps".into(),
+            search_aliases: "process_cjk multibyte utf8".into(),
+            paths: vec!["src/cjk.rs".into()],
+            symbols: vec!["process_cjk".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(rec.action, "created");
+
+    std::fs::write(&rs_path, make_cjk_fn("v2")).unwrap();
+    ag_mem_engine::run_tier0_sweep(&pv, Some(&rt), &ctx.project_id, &root, "main", &cfg, 5000)
+        .unwrap();
+
+    let plan =
+        ag_mem_engine::plan_project_dream_work(&pv, &ctx.project_id, &root, &cfg, 0, now).unwrap();
+    let mut tasks = ag_mem_engine::select_maintenance_tasks(&plan);
+    let mut cache = ag_mem_store::AnchorScanCache::new();
+    let ev = ag_mem_engine::build_compact_code_evidence_for_tasks(
+        &pv,
+        &ctx.project_id,
+        &root,
+        &plan,
+        &mut tasks,
+        &std::collections::HashSet::new(),
+        &mut cache,
+    );
+
+    let item = ev
+        .iter()
+        .find(|x| x.memory_id == rec.memory_id)
+        .expect("CJK modified symbol must deliver bounded partial evidence instead of being dropped");
+    assert_eq!(item.anchors[0].evidence_status, "partial");
+    assert!(
+        item.anchors[0].snippet.len() <= ag_mem_store::COMPACT_SKELETON_MAX_BYTES + 64,
+        "snippet must obey byte cap, got {} bytes",
+        item.anchors[0].snippet.len()
+    );
+    assert!(item.anchors[0].snippet.ends_with('…'));
+}
+
+#[test]
+fn v12_multi_anchor_dynamic_budget_and_engine_conv_hash_propagation() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let repo_a = dir.path().join("multi-anchor-a");
+    let repo_b = dir.path().join("multi-anchor-b");
+    std::fs::create_dir_all(repo_a.join("src/main/java/com/acme")).unwrap();
+    std::fs::create_dir_all(repo_b.join("src")).unwrap();
+    std::fs::write(repo_a.join("pom.xml"), "<project/>").unwrap();
+    std::fs::write(repo_b.join("Cargo.toml"), "[package]\nname=\"b\"\n").unwrap();
+
+    // Build 3 Java classes in repo_a where class 1 is large (~2.2KB skeleton) and classes 2 & 3
+    // are TypeSignature classes (~1.6KB each) so a stale outer per_anchor_cap would skip/omit them!
+    let make_java_class = |name: &str, method_count: usize, marker: &str| {
+        let mut s = format!("package com.acme;\npublic class {name} {{\n");
+        for i in 0..method_count {
+            s.push_str(&format!(
+                "    public String handleStep{i:02}(String orderId_{i:02}, Long tenantId_{i:02}) {{ return \"{marker}_{i:02}\"; }}\n"
+            ));
+        }
+        s.push_str("}\n");
+        s
+    };
+    let f1 = repo_a.join("src/main/java/com/acme/AlphaService.java");
+    let f2 = repo_a.join("src/main/java/com/acme/BetaService.java");
+    let f3 = repo_a.join("src/main/java/com/acme/GammaService.java");
+    std::fs::write(&f1, make_java_class("AlphaService", 26, "v1")).unwrap();
+    std::fs::write(&f2, make_java_class("BetaService", 24, "v1")).unwrap();
+    std::fs::write(&f3, make_java_class("GammaService", 40, "v1")).unwrap();
+
+    let root_a = repo_a.to_string_lossy().to_string();
+    let root_b = repo_b.to_string_lossy().to_string();
+    let ctx_a = ag_mem_store::resolve_workspace(&root_a, None).unwrap();
+    let ctx_b = ag_mem_store::resolve_workspace(&root_b, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let now = now_ts();
+    rt.upsert_project(&ctx_a, now).unwrap();
+    rt.upsert_project(&ctx_b, now).unwrap();
+    let va = VaultStore::open_rw(&layout.vaults_dir().join(&ctx_a.vault_file)).unwrap();
+    let cfg = Config::default();
+
+    let rec = op_record(
+        &va,
+        &ctx_a.project_id,
+        &root_a,
+        "main",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Project,
+            kind: MemoryKind::Architecture,
+            title: "Three service pipeline contract".into(),
+            summary: "AlphaService, BetaService, and GammaService share step signatures".into(),
+            why_context: "Cross-service signature verification".into(),
+            search_aliases: "alpha beta gamma pipeline".into(),
+            paths: vec![
+                "src/main/java/com/acme/AlphaService.java".into(),
+                "src/main/java/com/acme/BetaService.java".into(),
+                "src/main/java/com/acme/GammaService.java".into(),
+            ],
+            symbols: vec![
+                "AlphaService".into(),
+                "BetaService".into(),
+                "GammaService".into(),
+            ],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(rec.action, "created");
+
+    // Modify ALL 3 TypeSignature anchors simultaneously!
+    std::fs::write(&f1, make_java_class("AlphaService", 27, "v2")).unwrap();
+    std::fs::write(&f2, make_java_class("BetaService", 25, "v2")).unwrap();
+    std::fs::write(&f3, make_java_class("GammaService", 41, "v2")).unwrap();
+    ag_mem_engine::run_tier0_sweep(&va, Some(&rt), &ctx_a.project_id, &root_a, "main", &cfg, 5000)
+        .unwrap();
+
+    let plan =
+        ag_mem_engine::plan_project_dream_work(&va, &ctx_a.project_id, &root_a, &cfg, 0, now)
+            .unwrap();
+    let mut tasks = ag_mem_engine::select_maintenance_tasks(&plan);
+    let mut cache = ag_mem_store::AnchorScanCache::new();
+    let ev = ag_mem_engine::build_compact_code_evidence_for_tasks(
+        &va,
+        &ctx_a.project_id,
+        &root_a,
+        &plan,
+        &mut tasks,
+        &std::collections::HashSet::new(),
+        &mut cache,
+    );
+    let item = ev
+        .iter()
+        .find(|x| x.memory_id == rec.memory_id)
+        .expect("multi-anchor task must NOT be dropped as a whole");
+    assert_eq!(item.anchors.len(), 3);
+    assert!(
+        serde_json::to_string(&ev).unwrap().len() <= 8192 + 32,
+        "code_evidence must respect MAX_CODE_EVIDENCE_BYTES"
+    );
+    for anc in &item.anchors {
+        assert_ne!(
+            anc.evidence_status, "omitted",
+            "anchor {} should receive full/partial TypeSignature skeleton, not omitted",
+            anc.symbol_name
+        );
+        assert!(
+            anc.snippet.contains("(type_signature)"),
+            "anchor {} must keep its TypeSignature skeleton instead of falling back to raw lines: {:?}",
+            anc.symbol_name,
+            &anc.snippet[..anc.snippet.len().min(120)]
+        );
+    }
+
+    // 2. Engine conv_hash propagation for commit_dream (`secret_blocked`,
+    //    `verification_evidence_rejected`) and `op_transfer_memory` (`memory_transferred`).
+    let commit_ch = ag_mem_types::conv_hash("conv-dream-commit-hash");
+    let transfer_ch = ag_mem_types::conv_hash("conv-transfer-hash");
+
+    // Seed pending WAL so prepare_batch issues a lease
+    va.conn()
+        .execute(
+            "INSERT INTO wal_events(project_id, conversation_id, scope_branch, event_type, tool_name, target_paths_json, payload_json, processed_state, created_at)
+             VALUES (?1, 'c-tel', 'main', 'plan_why', '', '[]', '{\"why\":\"telemetry check\"}', 'pending', ?2)",
+            rusqlite::params![ctx_a.project_id, now - 1000],
+        )
+        .unwrap();
+    let batch = gc_prepare_batch_with_run_id(
+        &va,
+        Some(&rt),
+        &ctx_a.project_id,
+        &ctx_a.slug,
+        &root_a,
+        "gemini-helium-low",
+        20,
+        None,
+        &cfg,
+    )
+    .unwrap();
+    let lid = batch.lease_id.expect("lease");
+    let mem_rev = va.get_memory(&rec.memory_id).unwrap().unwrap().memory.revision;
+    let secret_tok = format!("ghp_{}", "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2");
+
+    // Commit with BOTH a secret upsert AND an unverified partial anchor verification -> triggers BOTH metrics!
+    let _c = ag_mem_engine::gc_commit_batch_with_telemetry(
+        &va,
+        Some(&rt),
+        &lid,
+        &root_a,
+        "main",
+        &[ag_mem_engine::CommitUpsertItem {
+            kind: MemoryKind::Gotcha,
+            status: MemoryStatus::Active,
+            title: "Leaked token test".into(),
+            summary: format!("Do not embed {secret_tok}"),
+            why_context: "Secret rejection telemetry check".into(),
+            body: String::new(),
+            search_aliases: "secret token test".into(),
+            paths: vec![],
+            symbols: vec![],
+            tags: vec![],
+            importance: 3,
+            confidence: 0.8,
+            supersedes_id: None,
+            scope_branch: None,
+        }],
+        &[],
+        &[],
+        &[],
+        &[ag_mem_engine::VerificationItem {
+            memory_id: rec.memory_id.clone(),
+            expected_revision: mem_rev,
+            reason: "attempted without reading partial anchor".into(),
+        }],
+        true,
+        &cfg,
+        &ag_mem_store::WorkspacePolicy::Unrestricted,
+        Some(ag_mem_engine::CommitTelemetry {
+            db_path: &layout.telemetry_db(),
+            cfg: &cfg.telemetry,
+            conv_hash: &commit_ch,
+        }),
+        Some(&layout),
+    )
+    .unwrap();
+
+    // Transfer a clean memory A -> B with explicit transfer_ch
+    let clean_m = op_record(
+        &va,
+        &ctx_a.project_id,
+        &root_a,
+        "main",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Project,
+            kind: MemoryKind::Convention,
+            title: "Transfer metric correlation check".into(),
+            summary: "Verify memory_transferred records caller conv_hash".into(),
+            why_context: "End-to-end telemetry observability".into(),
+            search_aliases: "transfer metric conv_hash".into(),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let tr = ag_mem_engine::op_transfer_memory(
+        &layout,
+        &ctx_a.project_id,
+        &ctx_b.project_id,
+        &clean_m.memory_id,
+        false,
+        &ag_mem_store::WorkspacePolicy::Unrestricted,
+        &cfg,
+        &transfer_ch,
+    )
+    .unwrap();
+    assert_eq!(tr.action, "transferred");
+
+    let tel = ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db())
+        .unwrap()
+        .expect("telemetry.db");
+    for (mtype, expected_ch) in [
+        ("secret_blocked", commit_ch.as_str()),
+        ("verification_evidence_rejected", commit_ch.as_str()),
+        ("memory_transferred", transfer_ch.as_str()),
+    ] {
+        let got: String = tel
+            .conn()
+            .query_row(
+                "SELECT conv_hash FROM tool_metrics WHERE metric_type = ?1 ORDER BY id DESC LIMIT 1",
+                [mtype],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("missing tool_metrics row for {mtype}: {e}"));
+        assert_eq!(got, expected_ch, "conv_hash mismatch for {mtype}");
+    }
+}
+
+#[test]
+fn v12_four_long_path_escaped_anchors_water_filling_never_drops_task_or_starves_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path().join("data"));
+    ensure_data_layout(&layout).unwrap();
+    let repo = dir.path().join("long-path-waterfill");
+    let pkg = "src/main/java/com/acme/platform/billing/settlement/service/impl";
+    std::fs::create_dir_all(repo.join(pkg)).unwrap();
+    std::fs::write(repo.join("pom.xml"), "<project/>").unwrap();
+
+    // 4 classes with long paths (~88B) + long symbol names (~34B) + heavy JSON-escaped quotes/newlines
+    // so total raw candidate snippets (>10 KiB) exceed MAX_CODE_EVIDENCE_BYTES (8 KiB) AND each
+    // empty-snippet anchor's JSON metadata (~300B) exceeds the old hardcoded 180B reserve!
+    let make_class = |name: &str, methods: usize, tag: &str| {
+        let mut s = format!("package com.acme.platform.billing.settlement.service.impl;\npublic class {name} {{\n");
+        for i in 0..methods {
+            s.push_str(&format!(
+                "    public String reconcileSettlementBatchStep{i:02}(String tenantKey_{i:02}, String ledgerRef_{i:02}) {{ return \"{tag}\\\"escaped\\\"_{i:02}\"; }}\n"
+            ));
+        }
+        s.push_str("}\n");
+        s
+    };
+    let names = [
+        "OrderSettlementLedgerServiceImpl",
+        "InvoiceReconcileLedgerServiceImpl",
+        "RefundDispatchLedgerServiceImpl",
+        "PayoutClearingLedgerServiceImpl",
+    ];
+    let mut paths = Vec::new();
+    let mut symbols = Vec::new();
+    for (idx, name) in names.iter().enumerate() {
+        let rel = format!("{pkg}/{name}.java");
+        let full = repo.join(&rel);
+        // Make anchor 0 huge (28 methods) and anchors 1..3 medium/large (22 methods each)
+        std::fs::write(&full, make_class(name, if idx == 0 { 28 } else { 22 }, "v1")).unwrap();
+        paths.push(rel);
+        symbols.push((*name).to_string());
+    }
+
+    let root = repo.to_string_lossy().to_string();
+    let ctx = ag_mem_store::resolve_workspace(&root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let now = now_ts();
+    rt.upsert_project(&ctx, now).unwrap();
+    let vault = VaultStore::open_rw(&layout.vaults_dir().join(&ctx.vault_file)).unwrap();
+    let cfg = Config::default();
+
+    let rec = op_record(
+        &vault,
+        &ctx.project_id,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: ag_mem_types::Scope::Project,
+            kind: MemoryKind::Architecture,
+            title: "Four-service billing settlement ledger pipeline".into(),
+            summary: "All four settlement services share batch reconcile contract".into(),
+            why_context: "Verify water-filling budget under long paths and JSON escaping".into(),
+            search_aliases: "billing settlement waterfill four anchors".into(),
+            paths: paths.clone(),
+            symbols: symbols.clone(),
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(rec.action, "created");
+
+    for (idx, (name, rel)) in names.iter().zip(paths.iter()).enumerate() {
+        std::fs::write(
+            repo.join(rel),
+            make_class(name, if idx == 0 { 29 } else { 23 }, "v2"),
+        )
+        .unwrap();
+    }
+    ag_mem_engine::run_tier0_sweep(&vault, Some(&rt), &ctx.project_id, &root, "main", &cfg, 5000)
+        .unwrap();
+
+    let plan = ag_mem_engine::plan_project_dream_work(&vault, &ctx.project_id, &root, &cfg, 0, now)
+        .unwrap();
+    let mut tasks = ag_mem_engine::select_maintenance_tasks(&plan);
+    let mut cache = ag_mem_store::AnchorScanCache::new();
+    let ev = ag_mem_engine::build_compact_code_evidence_for_tasks(
+        &vault,
+        &ctx.project_id,
+        &root,
+        &plan,
+        &mut tasks,
+        &std::collections::HashSet::new(),
+        &mut cache,
+    );
+    let item = ev
+        .iter()
+        .find(|x| x.memory_id == rec.memory_id)
+        .expect("4-anchor long-path task MUST fit within MAX_CODE_EVIDENCE_BYTES without discard");
+    assert_eq!(item.anchors.len(), 4);
+    let item_sz = serde_json::to_string(item).unwrap().len();
+    assert!(
+        item_sz <= 8192,
+        "serialized item must strictly fit within MAX_CODE_EVIDENCE_BYTES (8192), got {item_sz}"
+    );
+    for anc in &item.anchors {
+        assert_ne!(
+            anc.evidence_status, "omitted",
+            "anchor {} must NOT be starved to omitted under water-filling",
+            anc.symbol_name
+        );
+        assert!(
+            anc.snippet.contains("(type_signature)"),
+            "anchor {} must preserve TypeSignature skeleton",
+            anc.symbol_name
+        );
+    }
+}
+
+#[test]
+fn gc_gate_spawn_and_timeout_settle_log_matching_conv_hash() {
+    let (_dir, layout, rt, vault, proj, _root, cfg) = setup_proj("repo-conv-hash");
+    let now = now_ts();
+
+    // Seed an eligible completed WAL session so gc-gate spawns immediately.
+    vault
+        .append_wal_idempotent(
+            Some("edit:conv-ch:1"),
+            &proj.project_id,
+            "conv-ch",
+            "main",
+            "file_edit",
+            "write_file",
+            &["src/lib.rs".into()],
+            &serde_json::json!({"path":"src/lib.rs"}).to_string(),
+            true,
+            false,
+            now - 1800,
+            7,
+        )
+        .unwrap();
+    vault
+        .append_wal_idempotent(
+            Some("stop:conv-ch:1"),
+            &proj.project_id,
+            "conv-ch",
+            "main",
+            "turn_stop",
+            "stop",
+            &["src/lib.rs".into()],
+            &serde_json::json!({"conclusion":"updated lib.rs"}).to_string(),
+            false,
+            true,
+            now - 1800,
+            7,
+        )
+        .unwrap();
+    let (p_cnt, oldest) = vault.pending_wal_stats(&proj.project_id).unwrap();
+    rt.update_project_pending_stats(&proj.project_id, p_cnt, oldest, now)
+        .unwrap();
+
+    let spawned_cid = "conv-gc-telemetry-42";
+    let expected_hash = ag_mem_types::conv_hash(spawned_cid);
+    let spawn_cmd = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "printf '{{\"response\":{{\"newConversation\":{{\"conversationId\":\"{spawned_cid}\"}}}}}}'"
+        ),
+    ];
+
+    let out = ag_mem_engine::run_gc_gate_with_opts(
+        &layout,
+        &cfg,
+        &spawn_cmd,
+        ag_mem_types::GcTriggerMode::Manual,
+        true,
+        Some(&proj.project_id),
+    )
+    .unwrap();
+    assert_eq!(out["status"], "dispatched");
+    assert_eq!(out["conversation_id"], spawned_cid);
+
+    let tel = ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db())
+        .unwrap()
+        .expect("telemetry.db must exist");
+    let (spawn_hash, spawn_details): (String, String) = tel
+        .conn()
+        .query_row(
+            "SELECT conv_hash, details_json FROM events WHERE component = 'gc_gate' AND action = 'spawn' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        spawn_hash, expected_hash,
+        "gc_gate spawn event must populate conv_hash matching conversation_id"
+    );
+    let details_v: serde_json::Value = serde_json::from_str(&spawn_details).unwrap();
+    assert_eq!(details_v["conversation_id"], spawned_cid);
+
+    // Now age the dispatched gc_state beyond dispatch_timeout_sec and run gc-gate again so
+    // GateReconcile emits `settle` (timeout_reclaimed) with the SAME conv_hash!
+    let mut pst = rt.get_gc_state(&proj.project_id).unwrap();
+    pst.dispatched_at = now - cfg.gc.dispatch_timeout_sec - 60;
+    rt.save_gc_state(&pst).unwrap();
+
+    let _ = ag_mem_engine::run_gc_gate_with_opts(
+        &layout,
+        &cfg,
+        &[],
+        ag_mem_types::GcTriggerMode::Cron,
+        false,
+        Some(&proj.project_id),
+    )
+    .unwrap();
+    let settle_hash: String = tel
+        .conn()
+        .query_row(
+            "SELECT conv_hash FROM events WHERE component = 'gc_gate' AND action = 'settle' AND outcome = 'timeout_reclaimed' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        settle_hash, expected_hash,
+        "gc_gate timeout_reclaimed settle event must also populate conv_hash"
+    );
+
+    // Also verify `__global__.db` retry backoff surfaces as `backoff_deferred` (not `idle`).
+    let mut gst = rt.get_gc_state(ag_mem_types::GLOBAL_PROJECT_ID).unwrap();
+    gst.dispatch_state = "idle".to_string();
+    gst.fail_count = 1;
+    gst.next_retry_at = now + 3600;
+    rt.save_gc_state(&gst).unwrap();
+    let global_backoff = ag_mem_engine::run_gc_gate_with_opts(
+        &layout,
+        &cfg,
+        &[],
+        ag_mem_types::GcTriggerMode::Cron,
+        false,
+        Some(ag_mem_types::GLOBAL_PROJECT_ID),
+    )
+    .unwrap();
+    assert_eq!(
+        global_backoff["status"], "backoff_deferred",
+        "__global__ retry backoff must report backoff_deferred: {global_backoff}"
+    );
+    assert_eq!(global_backoff["skip_reason_code"], "retry_backoff_active");
 }

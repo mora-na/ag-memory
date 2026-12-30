@@ -35,6 +35,7 @@ pub struct TransferOutcome {
 /// - `reconcile_required` / `rejected` leave source A completely untouched.
 /// - `Active` and `ColdArchived` sources are accepted; `Archived`, `Superseded`, and `Conflict` are rejected.
 /// - Callers holding vault locks in concurrent processes (MCP) must acquire both locks in sorted order.
+#[allow(clippy::too_many_arguments)]
 pub fn op_transfer_memory(
     layout: &DataLayout,
     src_project_id: &str,
@@ -43,6 +44,7 @@ pub fn op_transfer_memory(
     keep_pin: bool,
     policy: &WorkspacePolicy,
     cfg: &Config,
+    conv_hash: &str,
 ) -> AppResult<TransferOutcome> {
     let src_pid = src_project_id.trim();
     let dst_pid = dst_project_id.trim();
@@ -246,7 +248,7 @@ pub fn op_transfer_memory(
         &cfg.telemetry,
         dst_pid,
         &dst_proj.slug,
-        "",
+        conv_hash,
         "memory_transferred",
         &serde_json::json!({
             "src_project_id": src_pid,

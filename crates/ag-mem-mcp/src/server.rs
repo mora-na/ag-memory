@@ -1,7 +1,7 @@
 use crate::dispatch::{
-    dispatch_tool_with_meta, handle_resource_read, is_write_tool, resource_definitions,
-    tool_definitions, write_scope_keys, CancelToken, McpContext, SERVER_INSTRUCTIONS,
-    SUPPORTED_PROTOCOLS,
+    dispatch_tool_with_request_params, extract_conv_hash_from_params, handle_resource_read,
+    is_write_tool, resource_definitions, tool_definitions, write_scope_keys, CancelToken,
+    McpContext, SERVER_INSTRUCTIONS, SUPPORTED_PROTOCOLS,
 };
 use crate::framing::{write_frame, FrameDecoder, FrameMode};
 use ag_mem_store::WorkspacePolicy;
@@ -77,18 +77,16 @@ struct ServerState {
 
 impl ServerState {
     fn remove_inflight_if_gen(&self, key: &ReqIdKey, gen: u64) {
-        if let Ok(mut map) = self.inflight.lock() {
-            if map.get(key).is_some_and(|(g, _)| *g == gen) {
-                map.remove(key);
-            }
+        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(key).is_some_and(|(g, _)| *g == gen) {
+            map.remove(key);
         }
     }
 
     fn cancel_all_inflight(&self) {
-        if let Ok(map) = self.inflight.lock() {
-            for (_, tok) in map.values() {
-                tok.cancel();
-            }
+        let map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, tok) in map.values() {
+            tok.cancel();
         }
     }
 }
@@ -383,7 +381,6 @@ pub fn run_mcp_on_fds_with_policy_and_default(
                         mode: last_mode,
                         payload: jsonrpc_error(Value::Null, -32700, &err.to_string()),
                     });
-                    continue;
                 }
                 loop {
                     match decoder.next_frame() {
@@ -523,21 +520,18 @@ fn handle_incoming_frame(
     let req_id = msg.get("id").cloned();
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    if req_id.is_none() {
+    let Some(id) = req_id else {
         if method == "notifications/cancelled" {
             if let Some(cid) = params.get("requestId") {
                 let key = ReqIdKey::from_value(cid);
-                if let Ok(map) = state.inflight.lock() {
-                    if let Some((_, tok)) = map.get(&key) {
-                        tok.cancel();
-                    }
+                let map = state.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, tok)) = map.get(&key) {
+                    tok.cancel();
                 }
             }
         }
         return;
-    }
-
-    let id = req_id.unwrap();
+    };
     match method.as_str() {
         "initialize" => {
             let client_proto = params
@@ -690,7 +684,13 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                 .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
                 .collect();
 
-            let outcome = dispatch_tool_with_meta(&state.ctx, tool_name, &args, &item.cancel);
+            let outcome = dispatch_tool_with_request_params(
+                &state.ctx,
+                tool_name,
+                &args,
+                Some(&item.params),
+                &item.cancel,
+            );
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let arg_pid = args.get("project_id").and_then(Value::as_str).unwrap_or("");
             let meta = outcome.meta;
@@ -769,6 +769,7 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
         }
         "resources/read" => {
             let uri = item.params.get("uri").and_then(Value::as_str).unwrap_or("");
+            let conv_h = extract_conv_hash_from_params(&item.params);
             let res = handle_resource_read(&state.ctx, uri, &item.cancel);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match res {
@@ -779,7 +780,7 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                         "info",
                         "",
                         "",
-                        "",
+                        &conv_h,
                         elapsed_ms,
                         "ok",
                         "",
@@ -795,7 +796,7 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                         "warn",
                         "",
                         "",
-                        "",
+                        &conv_h,
                         elapsed_ms,
                         err.code().as_str(),
                         &err.to_string(),
@@ -810,7 +811,7 @@ fn execute_work_item(state: &Arc<ServerState>, item: &WorkItem, is_write: bool) 
                         "warn",
                         "",
                         "",
-                        "",
+                        &conv_h,
                         elapsed_ms,
                         err.code().as_str(),
                         &err.to_string(),
@@ -868,6 +869,86 @@ mod tests {
         assert_eq!(r1.payload["error"]["code"], -32600);
         assert_eq!(r2.payload["id"], "abc");
         assert_eq!(r2.payload["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn execute_work_item_propagates_protocol_meta_conv_hash_for_tools_and_resources() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let layout = DataLayout::new(dir.path().join("data"));
+        ag_mem_store::ensure_data_layout(&layout).unwrap();
+        let state = Arc::new(ServerState {
+            ctx: McpContext::new(layout.clone(), vec![]),
+            inflight: Mutex::new(HashMap::new()),
+            next_gen: AtomicU64::new(1),
+        });
+
+        let conv_tool = "conv-mcp-proto-meta-tool";
+        let tool_item = WorkItem {
+            req_id: json!(101),
+            req_key: ReqIdKey::Int(101),
+            gen: 1,
+            mode: FrameMode::Ndjson,
+            method: "tools/call".to_string(),
+            params: json!({
+                "name": "search",
+                "arguments": { "scope": "global", "query": "smoke" },
+                "_meta": { "conversationId": conv_tool }
+            }),
+            cancel: CancelToken::new(),
+        };
+        let tool_resp = execute_work_item(&state, &tool_item, false)
+            .expect("tools/call must return response");
+        assert_eq!(tool_resp["result"]["isError"], false);
+
+        let conv_res = "conv-mcp-proto-meta-res";
+        let res_item = WorkItem {
+            req_id: json!(102),
+            req_key: ReqIdKey::Int(102),
+            gen: 2,
+            mode: FrameMode::Ndjson,
+            method: "resources/read".to_string(),
+            params: json!({
+                "uri": "memory://projects",
+                "_meta": { "conversationId": conv_res }
+            }),
+            cancel: CancelToken::new(),
+        };
+        let res_resp = execute_work_item(&state, &res_item, false)
+            .expect("resources/read must return response");
+        assert!(res_resp["result"]["contents"].is_array());
+
+        let tel = ag_mem_store::TelemetryStore::open_ro(&layout.telemetry_db())
+            .unwrap()
+            .expect("telemetry.db must exist");
+        let tool_ev_hash: String = tel
+            .conn()
+            .query_row(
+                "SELECT conv_hash FROM events WHERE component = 'mcp' AND action = 'search' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tool_ev_hash, ag_mem_types::conv_hash(conv_tool));
+
+        let metric_hash: String = tel
+            .conn()
+            .query_row(
+                "SELECT conv_hash FROM tool_metrics WHERE metric_type = 'mcp_search' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(metric_hash, ag_mem_types::conv_hash(conv_tool));
+
+        let res_ev_hash: String = tel
+            .conn()
+            .query_row(
+                "SELECT conv_hash FROM events WHERE component = 'mcp' AND action = 'resources/read' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(res_ev_hash, ag_mem_types::conv_hash(conv_res));
     }
 
     #[test]

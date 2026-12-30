@@ -464,15 +464,57 @@ struct SpawnOutput {
     stderr_tail: String,
 }
 
-fn read_pipe_bounded<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+fn opt_conv_hash(cid: &str) -> String {
+    let trimmed = cid.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        ag_mem_types::conv_hash(trimmed)
+    }
+}
+
+/// Drain a child pipe completely to EOF so verbose children never get killed by `SIGPIPE`,
+/// while keeping memory strictly bounded to `MAX_SPAWN_CAPTURE_BYTES`:
+/// - `keep_tail == false` (stdout): retains the leading `MAX_SPAWN_CAPTURE_BYTES`.
+/// - `keep_tail == true` (stderr): retains the trailing `MAX_SPAWN_CAPTURE_BYTES` so late errors
+///   are never truncated away by verbose early output.
+fn read_pipe_bounded<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    keep_tail: bool,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let Some(r) = pipe else {
-            return buf;
-        };
-        let _ = r.take(MAX_SPAWN_CAPTURE_BYTES as u64).read_to_end(&mut buf);
-        buf
-    })
+        if let Some(mut r) = pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !keep_tail {
+                            let rem = MAX_SPAWN_CAPTURE_BYTES.saturating_sub(buf.len());
+                            if rem > 0 {
+                                buf.extend_from_slice(&chunk[..n.min(rem)]);
+                            }
+                        } else if n >= MAX_SPAWN_CAPTURE_BYTES {
+                            buf.clear();
+                            buf.extend_from_slice(&chunk[n - MAX_SPAWN_CAPTURE_BYTES..n]);
+                        } else {
+                            let total = buf.len() + n;
+                            if total > MAX_SPAWN_CAPTURE_BYTES {
+                                buf.drain(..total - MAX_SPAWN_CAPTURE_BYTES);
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
 }
 
 fn extract_conversation_id(stdout: &str, stderr: &str) -> String {
@@ -513,14 +555,46 @@ fn extract_conversation_id(stdout: &str, stderr: &str) -> String {
     String::new()
 }
 
+/// Non-destructively poll whether child `pid` has exited WITHOUT reaping it (`WNOWAIT`),
+/// keeping the leader's PID & PGID reserved by the kernel until `SIGKILL` finishes clearing
+/// any surviving grandchildren in the isolated process group.
+#[cfg(unix)]
+fn child_exited_without_reaping(pid: u32) -> bool {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return info.si_signo != 0;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return true;
+    }
+}
+
 fn run_spawn_with_timeout(prog: &str, args: &[String], timeout_sec: u64) -> SpawnOutput {
-    let mut child = match std::process::Command::new(prog)
-        .args(args)
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        // Isolate child into its own process group (pgid == child.id()) so timeouts terminate
+        // the entire process tree including wrapper grandchildren holding stdout/stderr FDs.
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return SpawnOutput {
@@ -530,8 +604,8 @@ fn run_spawn_with_timeout(prog: &str, args: &[String], timeout_sec: u64) -> Spaw
             };
         }
     };
-    let out_h = read_pipe_bounded(child.stdout.take());
-    let err_h = read_pipe_bounded(child.stderr.take());
+    let out_rx = read_pipe_bounded(child.stdout.take(), false);
+    let err_rx = read_pipe_bounded(child.stderr.take(), true);
     let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
     let mut ok = false;
     loop {
@@ -543,19 +617,35 @@ fn run_spawn_with_timeout(prog: &str, args: &[String], timeout_sec: u64) -> Spaw
             Ok(None) => {
                 if Instant::now() >= deadline {
                     #[cfg(unix)]
-                    unsafe {
-                        libc::kill(child.id() as i32, libc::SIGTERM);
-                    }
-                    let grace = Instant::now() + Duration::from_secs(5);
-                    while Instant::now() < grace {
-                        if let Ok(Some(_)) = child.try_wait() {
-                            ok = false;
-                            break;
+                    {
+                        let raw_pid = child.id();
+                        let pgid = -(raw_pid as libc::pid_t);
+                        if pgid < 0 {
+                            unsafe {
+                                libc::kill(pgid, libc::SIGTERM);
+                            }
+                            let grace = Instant::now() + Duration::from_secs(5);
+                            while Instant::now() < grace {
+                                if child_exited_without_reaping(raw_pid) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            // Kill any surviving grandchildren in the isolated process group
+                            // STRICTLY BEFORE reaping the leader (whose PID/PGID remains reserved
+                            // as an unreaped zombie until `child.wait()` below).
+                            unsafe {
+                                libc::kill(pgid, libc::SIGKILL);
+                            }
                         }
-                        std::thread::sleep(Duration::from_millis(100));
+                        let _ = child.wait();
                     }
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    #[cfg(not(unix))]
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    ok = false;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -563,8 +653,15 @@ fn run_spawn_with_timeout(prog: &str, args: &[String], timeout_sec: u64) -> Spaw
             Err(_) => break,
         }
     }
-    let out_bytes = out_h.join().unwrap_or_default();
-    let err_bytes = err_h.join().unwrap_or_default();
+    // Shared bounded pipe drain deadline (<= 2s total across both stdout and stderr): prevents
+    // any stray daemonized grandchild holding FDs open from stalling `gc-gate`.
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    let out_bytes = out_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let err_bytes = err_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
     let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
     let stderr_raw = String::from_utf8_lossy(&err_bytes);
     let tail_slice = if stderr_raw.len() > 512 {
@@ -668,6 +765,7 @@ fn settle_dispatched_projects(
                     .get_gc_state(&proj.project_id)
                     .map(|s| s.fail_count)
                     .unwrap_or(pst.fail_count + 1);
+                let prev_conv_hash = opt_conv_hash(&prev_conv);
                 TelemetryStore::log_best_effort(
                     &layout.telemetry_db(),
                     "gc_gate",
@@ -675,7 +773,7 @@ fn settle_dispatched_projects(
                     "warn",
                     &proj.project_id,
                     &proj.slug,
-                    "",
+                    &prev_conv_hash,
                     0.0,
                     "timeout_reclaimed",
                     "dispatched Dreaming session timed out with zero progress",
@@ -1092,7 +1190,7 @@ pub fn run_gc_gate_with_opts(
                 )?;
                 if g_rdy.reason == "already_dispatched" {
                     any_dispatched = true;
-                } else if g_rdy.reason == "retry_backoff" {
+                } else if g_rdy.reason == "backoff_deferred" {
                     any_backoff = true;
                 } else if g_rdy.reason == "governance_cooldown" {
                     any_gov_cooldown = true;
@@ -1192,9 +1290,12 @@ pub fn run_gc_gate_with_opts(
                 pre_rec.spawned = false;
                 TelemetryStore::log_gc_run_best_effort(&layout.telemetry_db(), &cfg.telemetry, &pre_rec);
 
+                let spawn_t0 = Instant::now();
                 let out =
                     run_spawn_with_timeout(prog, &args, cfg.gc.spawn_timeout_sec.max(1) as u64);
+                let spawn_elapsed_ms = spawn_t0.elapsed().as_secs_f64() * 1000.0;
                 conversation_id = extract_conversation_id(&out.stdout, &out.stderr_tail);
+                let spawn_conv_hash = opt_conv_hash(&conversation_id);
 
                 if out.ok {
                     spawned = true;
@@ -1247,8 +1348,8 @@ pub fn run_gc_gate_with_opts(
                     if out.ok { "info" } else { "error" },
                     &dp.project_id,
                     &dp.slug,
-                    "",
-                    0.0,
+                    &spawn_conv_hash,
+                    spawn_elapsed_ms,
                     if out.ok { "dispatched" } else { "spawn_failed" },
                     if out.ok { "" } else { &out.stderr_tail },
                     &serde_json::json!({
@@ -1354,4 +1455,88 @@ pub fn run_gc_gate_with_opts(
         })
     );
     outcome
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::*;
+
+    #[test]
+    fn run_spawn_with_timeout_drains_verbose_output_and_preserves_stderr_tail() {
+        // Emit > MAX_SPAWN_CAPTURE_BYTES (256 KiB) to BOTH stdout and stderr, followed by a
+        // sentinel error line on stderr; process must NOT die from SIGPIPE and stderr_tail
+        // must preserve the final sentinel error.
+        let out = run_spawn_with_timeout(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "head -c 300000 /dev/zero | tr '\\0' 'x'; head -c 300000 /dev/zero | tr '\\0' 'e' >&2; echo 'FINAL_ERR_SENTINEL' >&2; exit 0".to_string(),
+            ],
+            10,
+        );
+        assert!(out.ok, "verbose child must not be killed by SIGPIPE");
+        assert_eq!(out.stdout.len(), MAX_SPAWN_CAPTURE_BYTES);
+        assert!(
+            out.stderr_tail.contains("FINAL_ERR_SENTINEL"),
+            "stderr_tail must retain tail sentinel, got: {}",
+            out.stderr_tail
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_spawn_with_timeout_kills_process_group_grandchildren_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            pid_file.display()
+        );
+        let t0 = Instant::now();
+        let out = run_spawn_with_timeout("/bin/sh", &["-c".to_string(), script], 1);
+        let elapsed = t0.elapsed();
+        assert!(!out.ok, "timed-out spawn must report ok=false");
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "timeout + process-group kill must not hang waiting on grandchild pipe FDs, took {elapsed:?}"
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gpid) = raw_pid.trim().parse::<libc::pid_t>() {
+                // Allow kernel brief moment to reap killed grandchild.
+                std::thread::sleep(Duration::from_millis(50));
+                let alive = unsafe { libc::kill(gpid, 0) == 0 };
+                assert!(!alive, "grandchild pid {gpid} must be terminated with process group");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_spawn_with_timeout_kills_sigterm_ignoring_grandchild_before_reaping_fast_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("stubborn_grandchild.pid");
+        // Grandchild ignores SIGTERM; leader exits immediately on SIGTERM without waiting for it.
+        // `waitid(WNOWAIT)` must break out of the 5s grace window promptly while keeping the
+        // leader unreaped so `SIGKILL` clears the grandchild with zero PID-reuse window.
+        let script = format!(
+            "trap 'exit 0' TERM; (/bin/sh -c 'trap \"\" TERM; sleep 30' & echo $! > '{}'); sleep 30",
+            pid_file.display()
+        );
+        let t0 = Instant::now();
+        let out = run_spawn_with_timeout("/bin/sh", &["-c".to_string(), script], 1);
+        let elapsed = t0.elapsed();
+        assert!(!out.ok, "timed-out spawn must report ok=false");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "fast-exiting leader should break out of 5s grace via waitid(WNOWAIT), took {elapsed:?}"
+        );
+        let raw_pid = std::fs::read_to_string(&pid_file).expect("grandchild pid recorded");
+        let gpid = raw_pid.trim().parse::<libc::pid_t>().expect("valid gpid");
+        std::thread::sleep(Duration::from_millis(50));
+        let alive = unsafe { libc::kill(gpid, 0) == 0 };
+        assert!(
+            !alive,
+            "SIGTERM-ignoring grandchild pid {gpid} must be SIGKILLed before leader reap"
+        );
+    }
 }

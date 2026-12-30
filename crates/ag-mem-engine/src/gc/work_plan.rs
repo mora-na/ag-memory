@@ -3,7 +3,10 @@ use crate::dedup::audit_near_duplicates;
 use ag_mem_store::{
     verify_memory_anchors_cached, AnchorScanCache, ModifiedAnchorInfo, VaultStore,
 };
-use ag_mem_text::{clip_utf8_safe, is_secret_path, redact_secrets, tokenize_query};
+use ag_mem_text::{
+    clip_utf8_bytes_safe, clip_utf8_safe, is_secret_path, redact_secrets, redact_secrets_bytes,
+    tokenize_query,
+};
 use ag_mem_types::{
     path_matches_prefix, sha256_hex, AnchorKind, AppResult, Config, DriftStatus, MemoryFull,
     MemoryStatus,
@@ -623,7 +626,7 @@ fn read_snippet_around_line(
         return None;
     }
     let raw = lines.join("\n");
-    let (safe, _) = redact_secrets(&raw, max_bytes);
+    let (safe, _) = redact_secrets_bytes(&raw, max_bytes);
     Some((
         target as i64,
         format!("{rel_path}:L{}\n{safe}", start_idx + 1),
@@ -650,9 +653,15 @@ fn read_exact_span(
         return None;
     }
     let raw = lines.join("\n");
-    let is_full = (span_lines as i64) <= FULL_BLOCK_MAX_LINES && raw.len() <= max_bytes;
-    let (safe, _) = redact_secrets(&raw, max_bytes);
-    Some((format!("{rel_path}:L{s}-L{e}\n{safe}"), is_full))
+    let header = format!("{rel_path}:L{s}-L{e}\n");
+    let body_cap = max_bytes.saturating_sub(header.len());
+    if body_cap < 40 {
+        return None;
+    }
+    let (redacted_full, _) = redact_secrets(&raw, 0);
+    let is_full = (span_lines as i64) <= FULL_BLOCK_MAX_LINES && redacted_full.len() <= body_cap;
+    let safe = clip_utf8_bytes_safe(&redacted_full, body_cap);
+    Some((format!("{header}{safe}"), is_full))
 }
 
 /// Build deduplicated compact `code_evidence[]` (`<= 8 KiB`), strictly scoped to
@@ -677,6 +686,84 @@ pub fn build_compact_code_evidence(
         wal_paths,
         &mut cache,
     )
+}
+
+fn contains_ascii_word_ci(haystack_lower: &str, word_lower: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle = word_lower.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(rel) = haystack_lower[from..].find(word_lower) {
+        let pos = from + rel;
+        let left_ok =
+            pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
+        let end = pos + needle.len();
+        let right_ok =
+            end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        from = pos + needle.len();
+    }
+    false
+}
+
+/// Returns true when a memory constrains fields, dependency injection, `@Value` config
+/// bindings, or any concrete omitted field identifier / `${property}` key that
+/// `compact_skeleton_text` summarized out of a large `TypeSignature` skeleton.
+fn memory_references_omitted_fields(
+    mem: &ag_mem_types::MemoryRecord,
+    omitted_field_tokens: &[String],
+) -> bool {
+    let combined = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        mem.title, mem.summary, mem.why_context, mem.body, mem.search_aliases
+    );
+    for cjk in [
+        "字段",
+        "成员变量",
+        "属性注入",
+        "依赖注入",
+        "注入字段",
+        "配置项",
+    ] {
+        if combined.contains(cjk) {
+            return true;
+        }
+    }
+    let lower = combined.to_ascii_lowercase();
+    for marker in [
+        "@value",
+        "@autowired",
+        "@resource",
+        "@inject",
+        "@qualifier",
+        "@lazy",
+        "${",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    if ["field", "fields", "injected", "injection", "autowired"]
+        .into_iter()
+        .any(|w| contains_ascii_word_ci(&lower, w))
+    {
+        return true;
+    }
+    for tok in omitted_field_tokens {
+        let tok_lower = tok.to_ascii_lowercase();
+        if tok_lower.contains('.') {
+            if lower.contains(&tok_lower) {
+                return true;
+            }
+        } else if contains_ascii_word_ci(&lower, &tok_lower) {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -760,11 +847,37 @@ pub fn build_compact_code_evidence_for_tasks(
             };
             let live_entries = plan.live_modified_by_mem.get(memory_id);
             let mut ev_anchors: Vec<CodeEvidenceAnchor> = Vec::new();
-            let mut remaining = MAX_CODE_EVIDENCE_BYTES.saturating_sub(used_bytes);
-            let per_anchor_cap = remaining
-                .saturating_sub(256)
-                .clamp(256, FULL_SNIPPET_MAX_BYTES);
+            let shell = CodeEvidenceItem {
+                memory_id: m.memory.id.clone(),
+                revision: m.memory.revision,
+                title: m.memory.title.clone(),
+                drift_status: DriftStatus::SymbolModified.as_str().to_string(),
+                source: "task".to_string(),
+                paths: m.memory.paths.clone(),
+                symbols: m.memory.symbols.clone(),
+                live_line: 1,
+                snippet: String::new(),
+                anchors: Vec::new(),
+            };
+            let shell_overhead = serde_json::to_string(&shell)
+                .map(|s| s.len())
+                .unwrap_or(256)
+                + 16;
+            let remaining = MAX_CODE_EVIDENCE_BYTES
+                .saturating_sub(used_bytes)
+                .saturating_sub(shell_overhead);
 
+            // Pass 1: Build full-cap candidate snippets and measure EXACT per-anchor JSON metadata
+            // and escaped-snippet byte deltas (eliminating magic-number under-reserves and
+            // first-anchor greedy starvation).
+            struct AnchorCandidate {
+                base: CodeEvidenceAnchor,
+                raw_snip: String,
+                can_be_full: bool,
+                meta_sz: usize,
+                snip_json_delta: usize,
+            }
+            let mut candidates: Vec<AnchorCandidate> = Vec::with_capacity(modified_anchors.len());
             for sum in modified_anchors.iter_mut() {
                 let s_line = sum.start_line.max(sum.live_line).max(1);
                 let e_line = sum.end_line.max(s_line);
@@ -777,67 +890,131 @@ pub fn build_compact_code_evidence_for_tasks(
                     v.iter()
                         .find(|e| e.rel_path == sum.rel_path && e.symbol_name == sum.symbol_name)
                 });
-                let mut status = "omitted".to_string();
-                let mut snip = String::new();
+                let mut raw_snip = String::new();
+                let mut can_be_full = false;
 
-                if remaining > 220 {
-                    if sum.anchor_kind == AnchorKind::TypeSignature.as_str() {
-                        if let Some(skel) = matching_live.and_then(|e| e.compact_skeleton.as_deref())
-                        {
-                            let (safe, _) = redact_secrets(skel, per_anchor_cap);
-                            let full_text =
-                                format!("{}:L{s_line}-L{e_line} (type_signature)\n{safe}", sum.rel_path);
-                            if full_text.len() <= remaining {
-                                snip = full_text;
-                                status = if !matching_live.is_some_and(|e| e.skeleton_truncated)
-                                    && skel.len() <= per_anchor_cap
-                                    && skel.len() <= FULL_SNIPPET_MAX_BYTES
-                                {
-                                    "full".to_string()
-                                } else {
-                                    "partial".to_string()
-                                };
-                            }
-                        }
-                    }
-                    if snip.is_empty() {
-                        if let Some((block, is_full)) = read_exact_span(
-                            cache,
-                            root,
-                            &sum.rel_path,
-                            s_line,
-                            e_line,
-                            per_anchor_cap,
-                        ) {
-                            if block.len() <= remaining {
-                                snip = block;
-                                status = if is_full {
-                                    "full".to_string()
-                                } else {
-                                    "partial".to_string()
-                                };
-                            } else if remaining > 300 {
-                                let (clipped, _) = redact_secrets(&block, remaining.saturating_sub(180));
-                                snip = clipped;
-                                status = "partial".to_string();
-                            }
+                if sum.anchor_kind == AnchorKind::TypeSignature.as_str() {
+                    if let Some(skel) = matching_live.and_then(|e| e.compact_skeleton.as_deref()) {
+                        let (redacted_skel, _) = redact_secrets(skel, 0);
+                        let header = format!(
+                            "{}:L{s_line}-L{e_line} (type_signature)\n",
+                            sum.rel_path
+                        );
+                        let skel_cap = FULL_SNIPPET_MAX_BYTES.saturating_sub(header.len());
+                        if skel_cap >= 80 {
+                            let safe = clip_utf8_bytes_safe(&redacted_skel, skel_cap);
+                            raw_snip = format!("{header}{safe}");
+                            let fields_blind_spot = matching_live.is_some_and(|e| {
+                                e.skeleton_fields_omitted
+                                    && memory_references_omitted_fields(
+                                        &m.memory,
+                                        &e.omitted_field_tokens,
+                                    )
+                            });
+                            can_be_full = !matching_live.is_some_and(|e| e.skeleton_truncated)
+                                && !fields_blind_spot
+                                && redacted_skel.len() <= skel_cap
+                                && redacted_skel.len() <= FULL_SNIPPET_MAX_BYTES;
                         }
                     }
                 }
+                if raw_snip.is_empty() {
+                    if let Some((block, is_full)) = read_exact_span(
+                        cache,
+                        root,
+                        &sum.rel_path,
+                        s_line,
+                        e_line,
+                        FULL_SNIPPET_MAX_BYTES,
+                    ) {
+                        raw_snip = block;
+                        can_be_full = is_full;
+                    }
+                }
 
-                sum.evidence_status = status.clone();
-                let anc = CodeEvidenceAnchor {
+                let base = CodeEvidenceAnchor {
                     rel_path: sum.rel_path.clone(),
                     symbol_name: sum.symbol_name.clone(),
                     anchor_kind: sum.anchor_kind.clone(),
                     start_line: s_line,
                     end_line: e_line,
                     line_span: span,
-                    evidence_status: status,
-                    snippet: snip,
+                    evidence_status: "omitted".to_string(),
+                    snippet: String::new(),
                 };
-                let asz = serde_json::to_string(&anc).map(|s| s.len()).unwrap_or(0);
-                remaining = remaining.saturating_sub(asz);
+                // `"omitted"` (7 bytes) >= `"partial"` (7 bytes) >= `"full"` (4 bytes), so `meta_sz`
+                // is an exact upper bound on the empty-snippet anchor JSON including array comma.
+                let meta_sz = serde_json::to_string(&base).map(|s| s.len()).unwrap_or(180) + 1;
+                let snip_json_delta = if raw_snip.is_empty() {
+                    0
+                } else {
+                    let probe = CodeEvidenceAnchor {
+                        snippet: raw_snip.clone(),
+                        ..base.clone()
+                    };
+                    let full_sz = serde_json::to_string(&probe)
+                        .map(|s| s.len())
+                        .unwrap_or(meta_sz)
+                        + 1;
+                    full_sz.saturating_sub(meta_sz)
+                };
+                candidates.push(AnchorCandidate {
+                    base,
+                    raw_snip,
+                    can_be_full,
+                    meta_sz,
+                    snip_json_delta,
+                });
+            }
+
+            // Pass 2: Iterative water-filling + SJF compact-budget degradation over exact
+            // serialized JSON bytes.
+            let total_meta: usize = candidates.iter().map(|c| c.meta_sz).sum();
+            let snip_pool = remaining.saturating_sub(total_meta);
+            let needs: Vec<usize> = candidates.iter().map(|c| c.snip_json_delta).collect();
+            let alloc = allocate_anchor_snippet_budgets(&needs, snip_pool);
+
+            // Pass 3: Materialize anchors with exact JSON-escaping-safe clipping.
+            for ((cand, budget), sum) in candidates
+                .into_iter()
+                .zip(alloc)
+                .zip(modified_anchors.iter_mut())
+            {
+                let mut anc = cand.base;
+                if budget == 0 || cand.raw_snip.is_empty() {
+                    anc.evidence_status = "omitted".to_string();
+                } else if budget >= cand.snip_json_delta {
+                    anc.snippet = cand.raw_snip;
+                    anc.evidence_status = if cand.can_be_full {
+                        "full".to_string()
+                    } else {
+                        "partial".to_string()
+                    };
+                } else {
+                    let max_anc_sz = cand.meta_sz + budget;
+                    let mut target_raw = cand.raw_snip.len().min(budget);
+                    let mut fitted = false;
+                    for _ in 0..5 {
+                        if target_raw < 64 {
+                            break;
+                        }
+                        anc.snippet = clip_utf8_bytes_safe(&cand.raw_snip, target_raw);
+                        anc.evidence_status = "partial".to_string();
+                        let asz = serde_json::to_string(&anc).map(|s| s.len()).unwrap_or(0) + 1;
+                        if asz <= max_anc_sz {
+                            fitted = true;
+                            break;
+                        }
+                        let actual_snip_json = asz.saturating_sub(cand.meta_sz).max(1);
+                        let scaled = anc.snippet.len().saturating_mul(budget) / actual_snip_json;
+                        target_raw = scaled.min(target_raw.saturating_sub(1)).saturating_sub(4);
+                    }
+                    if !fitted {
+                        anc.snippet.clear();
+                        anc.evidence_status = "omitted".to_string();
+                    }
+                }
+                sum.evidence_status = anc.evidence_status.clone();
                 ev_anchors.push(anc);
             }
 
@@ -943,4 +1120,120 @@ pub fn build_compact_code_evidence_for_tasks(
     }
 
     out
+}
+
+const MIN_PARTIAL_SNIPPET_BYTES: usize = 120;
+
+/// Allocate `snip_pool` bytes across candidate anchor snippet JSON deltas (`needs`):
+/// 1. Iterative water-filling when `fair >= MIN_PARTIAL_SNIPPET_BYTES`: anchors with `need <= fair`
+///    are satisfied in full so their unused share rolls over to larger anchors.
+/// 2. Compact-budget degradation when `fair < MIN_PARTIAL_SNIPPET_BYTES`:
+///    - Shortest-Job-First (SJF) full satisfaction: sort unsettled anchors by `(need, idx)` ascending
+///      and satisfy every small anchor that fits in full (`need <= snip_pool`), even if `need < 120`
+///      (a complete short snippet is `full`, not a truncated partial). If satisfying small anchors
+///      lifts `fair >= MIN_PARTIAL_SNIPPET_BYTES` for the remainder, resume water-filling.
+///    - Equal partial floor distribution: once no remaining anchor fits in full, distribute
+///      `snip_pool` evenly across `k = (snip_pool / MIN_PARTIAL_SNIPPET_BYTES).min(rem)` smallest
+///      remaining anchors so one large anchor cannot greedily starve smaller ones.
+fn allocate_anchor_snippet_budgets(needs: &[usize], mut snip_pool: usize) -> Vec<usize> {
+    let mut alloc = vec![0usize; needs.len()];
+    let mut settled: Vec<bool> = needs.iter().map(|&n| n == 0).collect();
+
+    loop {
+        let unsettled: Vec<usize> = settled
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &done)| (!done).then_some(i))
+            .collect();
+        if unsettled.is_empty() || snip_pool == 0 {
+            break;
+        }
+        let fair = snip_pool / unsettled.len();
+        if fair < MIN_PARTIAL_SNIPPET_BYTES {
+            let mut by_need = unsettled;
+            by_need.sort_by_key(|&i| (needs[i], i));
+
+            let mut satisfied_full = false;
+            for &i in &by_need {
+                let need = needs[i];
+                if need <= snip_pool {
+                    alloc[i] = need;
+                    snip_pool = snip_pool.saturating_sub(need);
+                    settled[i] = true;
+                    satisfied_full = true;
+                } else {
+                    break;
+                }
+            }
+            if satisfied_full {
+                // Re-evaluate water-filling with the smaller remaining unsettled set.
+                continue;
+            }
+
+            // No remaining anchor fits in full (`need > snip_pool` for all remaining).
+            let max_partial = (snip_pool / MIN_PARTIAL_SNIPPET_BYTES).min(by_need.len());
+            if let Some(share) = snip_pool.checked_div(max_partial) {
+                let extra = snip_pool % max_partial;
+                for (pos, &i) in by_need.iter().take(max_partial).enumerate() {
+                    alloc[i] = share + usize::from(pos < extra);
+                }
+            }
+            break;
+        }
+
+        let mut satisfied_any = false;
+        for &i in &unsettled {
+            let need = needs[i];
+            if need <= fair {
+                alloc[i] = need;
+                snip_pool = snip_pool.saturating_sub(need);
+                settled[i] = true;
+                satisfied_any = true;
+            }
+        }
+        if !satisfied_any {
+            let rem_n = unsettled.len();
+            let extra = snip_pool % rem_n;
+            for (pos, i) in unsettled.into_iter().enumerate() {
+                alloc[i] = fair + usize::from(pos < extra);
+                settled[i] = true;
+            }
+            break;
+        }
+    }
+
+    alloc
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn compact_budget_sjf_satisfies_small_full_anchors_before_large_anchor() {
+        // Large Anchor 0 (2000B) MUST NOT swallow 300B and starve two 150B full anchors.
+        let alloc = allocate_anchor_snippet_budgets(&[2000, 150, 150], 300);
+        assert_eq!(alloc, vec![0, 150, 150]);
+    }
+
+    #[test]
+    fn compact_budget_satisfies_sub_120_complete_anchors_and_resumes_waterfill() {
+        // Initially fair = 320 / 3 = 106 < 120; satisfying 40B anchor lifts fair to 280 / 2 = 140 >= 120.
+        let alloc = allocate_anchor_snippet_budgets(&[2000, 40, 2000], 320);
+        assert_eq!(alloc, vec![140, 40, 140]);
+    }
+
+    #[test]
+    fn compact_budget_splits_partials_fairly_when_no_anchor_fits_full() {
+        // All 3 anchors exceed snip_pool=300; k = 300/120 = 2 anchors each get 150B instead of
+        // Anchor 0 greedily taking all 300B and starving Anchor 1 & 2.
+        let alloc = allocate_anchor_snippet_budgets(&[2000, 500, 800], 300);
+        assert_eq!(alloc, vec![0, 150, 150]);
+    }
+
+    #[test]
+    fn compact_budget_below_floor_leaves_large_anchors_omitted_but_keeps_tiny_full() {
+        assert_eq!(allocate_anchor_snippet_budgets(&[2000, 1500], 119), vec![0, 0]);
+        assert_eq!(allocate_anchor_snippet_budgets(&[2000, 80], 119), vec![0, 80]);
+    }
 }

@@ -866,6 +866,17 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                     } else {
                         None
                     };
+                    let cli_conv_hash = [
+                        "AG_MEMORY_CONV_ID",
+                        "ANTIGRAVITY_CONVERSATION_ID",
+                        "CONVERSATION_ID",
+                    ]
+                    .into_iter()
+                    .find_map(|k| std::env::var(k).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|id| ag_mem_types::conv_hash(&id))
+                    .unwrap_or_default();
                     let out = ag_mem_engine::op_transfer_memory(
                         layout,
                         &src_pid,
@@ -874,6 +885,7 @@ fn run_cli_cmd(cmd: Commands, layout: &DataLayout) -> AppResult<serde_json::Valu
                         keep_pin,
                         &WorkspacePolicy::Unrestricted,
                         &cfg,
+                        &cli_conv_hash,
                     )?;
                     Ok(serde_json::to_value(out)?)
                 }

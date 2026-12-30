@@ -522,12 +522,17 @@ pub fn reconcile_split_wal_sessions(
         }
         report.pending_cmds_rehomed += updated;
 
+        let rehome_conv_hash = if plan.conversation_id.is_empty() {
+            String::new()
+        } else {
+            ag_mem_types::conv_hash(&plan.conversation_id)
+        };
         TelemetryStore::log_tool_metric_best_effort(
             &layout.telemetry_db(),
             &cfg.telemetry,
             &plan.dst_project_id,
             &plan.dst_slug,
-            "",
+            &rehome_conv_hash,
             "wal_rehomed",
             &serde_json::json!({
                 "from_project_id": plan.src_project_id,

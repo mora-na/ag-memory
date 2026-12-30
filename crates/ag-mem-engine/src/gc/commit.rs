@@ -33,6 +33,13 @@ pub struct VerificationItem {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CommitTelemetry<'a> {
+    pub db_path: &'a Path,
+    pub cfg: &'a TelemetryConfig,
+    pub conv_hash: &'a str,
+}
+
 /// Commit a Dreaming lease (`commit_dream` / `gc_commit_batch`) with default options.
 #[allow(clippy::too_many_arguments)]
 pub fn gc_commit_batch(
@@ -153,7 +160,7 @@ pub fn gc_commit_batch_with_telemetry(
     final_batch: bool,
     cfg: &Config,
     policy: &WorkspacePolicy,
-    telemetry: Option<(&Path, &TelemetryConfig)>,
+    telemetry: Option<CommitTelemetry<'_>>,
     layout: Option<&DataLayout>,
 ) -> AppResult<serde_json::Value> {
     let now = now_ts();
@@ -866,10 +873,10 @@ pub fn gc_commit_batch_with_telemetry(
     let should_settle = stop_reason != "more_work";
     let has_more_batches = !should_settle;
 
-    if let Some((tel_path, tel_cfg)) = telemetry {
+    if let Some(tel) = telemetry {
         TelemetryStore::record_gc_run_batch_best_effort(
-            tel_path,
-            tel_cfg,
+            tel.db_path,
+            tel.cfg,
             &out.dispatch_run_id,
             out.distilled_count as i64,
             out.written_ids.len() as i64,
@@ -880,11 +887,11 @@ pub fn gc_commit_batch_with_telemetry(
         );
         if out.secret_blocked_count > 0 {
             TelemetryStore::log_tool_metric_best_effort(
-                tel_path,
-                tel_cfg,
+                tel.db_path,
+                tel.cfg,
                 &out.project_id,
                 slug,
-                "",
+                tel.conv_hash,
                 "secret_blocked",
                 &serde_json::json!({
                     "lease_id": lease_id,
@@ -895,11 +902,11 @@ pub fn gc_commit_batch_with_telemetry(
         }
         if out.evidence_rejected_count > 0 {
             TelemetryStore::log_tool_metric_best_effort(
-                tel_path,
-                tel_cfg,
+                tel.db_path,
+                tel.cfg,
                 &out.project_id,
                 slug,
-                "",
+                tel.conv_hash,
                 "verification_evidence_rejected",
                 &serde_json::json!({
                     "lease_id": lease_id,
@@ -934,11 +941,14 @@ pub fn gc_commit_batch_with_telemetry(
                 cfg,
                 now,
                 Some(&post_plan),
-                telemetry,
+                telemetry.map(|t| (t.db_path, t.cfg)),
             ) {
                 settle_outcome = Some(so);
             }
         }
+    }
+    if should_settle {
+        let _ = vault.checkpoint_wal_truncate();
     }
 
     Ok(serde_json::json!({

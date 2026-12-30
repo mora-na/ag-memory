@@ -7,7 +7,7 @@ pub mod work_plan;
 
 pub use commit::{
     gc_commit_batch, gc_commit_batch_with_opts, gc_commit_batch_with_policy,
-    gc_commit_batch_with_telemetry, VerificationItem,
+    gc_commit_batch_with_telemetry, CommitTelemetry, VerificationItem,
 };
 pub use fsm::{
     is_in_governance_cooldown, settle_dispatch_run, settle_dispatch_run_with_plan,
@@ -36,7 +36,7 @@ use ag_mem_store::{
     is_same_live_process, map_sqlite_err, normalize_rel_path, normalize_scope_branch,
     resolve_safe_contained_file, VaultStore,
 };
-use ag_mem_text::{clip_utf8_safe, redact_secrets};
+use ag_mem_text::{clip_utf8_bytes_safe, clip_utf8_safe, redact_secrets};
 use ag_mem_types::{
     deserialize_aliases_string, now_ts, AppError, AppResult, Config, ErrorCode, MemoryKind,
     MemoryStatus, Scope, WalEventRecord,
@@ -488,7 +488,7 @@ pub(crate) fn build_session_dossier(
                     event_type: ev.event_type.clone(),
                     tool_name: ev.tool_name.clone(),
                     target_paths: ev.target_paths.clone(),
-                    payload_json: clip_utf8_safe(&ev.payload_json, MAX_NARRATIVE_ITEM_BYTES),
+                    payload_json: clip_utf8_bytes_safe(&ev.payload_json, MAX_NARRATIVE_ITEM_BYTES),
                     created_at: ev.created_at,
                 });
                 *remaining_narrative_budget = remaining_narrative_budget.saturating_sub(add_bytes);
@@ -911,8 +911,8 @@ pub fn read_code_slice(
                 let line_cnt = 1 + kept.as_bytes().iter().filter(|&&b| b == b'\n').count();
                 (kept.to_string(), redacted, line_cnt, true)
             } else {
-                // Single line itself exceeds MAX_SLICE_BYTES: return bounded prefix of that 1 line.
-                (clip_utf8_safe(&redacted_full, MAX_SLICE_BYTES), redacted, 1, true)
+                // Single line itself exceeds MAX_SLICE_BYTES: return strictly byte-bounded UTF-8 prefix.
+                (clip_utf8_bytes_safe(&redacted_full, MAX_SLICE_BYTES), redacted, 1, true)
             }
         }
     };

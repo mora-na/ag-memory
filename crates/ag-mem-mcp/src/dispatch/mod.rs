@@ -520,6 +520,113 @@ pub fn write_scope_keys(ctx: &McpContext, tool_name: &str, args: &Value) -> Vec<
     vec!["__default__".to_string()]
 }
 
+fn non_empty_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+const META_CONV_KEY_PRIORITY: &[&str] = &[
+    "conversationId",
+    "conversation_id",
+    "sessionId",
+    "session_id",
+    "trajectoryId",
+    "trajectory_id",
+];
+
+fn extract_conv_id_from_meta_obj(meta: &Value) -> Option<&str> {
+    let map = meta.as_object()?;
+    // 1. Direct canonical keys in strict priority order.
+    for &key in META_CONV_KEY_PRIORITY {
+        if let Some(id) = non_empty_str(map.get(key)) {
+            return Some(id);
+        }
+    }
+    // 2. MCP spec reverse-DNS / slash-namespaced `_meta` keys (e.g. `antigravity.dev/conversationId`,
+    //    `google.com/conversation_id`), honoring suffix priority deterministically.
+    for &suffix in META_CONV_KEY_PRIORITY {
+        let mut best: Option<(&str, &str)> = None;
+        for (k, v) in map {
+            if let Some((_, tail)) = k.rsplit_once('/') {
+                if tail == suffix {
+                    if let Some(id) = non_empty_str(Some(v)) {
+                        let is_better = match best {
+                            None => true,
+                            Some((bk, _)) => k.as_str() < bk,
+                        };
+                        if is_better {
+                            best = Some((k.as_str(), id));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, id)) = best {
+            return Some(id);
+        }
+    }
+    // 3. Nested host metadata object (e.g. `_meta.antigravity.conversationId`).
+    if let Some(ag) = map.get("antigravity") {
+        for &key in META_CONV_KEY_PRIORITY {
+            if let Some(id) = non_empty_str(ag.get(key)) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// Extract the calling conversation ID from MCP request metadata without polluting tool `args`.
+///
+/// Precedence:
+/// 1. Explicit tool arguments (`args.conversation_id` / `args.conversationId`)
+/// 2. MCP protocol-level `params._meta` (or top-level `params` conversation fields)
+/// 3. Legacy `args._meta` fallback
+/// 4. Process env (`AG_MEMORY_CONV_ID` -> `ANTIGRAVITY_CONVERSATION_ID` -> `CONVERSATION_ID`)
+pub fn extract_request_conv_id(request_params: Option<&Value>, args: &Value) -> Option<String> {
+    if let Some(id) = non_empty_str(args.get("conversation_id"))
+        .or_else(|| non_empty_str(args.get("conversationId")))
+    {
+        return Some(id.to_string());
+    }
+    if let Some(params) = request_params {
+        if let Some(meta) = params.get("_meta") {
+            if let Some(id) = extract_conv_id_from_meta_obj(meta) {
+                return Some(id.to_string());
+            }
+        }
+        if let Some(id) = extract_conv_id_from_meta_obj(params) {
+            return Some(id.to_string());
+        }
+    }
+    if let Some(arg_meta) = args.get("_meta") {
+        if let Some(id) = extract_conv_id_from_meta_obj(arg_meta) {
+            return Some(id.to_string());
+        }
+    }
+    [
+        "AG_MEMORY_CONV_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CONVERSATION_ID",
+    ]
+    .into_iter()
+    .find_map(|var| {
+        std::env::var(var)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+/// Compute `conv_hash` from an MCP JSON-RPC `params` object (e.g. `resources/read`).
+pub fn extract_conv_hash_from_params(params: &Value) -> String {
+    extract_request_conv_id(Some(params), &Value::Null)
+        .as_deref()
+        .map(ag_mem_types::conv_hash)
+        .unwrap_or_default()
+}
+
 pub fn dispatch_tool(
     ctx: &McpContext,
     tool_name: &str,
@@ -535,20 +642,19 @@ pub fn dispatch_tool_with_meta(
     args: &Value,
     cancel: &CancelToken,
 ) -> DispatchOutcome {
+    dispatch_tool_with_request_params(ctx, tool_name, args, None, cancel)
+}
+
+pub fn dispatch_tool_with_request_params(
+    ctx: &McpContext,
+    tool_name: &str,
+    args: &Value,
+    request_params: Option<&Value>,
+    cancel: &CancelToken,
+) -> DispatchOutcome {
     // Populate correlation metadata at entry BEFORE policy/config guards so EVERY error
     // preserves `sub_action`, `project_id`, `lease_id`, `dispatch_run_id`, and `final_batch`.
-    let raw_conv_id = args
-        .get("conversation_id")
-        .or_else(|| args.pointer("/_meta/conversationId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            std::env::var("AG_MEMORY_CONV_ID")
-                .or_else(|_| std::env::var("CONVERSATION_ID"))
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
+    let raw_conv_id = extract_request_conv_id(request_params, args);
     let conv_h = raw_conv_id
         .as_deref()
         .map(ag_mem_types::conv_hash)
@@ -640,4 +746,57 @@ pub fn dispatch_tool_with_meta(
         val
     });
     DispatchOutcome { result, meta }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_request_conv_id_supports_protocol_meta_namespaces_and_precedence() {
+        // 1. Standard MCP reverse-DNS / slash-namespaced `_meta` key
+        let params_ns = json!({
+            "name": "search",
+            "arguments": { "query": "x" },
+            "_meta": {
+                "progressToken": "tok-1",
+                "antigravity.dev/conversationId": "conv-ns-1",
+                "google.com/sessionId": "sess-fallback"
+            }
+        });
+        assert_eq!(
+            extract_request_conv_id(Some(&params_ns), &params_ns["arguments"]).as_deref(),
+            Some("conv-ns-1")
+        );
+
+        // 2. Explicit args.conversation_id takes precedence over params._meta
+        let args_explicit = json!({ "conversation_id": "conv-explicit" });
+        assert_eq!(
+            extract_request_conv_id(Some(&params_ns), &args_explicit).as_deref(),
+            Some("conv-explicit")
+        );
+
+        // 3. Direct `_meta.conversationId` wins over namespaced `_meta`
+        let params_direct = json!({
+            "_meta": {
+                "conversationId": "conv-direct",
+                "antigravity.dev/conversationId": "conv-ns-2"
+            }
+        });
+        assert_eq!(
+            extract_request_conv_id(Some(&params_direct), &json!({})).as_deref(),
+            Some("conv-direct")
+        );
+
+        // 4. Nested `_meta.antigravity.conversation_id`
+        let params_nested = json!({
+            "_meta": {
+                "antigravity": { "conversation_id": "conv-nested" }
+            }
+        });
+        assert_eq!(
+            extract_request_conv_id(Some(&params_nested), &json!({})).as_deref(),
+            Some("conv-nested")
+        );
+    }
 }
