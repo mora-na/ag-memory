@@ -1,7 +1,5 @@
-use crate::recall_hooks::HookRunMeta;
-use crate::transcript::{
-    classify_isolation, extract_tail_assistant_conclusion, scan_transcript_incremental,
-};
+use crate::recall_hooks::{resolve_hook_isolation, HookRunMeta};
+use crate::transcript::{extract_tail_assistant_conclusion, scan_transcript_incremental};
 use ag_mem_store::{
     ctx_from_project_record, normalize_rel_path, normalize_scope_branch, resolve_command_target,
     resolve_paths_to_projects, resolve_text_to_projects, resolve_workspace_with_mode, OpenProfile,
@@ -830,10 +828,27 @@ pub fn handle_post_tool_use(
     layout: &DataLayout,
     cfg: &Config,
 ) -> AppResult<HookRunMeta> {
-    let conv_id = payload.conversation_id.as_deref().unwrap_or("unknown");
-    let chash = conv_hash(conv_id);
-    let iso = classify_isolation(payload, false);
-    if iso.is_gc {
+    let raw_conv_id = payload.conversation_id.as_deref().unwrap_or("").trim();
+    let has_real_conv_id = !raw_conv_id.is_empty();
+    let conv_id = raw_conv_id;
+    let chash = if has_real_conv_id {
+        conv_hash(raw_conv_id)
+    } else {
+        String::new()
+    };
+    let now = now_ts();
+    let rt_ro = RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)?;
+    let resolved_iso = resolve_hook_isolation(
+        payload,
+        false,
+        layout,
+        &chash,
+        has_real_conv_id,
+        rt_ro.as_ref(),
+        now,
+    )?;
+    let iso = resolved_iso.iso;
+    if iso.is_hard_isolated() {
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
             outcome: "isolated".to_string(),
@@ -841,11 +856,32 @@ pub fn handle_post_tool_use(
             slug: String::new(),
             conv_hash: chash,
             skip_log: true,
-            details: serde_json::json!({}),
+            details: serde_json::json!({ "isolation_state": resolved_iso.state_label }),
+        });
+    }
+    if iso.is_unknown() {
+        return Ok(HookRunMeta {
+            output: HookOutput::empty(),
+            outcome: "deferred_unknown".to_string(),
+            project_id: String::new(),
+            slug: String::new(),
+            conv_hash: chash,
+            skip_log: true,
+            details: serde_json::json!({ "isolation_state": "unknown" }),
+        });
+    }
+    if !has_real_conv_id {
+        return Ok(HookRunMeta {
+            output: HookOutput::empty(),
+            outcome: "skipped_missing_conv_id".to_string(),
+            project_id: String::new(),
+            slug: String::new(),
+            conv_hash: String::new(),
+            skip_log: true,
+            details: serde_json::json!({ "reason": "missing_conv_id" }),
         });
     }
 
-    let now = now_ts();
     let policy = WorkspacePolicy::from_env();
     let transcript_path = payload.transcript_path.as_deref().unwrap_or("");
     let tool_name_peek = payload
@@ -854,8 +890,21 @@ pub fn handle_post_tool_use(
         .map(|t| t.name.as_str())
         .unwrap_or("");
 
-    // Handle MCP prefetch tracking (AC-12) before subagent read-only skip
+    // Handle MCP prefetch tracking (AC-12): root sessions only, because Zone-3 blind/prefetched
+    // edit metrics and nudges only execute for `iso.is_root()`. Subagents skip with zero RW I/O
+    // so read-only research subagents never pollute `session_projects.queried_paths_json`.
     if tool_name_peek == "call_mcp_tool" || tool_name_peek.starts_with("ag-memory_store") {
+        if !iso.is_root() {
+            return Ok(HookRunMeta {
+                output: HookOutput::empty(),
+                outcome: "subagent_readonly_skip".to_string(),
+                project_id: String::new(),
+                slug: String::new(),
+                conv_hash: chash,
+                skip_log: true,
+                details: serde_json::json!({ "tool": tool_name_peek }),
+            });
+        }
         let failed = !payload.error_str().trim().is_empty();
         if !failed {
             if let Some(ref tc) = payload.tool_call {
@@ -868,6 +917,7 @@ pub fn handle_post_tool_use(
                 raw_keys.sort();
                 raw_keys.dedup();
                 if !raw_keys.is_empty() {
+                    drop(rt_ro);
                     let rt = RuntimeStore::open_with_profile_rw(
                         &layout.runtime_db(),
                         OpenProfile::HookRw,
@@ -913,13 +963,11 @@ pub fn handle_post_tool_use(
         });
     }
 
-    if iso.is_subagent && !matches!(tool_name_peek, "write_file" | "edit_file") {
-        let has_edits =
-            RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)
-                .ok()
-                .flatten()
-                .and_then(|rt_ro| rt_ro.has_any_session_file_edits(&chash).ok())
-                .unwrap_or(false);
+    if iso.is_subagent() && !matches!(tool_name_peek, "write_file" | "edit_file") {
+        let has_edits = rt_ro
+            .as_ref()
+            .and_then(|rt| rt.has_any_session_file_edits(&chash).ok())
+            .unwrap_or(false);
         if !has_edits {
             return Ok(HookRunMeta {
                 output: HookOutput::empty(),
@@ -933,6 +981,7 @@ pub fn handle_post_tool_use(
         }
     }
 
+    drop(rt_ro);
     let rt = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)?;
     let Some(tool_call) = &payload.tool_call else {
         let _ = reconcile_pending_cmds_crash_ordered(
@@ -1070,7 +1119,7 @@ pub fn handle_post_tool_use(
                     &layout.vaults_dir().join(&proj.vault_file),
                     OpenProfile::HookRw,
                 )?;
-                if iso.is_subagent
+                if iso.is_subagent()
                     && !rt.has_project_file_edits(&chash, &proj.project_id).unwrap_or(false)
                     && !subagent_has_file_edits(&vault, &proj.project_id, conv_id)
                 {
@@ -1258,8 +1307,8 @@ pub fn handle_post_tool_use(
             )?;
 
             // AC-12: Zone-3 prefetched vs blind edit observability + first-blind-edit nudge
-            // (root sessions only; subagents are excluded from zone3_blind_edit metrics).
-            let z3_nudge = if !iso.is_subagent {
+            // (root sessions only; subagents and unknown-pending sessions are excluded).
+            let z3_nudge = if iso.is_root() {
                 check_zone3_edit_metric_and_nudge(
                     layout, &rt, &vault, &ctx, &chash, &rel_path, cfg, now,
                 )
@@ -1379,7 +1428,7 @@ pub fn handle_post_tool_use(
                 &layout.vaults_dir().join(&proj.vault_file),
                 OpenProfile::HookRw,
             )?;
-            if iso.is_subagent
+            if iso.is_subagent()
                 && !rt.has_project_file_edits(&chash, &proj.project_id).unwrap_or(false)
                 && !subagent_has_file_edits(&vault, &proj.project_id, conv_id)
             {
@@ -1471,10 +1520,27 @@ pub fn handle_stop(
     layout: &DataLayout,
     cfg: &Config,
 ) -> AppResult<HookRunMeta> {
-    let conv_id = payload.conversation_id.as_deref().unwrap_or("unknown");
-    let chash = conv_hash(conv_id);
-    let iso = classify_isolation(payload, false);
-    if iso.is_gc {
+    let raw_conv_id = payload.conversation_id.as_deref().unwrap_or("").trim();
+    let has_real_conv_id = !raw_conv_id.is_empty();
+    let conv_id = raw_conv_id;
+    let chash = if has_real_conv_id {
+        conv_hash(raw_conv_id)
+    } else {
+        String::new()
+    };
+    let now = now_ts();
+    let rt_ro = RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)?;
+    let resolved_iso = resolve_hook_isolation(
+        payload,
+        false,
+        layout,
+        &chash,
+        has_real_conv_id,
+        rt_ro.as_ref(),
+        now,
+    )?;
+    let iso = resolved_iso.iso;
+    if iso.is_hard_isolated() {
         return Ok(HookRunMeta {
             output: HookOutput::allow_stop(),
             outcome: "isolated".to_string(),
@@ -1482,21 +1548,40 @@ pub fn handle_stop(
             slug: String::new(),
             conv_hash: chash,
             skip_log: true,
-            details: serde_json::json!({}),
+            details: serde_json::json!({ "isolation_state": resolved_iso.state_label }),
+        });
+    }
+    if iso.is_unknown() {
+        return Ok(HookRunMeta {
+            output: HookOutput::allow_stop(),
+            outcome: "deferred_unknown".to_string(),
+            project_id: String::new(),
+            slug: String::new(),
+            conv_hash: chash,
+            skip_log: true,
+            details: serde_json::json!({ "isolation_state": "unknown" }),
+        });
+    }
+    if !has_real_conv_id {
+        return Ok(HookRunMeta {
+            output: HookOutput::allow_stop(),
+            outcome: "skipped_missing_conv_id".to_string(),
+            project_id: String::new(),
+            slug: String::new(),
+            conv_hash: String::new(),
+            skip_log: true,
+            details: serde_json::json!({ "reason": "missing_conv_id" }),
         });
     }
 
-    let now = now_ts();
     let policy = WorkspacePolicy::from_env();
     let transcript_path = payload.transcript_path.as_deref().unwrap_or("");
 
-    if iso.is_subagent {
-        let has_edits =
-            RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)
-                .ok()
-                .flatten()
-                .and_then(|rt_ro| rt_ro.has_any_session_file_edits(&chash).ok())
-                .unwrap_or(false);
+    if iso.is_subagent() {
+        let has_edits = rt_ro
+            .as_ref()
+            .and_then(|rt| rt.has_any_session_file_edits(&chash).ok())
+            .unwrap_or(false);
         if !has_edits {
             return Ok(HookRunMeta {
                 output: HookOutput::allow_stop(),
@@ -1510,6 +1595,7 @@ pub fn handle_stop(
         }
     }
 
+    drop(rt_ro);
     let rt = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)?;
     let last_exp = rt
         .get_meta_i64("maintenance.last_pending_cmd_expire_at")
@@ -1617,7 +1703,7 @@ pub fn handle_stop(
         if let Some((edit_seq, last_stop_seq, paths_json, has_meaningful)) = ep_opt {
             if edit_seq > last_stop_seq
                 && has_meaningful != 0
-                && (!iso.is_subagent
+                && (!iso.is_subagent()
                     || rt.has_project_file_edits(&chash, &ctx.project_id).unwrap_or(false)
                     || subagent_has_file_edits(&vault, &ctx.project_id, conv_id))
             {
@@ -1664,7 +1750,7 @@ pub fn handle_stop(
     // (runs once; L1 text target takes priority over container workspace, enforcing WorkspacePolicy).
     if emitted == 0
         && !has_any_file_edits
-        && !iso.is_subagent
+        && iso.is_root()
         && term_reason == "NO_TOOL_CALL"
         && is_substantive_research_conclusion(&conclusion)
     {

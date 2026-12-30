@@ -28,6 +28,8 @@ fn has_configured_gate_prefix_from_raw(trimmed_in: &str, raw: Option<&str>) -> b
 
 const MAX_INCREMENTAL_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SINGLE_LINE_BYTES: usize = 512 * 1024;
+const MAX_INSPECT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INSPECT_NON_SYSTEM_BYTES: usize = 65_536;
 const ROTATION_TAIL_BYTES: i64 = 256 * 1024;
 const CONCLUSION_TAIL_BYTES: i64 = 64 * 1024;
 
@@ -93,141 +95,416 @@ fn find_exit_code_in_header(header: &str) -> Option<i32> {
     num_str.parse::<i32>().ok()
 }
 
+/// Reason a session is hard-isolated (completely silent across all 4 hooks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IsolationState {
-    RootConfirmed,
-    SubagentConfirmed,
+pub enum IsolatedReason {
+    /// Unattended GC / Dreaming sidecar (`[AG-MEMORY-GC]`, `AGENT_API`, or `AG_MEMORY_GC_MODE=1`).
+    GcSidecar,
+    /// Operator-configured gate/worker prompt prefix via `AG_MEMORY_GATE_PREFIXES`.
+    GatePrefix,
+}
+
+impl IsolatedReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GcSidecar => "gc_sidecar",
+            Self::GatePrefix => "gate_prefix",
+        }
+    }
+}
+
+/// Authoritative session isolation classification (SSOT across all 4 hooks).
+///
+/// Using an algebraic enum makes impossible boolean combinations unrepresentable:
+/// - `Root`: interactive main session (full index lifecycle, notices, WAL capture, Zone-3 nudge).
+/// - `Subagent`: regular coding/research subagent (one-time read-only `<ag-memory-index>` via
+///   `SessionStart` or first `PreInvocation`, zero notices, zero `session_seen` writes, edit-only WAL).
+/// - `HardIsolated(reason)`: GC sidecar or configured gate prefix (silent across ALL hooks).
+/// - `UnknownPending`: not yet distinguishable (e.g., empty or `SYSTEM_SDK`-only start) -> defer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionIsolation {
+    Root,
+    Subagent,
+    HardIsolated(IsolatedReason),
     UnknownPending,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct IsolationFlags {
-    pub state: IsolationState,
-    pub is_gc: bool,
-    pub is_structural_gate: bool,
-    pub is_subagent: bool,
+impl SessionIsolation {
+    pub fn is_hard_isolated(self) -> bool {
+        matches!(self, Self::HardIsolated(_))
+    }
+
+    pub fn is_gc(self) -> bool {
+        matches!(self, Self::HardIsolated(IsolatedReason::GcSidecar))
+    }
+
+    pub fn is_subagent(self) -> bool {
+        matches!(self, Self::Subagent)
+    }
+
+    pub fn is_root(self) -> bool {
+        matches!(self, Self::Root)
+    }
+
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Self::UnknownPending)
+    }
+
+    pub fn isolated_reason(self) -> Option<IsolatedReason> {
+        match self {
+            Self::HardIsolated(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::Subagent => "subagent",
+            Self::HardIsolated(r) => r.as_str(),
+            Self::UnknownPending => "unknown",
+        }
+    }
 }
 
-/// 3-state authoritative subagent isolation FSM:
-/// - `SubagentConfirmed`: explicit GC / parent_id / SUBAGENT / gate prefix / mismatched env IDs / non-user transcript.
-/// - `RootConfirmed`: matching env IDs OR transcript begins with explicit user message.
-/// - `UnknownPending`: neither authoritative env nor user transcript seen yet (e.g. `SYSTEM_SDK`-only start).
-pub fn classify_isolation(payload: &HookPayload, is_session_start: bool) -> IsolationFlags {
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct IsolationEnv<'a> {
+    pub gate_prefixes: Option<&'a str>,
+    pub conv_id: Option<&'a str>,
+    pub root_conv_id: Option<&'a str>,
+    pub gc_mode: Option<&'a str>,
+}
+
+fn content_starts_gc_marker(content: &str) -> bool {
+    content.trim_start().starts_with("[AG-MEMORY-GC]")
+}
+
+/// Classify the calling session's isolation role using payload metadata, process env,
+/// and (when present) the leading entries of `transcript_path`.
+pub fn classify_isolation(payload: &HookPayload, is_session_start: bool) -> SessionIsolation {
     let gate_prefixes = std::env::var("AG_MEMORY_GATE_PREFIXES").ok();
     let env_conv = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
     let env_root = std::env::var("ANTIGRAVITY_ROOT_CONVERSATION_ID").ok();
+    let gc_mode = std::env::var("AG_MEMORY_GC_MODE").ok();
     classify_isolation_with_env(
         payload,
         is_session_start,
-        gate_prefixes.as_deref(),
-        env_conv.as_deref(),
-        env_root.as_deref(),
+        IsolationEnv {
+            gate_prefixes: gate_prefixes.as_deref(),
+            conv_id: env_conv.as_deref(),
+            root_conv_id: env_root.as_deref(),
+            gc_mode: gc_mode.as_deref(),
+        },
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptEvidence {
+    HardIsolated(IsolatedReason),
+    /// Explicit subagent envelope (`source` contains `SUBAGENT` or `type == "SUBAGENT_INPUT"`).
+    /// Authoritative: overrides `env_conv == env_root`.
+    ExplicitSubagent,
+    /// Leading non-system window contained only `MODEL`/`AGENT`/`ASSISTANT` frames with no
+    /// `USER_INPUT` and no explicit `SUBAGENT` marker. Weak signal: yields to `env_conv == env_root`
+    /// (e.g. a rotated Root transcript whose first 12 non-system lines are model/tool outputs).
+    ModelOnly,
+    RootUser,
+    SystemOnly,
+    /// Transcript file exists and has parsed JSON entries (e.g. rotated step/tool records)
+    /// with no `source`/`role`/`type` classification markers.
+    Unlabeled,
+    /// Transcript path was supplied, but the file is `ENOENT` or has 0 parsed JSON entries yet.
+    Pending,
+    Unreadable,
+}
+
+impl TranscriptEvidence {
+    fn into_isolation(self, is_session_start: bool) -> SessionIsolation {
+        match self {
+            Self::HardIsolated(r) => SessionIsolation::HardIsolated(r),
+            Self::ExplicitSubagent => SessionIsolation::Subagent,
+            Self::ModelOnly | Self::SystemOnly => {
+                if is_session_start {
+                    SessionIsolation::UnknownPending
+                } else {
+                    SessionIsolation::Subagent
+                }
+            }
+            Self::RootUser => SessionIsolation::Root,
+            Self::Pending => SessionIsolation::UnknownPending,
+            Self::Unlabeled | Self::Unreadable => {
+                if is_session_start {
+                    SessionIsolation::UnknownPending
+                } else {
+                    SessionIsolation::Root
+                }
+            }
+        }
+    }
+}
+
+fn collect_json_text(val: &serde_json::Value, depth: usize, out: &mut String, max_bytes: usize) {
+    if depth > 6 || out.len() >= max_bytes {
+        return;
+    }
+    match val {
+        serde_json::Value::String(s) => {
+            if !s.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                let rem = max_bytes.saturating_sub(out.len());
+                if s.len() <= rem {
+                    out.push_str(s);
+                } else {
+                    let mut cut = rem;
+                    while cut > 0 && !s.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    out.push_str(&s[..cut]);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if out.len() >= max_bytes {
+                    break;
+                }
+                collect_json_text(item, depth + 1, out, max_bytes);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(kind) = map.get("type").and_then(|v| v.as_str()) {
+                let k = kind.to_ascii_lowercase();
+                if matches!(
+                    k.as_str(),
+                    "thinking" | "reasoning" | "tool_use" | "tool_call" | "image" | "image_url"
+                ) {
+                    return;
+                }
+            }
+            for key in ["parts", "text", "content", "message", "payload"] {
+                if let Some(v) = map.get(key) {
+                    if v.is_null() {
+                        continue;
+                    }
+                    let before = out.len();
+                    collect_json_text(v, depth + 1, out, max_bytes);
+                    if !out[before..].trim().is_empty() {
+                        return;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract plain text from a transcript JSON message supporting both string and structured
+/// multi-block array/object payloads (e.g. `[{"type":"text","text":"[AG-MEMORY-GC] ..."}]`,
+/// `parts`, `message`, or `payload`, skipping `null`/empty shadow fields).
+fn extract_message_text(obj: &serde_json::Value, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for key in ["content", "parts", "text", "message", "payload"] {
+        if let Some(field) = obj.get(key) {
+            if field.is_null() {
+                continue;
+            }
+            out.clear();
+            collect_json_text(field, 0, &mut out, max_bytes);
+            if !out.trim().is_empty() {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn classify_isolation_with_env(
     payload: &HookPayload,
     is_session_start: bool,
-    gate_prefixes_raw: Option<&str>,
-    env_conv: Option<&str>,
-    env_root: Option<&str>,
-) -> IsolationFlags {
+    env: IsolationEnv<'_>,
+) -> SessionIsolation {
     let traj = payload.trajectory_source.as_deref().unwrap_or("");
-    let parent_id = payload.parent_conversation_id.as_deref().unwrap_or("");
+    let parent_id = payload.parent_conversation_id.as_deref().unwrap_or("").trim();
     let last_in = payload.last_user_input.as_deref().unwrap_or("");
     let trimmed_in = last_in.trim_start();
     let transcript_path = payload.transcript_path.as_deref().unwrap_or("");
+    let has_gate_prefixes = env
+        .gate_prefixes
+        .is_some_and(|raw| !configured_gate_prefixes_from_raw(raw).is_empty());
 
-    let is_gc = trimmed_in.starts_with("[AG-MEMORY-GC]") || traj.ends_with("AGENT_API");
-    let is_structural_gate = is_gc
-        || !parent_id.is_empty()
-        || traj.ends_with("SUBAGENT")
-        || has_configured_gate_prefix_from_raw(trimmed_in, gate_prefixes_raw);
-
-    if is_structural_gate {
-        return IsolationFlags {
-            state: IsolationState::SubagentConfirmed,
-            is_gc,
-            is_structural_gate: true,
-            is_subagent: true,
-        };
+    // 1. Highest-precedence payload/env hard isolation (zero I/O).
+    if env.gc_mode.map(str::trim) == Some("1")
+        || trimmed_in.starts_with("[AG-MEMORY-GC]")
+        || traj.ends_with("AGENT_API")
+    {
+        return SessionIsolation::HardIsolated(IsolatedReason::GcSidecar);
+    }
+    if has_configured_gate_prefix_from_raw(trimmed_in, env.gate_prefixes) {
+        return SessionIsolation::HardIsolated(IsolatedReason::GatePrefix);
     }
 
-    let env_conv = env_conv.unwrap_or("").trim();
-    let env_root = env_root.unwrap_or("").trim();
+    // 2. Inspect leading transcript entries when available so GC/gate/subagent markers in
+    //    line 1 cannot slip past empty `last_user_input`/`trajectory_source` or equal env IDs.
+    let transcript_ev = if !transcript_path.is_empty() {
+        let ev = inspect_transcript_evidence(transcript_path, env.gate_prefixes);
+        if let TranscriptEvidence::HardIsolated(r) = ev {
+            return SessionIsolation::HardIsolated(r);
+        }
+        Some(ev)
+    } else {
+        None
+    };
+
+    // 3. Authoritative structural subagent signals.
+    //    When operator configured `AG_MEMORY_GATE_PREFIXES` and no prompt/transcript line has been
+    //    observed yet on `SessionStart`, defer rather than risking an index leak to a gate worker.
+    if !parent_id.is_empty() || traj.ends_with("SUBAGENT") {
+        if is_session_start
+            && has_gate_prefixes
+            && trimmed_in.is_empty()
+            && matches!(
+                transcript_ev,
+                None | Some(
+                    TranscriptEvidence::Pending
+                        | TranscriptEvidence::SystemOnly
+                        | TranscriptEvidence::Unreadable
+                )
+            )
+        {
+            return SessionIsolation::UnknownPending;
+        }
+        return SessionIsolation::Subagent;
+    }
+
+    if transcript_ev == Some(TranscriptEvidence::ExplicitSubagent) {
+        return SessionIsolation::Subagent;
+    }
+
+    let env_conv = env.conv_id.unwrap_or("").trim();
+    let env_root = env.root_conv_id.unwrap_or("").trim();
     if !env_conv.is_empty() && !env_root.is_empty() {
-        let is_sub = env_conv != env_root;
-        return IsolationFlags {
-            state: if is_sub {
-                IsolationState::SubagentConfirmed
-            } else {
-                IsolationState::RootConfirmed
-            },
-            is_gc,
-            is_structural_gate: is_sub,
-            is_subagent: is_sub,
-        };
+        if env_conv != env_root {
+            if is_session_start
+                && has_gate_prefixes
+                && trimmed_in.is_empty()
+                && matches!(
+                    transcript_ev,
+                    None | Some(
+                        TranscriptEvidence::Pending
+                            | TranscriptEvidence::SystemOnly
+                            | TranscriptEvidence::Unreadable
+                    )
+                )
+            {
+                return SessionIsolation::UnknownPending;
+            }
+            return SessionIsolation::Subagent;
+        }
+        // `env_conv == env_root` proves top-level (non-child) topology, NOT absence of a
+        // `[AG-MEMORY-GC]` or `AG_MEMORY_GATE_PREFIXES` prompt. Never override an unseen
+        // (`Pending`), `SystemOnly`, or `SessionStart` `Unreadable` transcript (e.g. lone
+        // oversized >512 KiB `SYSTEM_SDK` before line 2 flushes) into `Root` while
+        // `last_user_input` is empty.
+        if transcript_ev == Some(TranscriptEvidence::RootUser) {
+            return SessionIsolation::Root;
+        }
+        if trimmed_in.is_empty()
+            && (matches!(
+                transcript_ev,
+                Some(TranscriptEvidence::Pending | TranscriptEvidence::SystemOnly)
+            ) || (is_session_start
+                && (has_gate_prefixes || transcript_ev == Some(TranscriptEvidence::Unreadable))))
+        {
+            return SessionIsolation::UnknownPending;
+        }
+        return SessionIsolation::Root;
     }
 
-    let state = classify_transcript_isolation(transcript_path, is_session_start);
-    let is_sub = matches!(state, IsolationState::SubagentConfirmed);
-    IsolationFlags {
-        state,
-        is_gc,
-        is_structural_gate: false,
-        is_subagent: is_sub,
+    // 4. Transcript-derived fallback (or empty-path fallback).
+    match transcript_ev {
+        Some(ev) => ev.into_isolation(is_session_start),
+        None => {
+            if is_session_start {
+                SessionIsolation::UnknownPending
+            } else {
+                SessionIsolation::Root
+            }
+        }
     }
 }
 
 pub fn classify_transcript_isolation(
     transcript_path: &str,
     is_session_start: bool,
-) -> IsolationState {
+) -> SessionIsolation {
+    let gate_prefixes = std::env::var("AG_MEMORY_GATE_PREFIXES").ok();
     if transcript_path.is_empty() {
         return if is_session_start {
-            IsolationState::UnknownPending
+            SessionIsolation::UnknownPending
         } else {
-            IsolationState::RootConfirmed
+            SessionIsolation::Root
         };
     }
-    let p = Path::new(transcript_path);
-    let Ok(file) = File::open(p) else {
-        return if is_session_start {
-            IsolationState::UnknownPending
-        } else {
-            IsolationState::RootConfirmed
-        };
-    };
-    let mut reader = BufReader::new(file);
-    let mut bytes_read = 0usize;
-    let mut parsed = 0usize;
-    let mut saw_strong_non_user = false;
-    let mut saw_system = false;
-    let mut line = String::new();
+    inspect_transcript_evidence(transcript_path, gate_prefixes.as_deref())
+        .into_isolation(is_session_start)
+}
 
-    while parsed < 12 {
-        line.clear();
-        let Ok(n) = reader.read_line(&mut line) else {
+fn inspect_transcript_evidence(
+    transcript_path: &str,
+    gate_prefixes_raw: Option<&str>,
+) -> TranscriptEvidence {
+    let p = Path::new(transcript_path);
+    let file = match File::open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Transcript path was explicitly supplied by the host, but the JSONL file has not
+            // been flushed to disk yet -> treat identically to an empty (0-byte) transcript so
+            // newly spawned subagents or gate/GC sessions cannot be misclassified as Root.
+            return TranscriptEvidence::Pending;
+        }
+        Err(_) => return TranscriptEvidence::Unreadable,
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut total_bytes_read = 0usize;
+    let mut non_system_bytes_read = 0usize;
+    let mut total_parsed = 0usize;
+    let mut non_system_parsed = 0usize;
+    let mut saw_explicit_subagent = false;
+    let mut saw_model_or_agent = false;
+    let mut saw_system = false;
+    let mut saw_oversized = false;
+
+    while non_system_parsed < 12
+        && total_parsed < 64
+        && total_bytes_read < MAX_INSPECT_TOTAL_BYTES
+        && non_system_bytes_read < MAX_INSPECT_NON_SYSTEM_BYTES
+    {
+        let remaining_scan = MAX_INSPECT_TOTAL_BYTES.saturating_sub(total_bytes_read);
+        let Ok(Some((consumed, maybe_bytes))) = read_bounded_line_or_eof_capped(
+            &mut reader,
+            MAX_SINGLE_LINE_BYTES,
+            remaining_scan,
+        ) else {
             break;
         };
-        if n == 0 {
-            break;
-        }
-        bytes_read += n;
-        if bytes_read > 65_536 && parsed > 0 {
-            break;
-        }
-        let trimmed = line.trim();
+        total_bytes_read += consumed;
+        let Some(line_bytes) = maybe_bytes else {
+            saw_oversized = true;
+            continue;
+        };
+        let trimmed = trim_ascii_whitespace(&line_bytes);
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        let Ok(obj) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
             continue;
         };
         if !obj.is_object() {
             continue;
         }
-        parsed += 1;
+        total_parsed += 1;
         let src = obj
             .get("source")
             .and_then(|v| v.as_str())
@@ -243,39 +520,72 @@ pub fn classify_transcript_isolation(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_uppercase();
-        if typ == "USER_INPUT" || src.starts_with("USER") || role == "USER" {
-            // Sidecar GC sessions begin with a USER_INPUT containing `[AG-MEMORY-GC]`.
-            let content = obj
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if content.contains("[AG-MEMORY-GC]") {
-                return IsolationState::SubagentConfirmed;
+        let is_system_src = src == "SYSTEM" || src == "SYSTEM_SDK";
+        let is_assistant_msg = role == "ASSISTANT"
+            || role == "MODEL"
+            || matches!(src.as_str(), "MODEL" | "AGENT")
+            || matches!(typ.as_str(), "PLANNER_RESPONSE" | "ASSISTANT_MESSAGE");
+
+        // Precedence 1: Hard-isolated sources and prompt markers ALWAYS win over role/type.
+        if src == "AGENT_API" || src.ends_with("AGENT_API") {
+            return TranscriptEvidence::HardIsolated(IsolatedReason::GcSidecar);
+        }
+        if !is_system_src && !is_assistant_msg {
+            let content = extract_message_text(&obj, 4096);
+            if content_starts_gc_marker(&content) {
+                return TranscriptEvidence::HardIsolated(IsolatedReason::GcSidecar);
             }
-            return IsolationState::RootConfirmed;
+            if has_configured_gate_prefix_from_raw(content.trim_start(), gate_prefixes_raw) {
+                return TranscriptEvidence::HardIsolated(IsolatedReason::GatePrefix);
+            }
         }
-        if matches!(src.as_str(), "MODEL" | "AGENT" | "SUBAGENT" | "AGENT_API")
-            || src.contains("SUBAGENT")
-            || typ == "SUBAGENT_INPUT"
-        {
-            saw_strong_non_user = true;
-        } else if src == "SYSTEM" || src == "SYSTEM_SDK" {
+
+        if is_system_src {
             saw_system = true;
+            continue;
+        }
+        non_system_parsed += 1;
+        non_system_bytes_read += consumed;
+
+        // Precedence 2: Explicit subagent wrappers ALWAYS win over generic `role == "USER"` or
+        // `type == "USER_INPUT"` and permanently prevent subsequent `role == "USER"` lines from
+        // flipping the session to `RootUser`.
+        if src == "SUBAGENT" || src.contains("SUBAGENT") || typ == "SUBAGENT_INPUT" {
+            saw_explicit_subagent = true;
+            continue;
+        }
+
+        // Generic `MODEL`/`AGENT` lines appear in normal rotated/greeting-first Root transcripts
+        // as well as model-only subagent transcripts: record them as a fallback signal without
+        // blocking a genuine interactive `USER_INPUT` later in the leading window.
+        if matches!(src.as_str(), "MODEL" | "AGENT") || role == "ASSISTANT" || role == "MODEL" {
+            saw_model_or_agent = true;
+            continue;
+        }
+
+        // Precedence 3: Genuine interactive Root user message (never override an earlier
+        // explicit SUBAGENT entry in the same transcript).
+        if !saw_explicit_subagent
+            && (typ == "USER_INPUT" || src.starts_with("USER") || role == "USER")
+        {
+            return TranscriptEvidence::RootUser;
         }
     }
-    if parsed == 0 {
-        return IsolationState::UnknownPending;
-    }
-    if saw_strong_non_user {
-        IsolationState::SubagentConfirmed
-    } else if saw_system {
-        if is_session_start {
-            IsolationState::UnknownPending
+    if total_parsed == 0 {
+        return if saw_oversized {
+            TranscriptEvidence::Unreadable
         } else {
-            IsolationState::SubagentConfirmed
-        }
+            TranscriptEvidence::Pending
+        };
+    }
+    if saw_explicit_subagent {
+        TranscriptEvidence::ExplicitSubagent
+    } else if saw_model_or_agent {
+        TranscriptEvidence::ModelOnly
+    } else if saw_system {
+        TranscriptEvidence::SystemOnly
     } else {
-        IsolationState::UnknownPending
+        TranscriptEvidence::Unlabeled
     }
 }
 
@@ -655,6 +965,62 @@ pub struct IncrementalTranscriptScan {
     pub bg_completed: HashMap<String, BgCompletionInfo>,
 }
 
+fn read_bounded_line_impl<R: BufRead>(
+    reader: &mut R,
+    max_line_bytes: usize,
+    allow_eof_without_nl: bool,
+    max_scan_bytes: Option<usize>,
+) -> std::io::Result<Option<(usize, Option<Vec<u8>>)>> {
+    let mut line = Vec::new();
+    let mut consumed = 0usize;
+    let mut oversized = false;
+    loop {
+        if let Some(limit) = max_scan_bytes {
+            if consumed >= limit {
+                return Ok((consumed > 0).then_some((consumed, None)));
+            }
+        }
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if allow_eof_without_nl && consumed > 0 {
+                return Ok(Some((consumed, if oversized { None } else { Some(line) })));
+            }
+            return Ok(None);
+        }
+        let window = match max_scan_bytes {
+            Some(limit) => {
+                let rem = limit.saturating_sub(consumed);
+                &avail[..avail.len().min(rem)]
+            }
+            None => avail,
+        };
+        if let Some(nl_pos) = window.iter().position(|&b| b == b'\n') {
+            let chunk_len = nl_pos + 1;
+            if !oversized && line.len() + chunk_len <= max_line_bytes {
+                line.extend_from_slice(&window[..chunk_len]);
+            } else {
+                oversized = true;
+            }
+            consumed += chunk_len;
+            reader.consume(chunk_len);
+            return Ok(Some((consumed, if oversized { None } else { Some(line) })));
+        }
+        let chunk_len = window.len();
+        if !oversized && line.len() + chunk_len <= max_line_bytes {
+            line.extend_from_slice(window);
+        } else {
+            oversized = true;
+        }
+        consumed += chunk_len;
+        reader.consume(chunk_len);
+        if let Some(limit) = max_scan_bytes {
+            if consumed >= limit {
+                return Ok(Some((consumed, None)));
+            }
+        }
+    }
+}
+
 /// Read a single line from `reader` bounded by `max_line_bytes`.
 /// Returns `Ok(Some((bytes_consumed, Some(line_bytes))))` for normal complete lines ending in `\n`,
 /// `Ok(Some((bytes_consumed, None)))` when skipping an oversized line > `max_line_bytes`,
@@ -663,34 +1029,18 @@ fn read_bounded_complete_line<R: BufRead>(
     reader: &mut R,
     max_line_bytes: usize,
 ) -> std::io::Result<Option<(usize, Option<Vec<u8>>)>> {
-    let mut line = Vec::new();
-    let mut consumed = 0usize;
-    let mut oversized = false;
-    loop {
-        let avail = reader.fill_buf()?;
-        if avail.is_empty() {
-            return Ok(None);
-        }
-        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
-            let chunk_len = nl_pos + 1;
-            if !oversized && line.len() + chunk_len <= max_line_bytes {
-                line.extend_from_slice(&avail[..chunk_len]);
-            } else {
-                oversized = true;
-            }
-            consumed += chunk_len;
-            reader.consume(chunk_len);
-            return Ok(Some((consumed, if oversized { None } else { Some(line) })));
-        }
-        let chunk_len = avail.len();
-        if !oversized && line.len() + chunk_len <= max_line_bytes {
-            line.extend_from_slice(avail);
-        } else {
-            oversized = true;
-        }
-        consumed += chunk_len;
-        reader.consume(chunk_len);
-    }
+    read_bounded_line_impl(reader, max_line_bytes, false, None)
+}
+
+/// Bounded line reader that also yields a final non-empty line at EOF without trailing `\n`,
+/// and caps total scanned bytes per call to `max_scan_bytes` so corrupt multi-megabyte lines
+/// never stall hot hooks.
+fn read_bounded_line_or_eof_capped<R: BufRead>(
+    reader: &mut R,
+    max_line_bytes: usize,
+    max_scan_bytes: usize,
+) -> std::io::Result<Option<(usize, Option<Vec<u8>>)>> {
+    read_bounded_line_impl(reader, max_line_bytes, true, Some(max_scan_bytes))
 }
 
 /// Streaming incremental `(inode, offset)` transcript scanner:
@@ -1075,15 +1425,10 @@ pub fn extract_tail_assistant_conclusion(transcript_path: &str, max_chars: usize
         if !matches!(typ.as_str(), "PLANNER_RESPONSE" | "ASSISTANT_MESSAGE") {
             continue;
         }
-        let content = obj
-            .get("content")
-            .or_else(|| obj.get("text"))
-            .or_else(|| obj.get("message"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if !content.is_empty() {
-            return scrub_text(content, max_chars);
+        let content = extract_message_text(&obj, max_chars.saturating_mul(4).max(1024));
+        let trimmed_content = content.trim();
+        if !trimmed_content.is_empty() {
+            return scrub_text(trimmed_content, max_chars);
         }
     }
     String::new()
@@ -1147,31 +1492,732 @@ mod tests {
         };
 
         // Pure env injection isolates the test from inherited agent/subagent session env vars.
-        let flags_default = classify_isolation_with_env(&payload, false, None, None, None);
-        assert!(!flags_default.is_structural_gate);
-        assert!(!flags_default.is_subagent);
+        let iso_default = classify_isolation_with_env(&payload, false, IsolationEnv::default());
+        assert_eq!(iso_default, SessionIsolation::Root);
 
-        let flags_custom = classify_isolation_with_env(
+        let iso_custom = classify_isolation_with_env(
             &payload,
             false,
-            Some("OTHER_GATE:,CUSTOM_GATE:"),
-            None,
-            None,
+            IsolationEnv {
+                gate_prefixes: Some("OTHER_GATE:,CUSTOM_GATE:"),
+                ..IsolationEnv::default()
+            },
         );
-        assert!(flags_custom.is_structural_gate);
-        assert!(flags_custom.is_subagent);
-        assert_eq!(flags_custom.state, IsolationState::SubagentConfirmed);
+        assert_eq!(
+            iso_custom,
+            SessionIsolation::HardIsolated(IsolatedReason::GatePrefix)
+        );
+        assert!(iso_custom.is_hard_isolated());
+        assert!(!iso_custom.is_subagent());
 
-        let flags_root_env =
-            classify_isolation_with_env(&payload, false, None, Some("conv-1"), Some("conv-1"));
-        assert!(!flags_root_env.is_structural_gate);
-        assert!(!flags_root_env.is_subagent);
-        assert_eq!(flags_root_env.state, IsolationState::RootConfirmed);
+        let iso_root_env = classify_isolation_with_env(
+            &payload,
+            false,
+            IsolationEnv {
+                conv_id: Some("conv-1"),
+                root_conv_id: Some("conv-1"),
+                ..IsolationEnv::default()
+            },
+        );
+        assert_eq!(iso_root_env, SessionIsolation::Root);
 
-        let flags_sub_env =
-            classify_isolation_with_env(&payload, false, None, Some("conv-sub"), Some("conv-1"));
-        assert!(flags_sub_env.is_structural_gate);
-        assert!(flags_sub_env.is_subagent);
-        assert_eq!(flags_sub_env.state, IsolationState::SubagentConfirmed);
+        let iso_sub_env = classify_isolation_with_env(
+            &payload,
+            false,
+            IsolationEnv {
+                conv_id: Some("conv-sub"),
+                root_conv_id: Some("conv-1"),
+                ..IsolationEnv::default()
+            },
+        );
+        assert_eq!(iso_sub_env, SessionIsolation::Subagent);
+        assert!(!iso_sub_env.is_hard_isolated());
+    }
+
+    #[test]
+    fn transcript_gc_and_gate_prefix_hard_isolate_without_false_positives() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Transcript line 1 starts with [AG-MEMORY-GC] while last_user_input & trajectory_source are empty
+        let gc_tp = dir.path().join("gc.jsonl");
+        std::fs::write(
+            &gc_tp,
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"[AG-MEMORY-GC] Run unattended dreaming\"}\n",
+        )
+        .unwrap();
+        let gc_payload = HookPayload {
+            transcript_path: Some(gc_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&gc_payload, true, IsolationEnv::default()),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+        // Even if env_conv == env_root, transcript [AG-MEMORY-GC] MUST still hard-isolate
+        assert_eq!(
+            classify_isolation_with_env(
+                &gc_payload,
+                false,
+                IsolationEnv {
+                    conv_id: Some("gc-1"),
+                    root_conv_id: Some("gc-1"),
+                    ..IsolationEnv::default()
+                },
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+
+        // 2. Transcript line 1 starts with configured AG_MEMORY_GATE_PREFIXES
+        let gate_tp = dir.path().join("gate.jsonl");
+        std::fs::write(
+            &gate_tp,
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"AUDIT_GATE: check release\"}\n",
+        )
+        .unwrap();
+        let gate_payload = HookPayload {
+            transcript_path: Some(gate_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(
+                &gate_payload,
+                true,
+                IsolationEnv {
+                    gate_prefixes: Some("AUDIT_GATE:,REVIEW:"),
+                    ..IsolationEnv::default()
+                },
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GatePrefix)
+        );
+
+        // 3. Normal user discussing [AG-MEMORY-GC] mid-sentence OR quoting it on line 2+ stays Root!
+        let root_tp = dir.path().join("root-discussing-gc.jsonl");
+        std::fs::write(
+            &root_tp,
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"帮我修复 [AG-MEMORY-GC] 泄漏问题\"}\n",
+        )
+        .unwrap();
+        let root_payload = HookPayload {
+            transcript_path: Some(root_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&root_payload, true, IsolationEnv::default()),
+            SessionIsolation::Root
+        );
+
+        let multiline_root_tp = dir.path().join("root-multiline-quoting-gc.jsonl");
+        std::fs::write(
+            &multiline_root_tp,
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"请帮我排查这个模板：\\n[AG-MEMORY-GC] Run unattended dreaming\"}\n",
+        )
+        .unwrap();
+        let multiline_root_payload = HookPayload {
+            transcript_path: Some(multiline_root_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&multiline_root_payload, true, IsolationEnv::default()),
+            SessionIsolation::Root,
+            "multi-line Root user prompt quoting [AG-MEMORY-GC] on line 2+ must NOT hard-isolate"
+        );
+        assert_eq!(
+            classify_isolation_with_env(&multiline_root_payload, false, IsolationEnv::default()),
+            SessionIsolation::Root
+        );
+
+        // 3b. Leading blank line / whitespace before [AG-MEMORY-GC] still hard-isolates as GcSidecar.
+        let ws_gc_tp = dir.path().join("gc-leading-ws.jsonl");
+        std::fs::write(
+            &ws_gc_tp,
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"\\n  [AG-MEMORY-GC] Run unattended dreaming\"}\n",
+        )
+        .unwrap();
+        let ws_gc_payload = HookPayload {
+            transcript_path: Some(ws_gc_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&ws_gc_payload, true, IsolationEnv::default()),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+
+        // 3c. Explicit non-existent transcript_path (ENOENT before host flushes JSONL) defers
+        //     as UnknownPending even on PreInvocation (is_session_start=false), preventing
+        //     subagent-to-Root misclassification while omitted transcript_path stays Root.
+        let missing_tp = dir.path().join("not-created-yet.jsonl");
+        let missing_payload = HookPayload {
+            transcript_path: Some(missing_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&missing_payload, false, IsolationEnv::default()),
+            SessionIsolation::UnknownPending
+        );
+        assert_eq!(
+            classify_isolation_with_env(&HookPayload::default(), false, IsolationEnv::default()),
+            SessionIsolation::Root
+        );
+
+        // 4. Coding subagent receiving a SYSTEM_MESSAGE task mentioning [AG-MEMORY-GC] stays Subagent!
+        let sub_tp = dir.path().join("sub-discussing-gc.jsonl");
+        std::fs::write(
+            &sub_tp,
+            "{\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[Message] fix [AG-MEMORY-GC] isolation\"}\n",
+        )
+        .unwrap();
+        let sub_payload = HookPayload {
+            transcript_path: Some(sub_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&sub_payload, true, IsolationEnv::default()),
+            SessionIsolation::UnknownPending
+        );
+        assert_eq!(
+            classify_isolation_with_env(&sub_payload, false, IsolationEnv::default()),
+            SessionIsolation::Subagent
+        );
+
+        // 5. AG_MEMORY_GC_MODE=1 hard-isolates regardless of payload
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload::default(),
+                true,
+                IsolationEnv {
+                    gc_mode: Some("1"),
+                    ..IsolationEnv::default()
+                },
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+
+        // 6. Precedence lattice: AGENT_API + USER_INPUT -> HardIsolated(GcSidecar), NEVER Root!
+        let agent_api_user_tp = dir.path().join("agent-api-user-input.jsonl");
+        std::fs::write(
+            &agent_api_user_tp,
+            "{\"type\":\"USER_INPUT\",\"source\":\"AGENT_API\",\"content\":\"unattended job\"}\n",
+        )
+        .unwrap();
+        let agent_api_payload = HookPayload {
+            transcript_path: Some(agent_api_user_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(
+                &agent_api_payload,
+                true,
+                IsolationEnv {
+                    conv_id: Some("c-api"),
+                    root_conv_id: Some("c-api"),
+                    ..IsolationEnv::default()
+                },
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+
+        // 7. Precedence lattice: role=user + source=SUBAGENT -> Subagent (NEVER Root!),
+        //    and a subsequent role=user line without USER source never flips Subagent back to Root.
+        let sub_role_user_tp = dir.path().join("sub-role-user.jsonl");
+        std::fs::write(
+            &sub_role_user_tp,
+            "{\"role\":\"user\",\"source\":\"SUBAGENT\",\"content\":\"analyze module\"}\n{\"role\":\"user\",\"content\":\"follow-up frame\"}\n",
+        )
+        .unwrap();
+        let sub_role_payload = HookPayload {
+            transcript_path: Some(sub_role_user_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&sub_role_payload, true, IsolationEnv::default()),
+            SessionIsolation::Subagent
+        );
+        assert_eq!(
+            classify_isolation_with_env(&sub_role_payload, false, IsolationEnv::default()),
+            SessionIsolation::Subagent
+        );
+
+        // 8. SUBAGENT line carrying a configured gate prefix still HardIsolates as GatePrefix.
+        let sub_gate_tp = dir.path().join("sub-gate.jsonl");
+        std::fs::write(
+            &sub_gate_tp,
+            "{\"role\":\"user\",\"source\":\"SUBAGENT\",\"content\":\"WORKER_GATE: check\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(sub_gate_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                true,
+                IsolationEnv {
+                    gate_prefixes: Some("WORKER_GATE:"),
+                    ..IsolationEnv::default()
+                },
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GatePrefix)
+        );
+
+        // 9. env_conv == env_root MUST NOT override ENOENT/Pending transcript or unseen
+        //    AG_MEMORY_GATE_PREFIXES SessionStart/SystemOnly startup into Root.
+        let env_root_with_gate = IsolationEnv {
+            gate_prefixes: Some("WORKER_GATE:"),
+            conv_id: Some("root-1"),
+            root_conv_id: Some("root-1"),
+            gc_mode: None,
+        };
+        assert_eq!(
+            classify_isolation_with_env(&missing_payload, true, env_root_with_gate),
+            SessionIsolation::UnknownPending
+        );
+        assert_eq!(
+            classify_isolation_with_env(&missing_payload, false, env_root_with_gate),
+            SessionIsolation::UnknownPending
+        );
+        assert_eq!(
+            classify_isolation_with_env(&HookPayload::default(), true, env_root_with_gate),
+            SessionIsolation::UnknownPending
+        );
+        assert_eq!(
+            classify_isolation_with_env(&sub_payload, true, env_root_with_gate),
+            SessionIsolation::UnknownPending
+        );
+        assert_eq!(
+            classify_isolation_with_env(&sub_payload, false, env_root_with_gate),
+            SessionIsolation::UnknownPending
+        );
+
+        // 10. env_conv == env_root + SystemOnly MUST ALSO defer even without AG_MEMORY_GATE_PREFIXES
+        //     (guards `[AG-MEMORY-GC]` top-level sidecars before user prompt is flushed).
+        let env_root_no_gate = IsolationEnv {
+            gate_prefixes: None,
+            conv_id: Some("root-2"),
+            root_conv_id: Some("root-2"),
+            gc_mode: None,
+        };
+        assert_eq!(
+            classify_isolation_with_env(&sub_payload, false, env_root_no_gate),
+            SessionIsolation::UnknownPending
+        );
+
+        // 11. Rotated / MODEL-first Root transcript (including MODEL quoting `[AG-MEMORY-GC]`)
+        //     followed by genuine USER_INPUT must classify as Root (NEVER Subagent or GcSidecar).
+        let model_first_tp = dir.path().join("model-first-root.jsonl");
+        std::fs::write(
+            &model_first_tp,
+            "{\"source\":\"MODEL\",\"role\":\"assistant\",\"content\":\"[AG-MEMORY-GC] is the GC prefix\"}\n{\"type\":\"USER_INPUT\",\"role\":\"user\",\"content\":\"thanks, now fix work_plan.rs\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(model_first_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                false,
+                IsolationEnv::default(),
+            ),
+            SessionIsolation::Root
+        );
+
+        // 12. >12 leading SYSTEM_SDK lines must NOT mask line 15 `[AG-MEMORY-GC]` prompt.
+        let deep_sys_tp = dir.path().join("deep-system-gc.jsonl");
+        let mut deep_sys = String::new();
+        for i in 0..14 {
+            deep_sys.push_str(&format!(
+                "{{\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"bootstrap-{i}\"}}\n"
+            ));
+        }
+        deep_sys.push_str("{\"type\":\"USER_INPUT\",\"content\":\"[AG-MEMORY-GC] dream run\"}\n");
+        std::fs::write(&deep_sys_tp, deep_sys).unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(deep_sys_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                true,
+                IsolationEnv::default(),
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+    }
+
+    #[test]
+    fn model_only_rotated_root_yields_to_env_conv_eq_root_while_explicit_subagent_still_wins() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Rotated Root transcript whose first 14 non-system frames are all MODEL/tool output
+        //    with zero USER_INPUT frames.
+        let model_only_tp = dir.path().join("rotated-model-only.jsonl");
+        let mut body = String::new();
+        for i in 0..14 {
+            body.push_str(&format!(
+                "{{\"source\":\"MODEL\",\"role\":\"assistant\",\"type\":\"GENERIC\",\"content\":\"step-{i}\"}}\n"
+            ));
+        }
+        std::fs::write(&model_only_tp, body).unwrap();
+        let model_payload = HookPayload {
+            transcript_path: Some(model_only_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+
+        // With env_conv == env_root, ModelOnly MUST NOT override top-level Root topology!
+        let env_root = IsolationEnv {
+            conv_id: Some("root-rotated"),
+            root_conv_id: Some("root-rotated"),
+            ..IsolationEnv::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&model_payload, true, env_root),
+            SessionIsolation::Root
+        );
+        assert_eq!(
+            classify_isolation_with_env(&model_payload, false, env_root),
+            SessionIsolation::Root
+        );
+
+        // Without env topology, ModelOnly falls back safely (UnknownPending on SessionStart, Subagent otherwise).
+        assert_eq!(
+            classify_isolation_with_env(&model_payload, true, IsolationEnv::default()),
+            SessionIsolation::UnknownPending
+        );
+        assert_eq!(
+            classify_isolation_with_env(&model_payload, false, IsolationEnv::default()),
+            SessionIsolation::Subagent
+        );
+
+        // 2. Explicit SUBAGENT marker MUST STILL override env_conv == env_root.
+        let explicit_sub_tp = dir.path().join("explicit-subagent.jsonl");
+        std::fs::write(
+            &explicit_sub_tp,
+            "{\"source\":\"SUBAGENT\",\"role\":\"user\",\"content\":\"delegated task\"}\n",
+        )
+        .unwrap();
+        let explicit_sub_payload = HookPayload {
+            transcript_path: Some(explicit_sub_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&explicit_sub_payload, true, env_root),
+            SessionIsolation::Subagent
+        );
+        assert_eq!(
+            classify_isolation_with_env(&explicit_sub_payload, false, env_root),
+            SessionIsolation::Subagent
+        );
+    }
+
+    #[test]
+    fn structured_array_content_detects_gc_marker_gate_prefix_and_conclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_root = IsolationEnv {
+            conv_id: Some("conv-arr"),
+            root_conv_id: Some("conv-arr"),
+            ..IsolationEnv::default()
+        };
+
+        // 1. Structured array content with [AG-MEMORY-GC] hard-isolates even when env_conv == env_root.
+        let gc_arr_tp = dir.path().join("gc-array.jsonl");
+        std::fs::write(
+            &gc_arr_tp,
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":[{\"type\":\"text\",\"text\":\"[AG-MEMORY-GC] Dreaming cycle\"}]}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(gc_arr_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                true,
+                env_root,
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+
+        // 2. Leading non-text block followed by gate-prefixed text block hard-isolates as GatePrefix.
+        let gate_arr_tp = dir.path().join("gate-array.jsonl");
+        std::fs::write(
+            &gate_arr_tp,
+            "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"url\":\"x\"},{\"type\":\"text\",\"text\":\"AUDIT_GATE: inspect diff\"}]}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(gate_arr_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                true,
+                IsolationEnv {
+                    gate_prefixes: Some("AUDIT_GATE:"),
+                    ..env_root
+                },
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GatePrefix)
+        );
+
+        // 3. Normal Root user quoting [AG-MEMORY-GC] in a SECOND text block stays Root.
+        let quote_arr_tp = dir.path().join("quote-array.jsonl");
+        std::fs::write(
+            &quote_arr_tp,
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":[{\"type\":\"text\",\"text\":\"请排查这个前缀：\"},{\"type\":\"text\",\"text\":\"[AG-MEMORY-GC] Run\"}]}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(quote_arr_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                true,
+                env_root,
+            ),
+            SessionIsolation::Root
+        );
+
+        // 4. Tail assistant conclusion extracts structured text while skipping thinking blocks.
+        let concl_tp = dir.path().join("concl-array.jsonl");
+        std::fs::write(
+            &concl_tp,
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":[{\"type\":\"thinking\",\"text\":\"secret scratchpad\"},{\"type\":\"text\",\"text\":\"根因定位：结构化数组文本块已正确提取。\"}]}\n",
+        )
+        .unwrap();
+        let concl = extract_tail_assistant_conclusion(&concl_tp.to_string_lossy(), 200);
+        assert!(concl.contains("根因定位"), "got: {concl}");
+        assert!(!concl.contains("scratchpad"), "thinking block leaked: {concl}");
+
+        // 5. Null/empty shadow `content` with nested `payload.message.content` array (depth 4)
+        //    and top-level `parts` MUST NOT be missed.
+        let null_shadow_tp = dir.path().join("null-shadow-nested.jsonl");
+        std::fs::write(
+            &null_shadow_tp,
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":null,\"payload\":{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"[AG-MEMORY-GC] nested dream\"}]}}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(null_shadow_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                true,
+                env_root,
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+
+        let parts_top_tp = dir.path().join("parts-top.jsonl");
+        std::fs::write(
+            &parts_top_tp,
+            "{\"role\":\"user\",\"content\":\"\",\"parts\":[{\"text\":null,\"content\":\"AUDIT_GATE: nested parts\"}]}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(parts_top_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                true,
+                IsolationEnv {
+                    gate_prefixes: Some("AUDIT_GATE:"),
+                    ..env_root
+                },
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GatePrefix)
+        );
+
+        // 6. PLANNER_RESPONSE without explicit source/role quoting [AG-MEMORY-GC] is assistant
+        //    prose and MUST NOT hard-isolate a Root session.
+        let planner_quote_tp = dir.path().join("planner-quote.jsonl");
+        std::fs::write(
+            &planner_quote_tp,
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"[AG-MEMORY-GC] is the GC marker\"}\n{\"type\":\"USER_INPUT\",\"content\":\"got it\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(planner_quote_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                false,
+                env_root,
+            ),
+            SessionIsolation::Root
+        );
+    }
+
+    #[test]
+    fn large_leading_system_sdk_lines_never_blind_isolation_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_sys_80k = format!(
+            "{{\"source\":\"SYSTEM_SDK\",\"content\":\"{}\"}}\n",
+            "s".repeat(80 * 1024)
+        );
+        let huge_sys_600k = format!(
+            "{{\"source\":\"SYSTEM_SDK\",\"content\":\"{}\"}}\n",
+            "x".repeat(600 * 1024)
+        );
+
+        // 1. 80 KiB SYSTEM_SDK line (> 64 KiB) followed by [AG-MEMORY-GC] must still hard-isolate.
+        let gc_tp = dir.path().join("big-sys-gc.jsonl");
+        std::fs::write(
+            &gc_tp,
+            format!(
+                "{big_sys_80k}{{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"[AG-MEMORY-GC] dream\"}}\n"
+            ),
+        )
+        .unwrap();
+        let gc_payload = HookPayload {
+            transcript_path: Some(gc_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&gc_payload, false, IsolationEnv::default()),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar),
+            "80 KiB leading SYSTEM_SDK line must not blind [AG-MEMORY-GC] detection on line 2"
+        );
+
+        // 2. 80 KiB SYSTEM_SDK line followed by normal Root USER_INPUT must classify as Root (NOT SystemOnly/Subagent).
+        let root_tp = dir.path().join("big-sys-root.jsonl");
+        std::fs::write(
+            &root_tp,
+            format!(
+                "{big_sys_80k}{{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"fix bug\"}}\n"
+            ),
+        )
+        .unwrap();
+        let root_payload = HookPayload {
+            transcript_path: Some(root_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&root_payload, false, IsolationEnv::default()),
+            SessionIsolation::Root
+        );
+
+        // 3. 600 KiB oversized SYSTEM_SDK line (> MAX_SINGLE_LINE_BYTES) is skipped with bounded memory
+        //    and line 2 [AG-MEMORY-GC] is still caught.
+        let huge_gc_tp = dir.path().join("huge-sys-gc.jsonl");
+        std::fs::write(
+            &huge_gc_tp,
+            format!(
+                "{huge_sys_600k}{{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"[AG-MEMORY-GC] dream\"}}\n"
+            ),
+        )
+        .unwrap();
+        let huge_gc_payload = HookPayload {
+            transcript_path: Some(huge_gc_tp.to_string_lossy().into_owned()),
+            ..HookPayload::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(&huge_gc_payload, false, IsolationEnv::default()),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+
+        // 4. Single-line transcript without trailing newline still classifies cleanly.
+        let no_nl_tp = dir.path().join("no-nl-gc.jsonl");
+        std::fs::write(
+            &no_nl_tp,
+            "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"[AG-MEMORY-GC] no newline\"}",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(no_nl_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                true,
+                IsolationEnv::default(),
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar)
+        );
+
+        // 5. Mid-stream 80 KiB SYSTEM_SDK AFTER an early MODEL frame must NOT exhaust the
+        //    non-system budget and blind line 3 ([AG-MEMORY-GC] or Root USER_INPUT).
+        let mid_sys_gc_tp = dir.path().join("mid-sys-gc.jsonl");
+        std::fs::write(
+            &mid_sys_gc_tp,
+            format!(
+                "{{\"source\":\"MODEL\",\"content\":\"Initializing\"}}\n{big_sys_80k}{{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"[AG-MEMORY-GC] dream\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(mid_sys_gc_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                false,
+                IsolationEnv::default(),
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar),
+            "mid-stream 80 KiB SYSTEM_SDK after MODEL must not blind line 3 [AG-MEMORY-GC]"
+        );
+
+        // 6. Large (>64 KiB) USER_INPUT immediately after a small MODEL line must STILL be parsed
+        //    instead of broken out before inspection.
+        let large_user_gc_tp = dir.path().join("large-user-gc.jsonl");
+        std::fs::write(
+            &large_user_gc_tp,
+            format!(
+                "{{\"source\":\"MODEL\",\"content\":\"Ready\"}}\n{{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"[AG-MEMORY-GC] {}\"}}\n",
+                "p".repeat(70 * 1024)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(large_user_gc_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                false,
+                IsolationEnv::default(),
+            ),
+            SessionIsolation::HardIsolated(IsolatedReason::GcSidecar),
+            "70 KiB [AG-MEMORY-GC] USER_INPUT after MODEL must not be dropped before inspection"
+        );
+
+        // 7. Lone 600 KiB oversized SYSTEM_SDK at SessionStart with env_conv == env_root and empty
+        //    last_user_input MUST fail closed to UnknownPending (never promote to Root).
+        let lone_huge_sys_tp = dir.path().join("lone-huge-sys.jsonl");
+        std::fs::write(&lone_huge_sys_tp, &huge_sys_600k).unwrap();
+        let env_root = IsolationEnv {
+            conv_id: Some("conv-top"),
+            root_conv_id: Some("conv-top"),
+            ..IsolationEnv::default()
+        };
+        assert_eq!(
+            classify_isolation_with_env(
+                &HookPayload {
+                    transcript_path: Some(lone_huge_sys_tp.to_string_lossy().into_owned()),
+                    ..HookPayload::default()
+                },
+                true,
+                env_root,
+            ),
+            SessionIsolation::UnknownPending,
+            "oversized lone SYSTEM_SDK at SessionStart must defer even when env_conv == env_root"
+        );
+
+        // 8. Corrupt multi-megabyte single line without newline must stop at max_scan_bytes
+        //    (never read past MAX_INSPECT_TOTAL_BYTES).
+        let corrupt = vec![b'x'; MAX_INSPECT_TOTAL_BYTES + 1024 * 1024];
+        let mut cursor = std::io::Cursor::new(&corrupt);
+        let res = read_bounded_line_or_eof_capped(
+            &mut cursor,
+            MAX_SINGLE_LINE_BYTES,
+            MAX_INSPECT_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(res, Some((MAX_INSPECT_TOTAL_BYTES, None)));
+        assert_eq!(cursor.position() as usize, MAX_INSPECT_TOTAL_BYTES);
     }
 }

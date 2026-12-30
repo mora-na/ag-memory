@@ -1,5 +1,6 @@
 use crate::transcript::{
-    classify_isolation, scan_transcript_compact, transcript_eof_cursor, IsolationState,
+    classify_isolation, scan_transcript_compact, transcript_eof_cursor, IsolatedReason,
+    SessionIsolation,
 };
 use ag_mem_engine::{compute_index_hash, render_index_map, RenderedIndexMap};
 use ag_mem_store::{
@@ -124,15 +125,109 @@ fn resolve_primary_project(
     None
 }
 
+pub(crate) struct ResolvedHookIsolation {
+    pub iso: SessionIsolation,
+    pub srow: Option<SessionSeenRecord>,
+    pub state_label: &'static str,
+}
+
+/// Authoritative SSOT isolation resolver shared across ALL 4 lifecycle hooks
+/// (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`).
+///
+/// Enforces a monotonic per-conversation FSM backed by `session_seen`:
+/// 1. Persisted `session_seen.is_isolated_gate = 1` is an absorbing hard-isolated state
+///    (zero RW I/O on subsequent hooks even if `last_user_input`/`transcript_path` are absent).
+/// 2. Live `HardIsolated(reason)` is latched once into `session_seen.is_isolated_gate = 1`
+///    (best-effort, only when `has_real_conv_id`) so downstream `PostToolUse`/`Stop` stay isolated.
+/// 3. Live `UnknownPending` promotes to `Root` ONLY when this conversation was already verified
+///    as `isolation_state = 'root'` (and `is_isolated_gate = 0`); otherwise fails closed as
+///    `UnknownPending` with zero DB writes.
+/// 4. `Subagent` and `UnknownPending` NEVER create or mutate `session_seen` rows.
+pub(crate) fn resolve_hook_isolation(
+    payload: &HookPayload,
+    is_session_start: bool,
+    layout: &DataLayout,
+    chash: &str,
+    has_real_conv_id: bool,
+    rt_ro: Option<&RuntimeStore>,
+    now: i64,
+) -> AppResult<ResolvedHookIsolation> {
+    let srow = if has_real_conv_id {
+        match rt_ro {
+            Some(rt) => rt.get_session_seen(chash)?,
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // Check absorbing persisted gate latch BEFORE any transcript file I/O.
+    if let Some(ref s) = srow {
+        if s.is_isolated_gate {
+            let persisted_reason = if s.isolation_state == "gc_sidecar" {
+                IsolatedReason::GcSidecar
+            } else {
+                IsolatedReason::GatePrefix
+            };
+            return Ok(ResolvedHookIsolation {
+                iso: SessionIsolation::HardIsolated(persisted_reason),
+                srow,
+                state_label: "persisted_gate",
+            });
+        }
+    }
+
+    let live_iso = classify_isolation(payload, is_session_start);
+
+    if let SessionIsolation::HardIsolated(reason) = live_iso {
+        if has_real_conv_id {
+            if let Ok(rt_rw) =
+                RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
+            {
+                let _ = rt_rw.record_isolated_gate(chash, reason.as_str(), now);
+            }
+        }
+        return Ok(ResolvedHookIsolation {
+            iso: live_iso,
+            srow,
+            state_label: reason.as_str(),
+        });
+    }
+
+    if live_iso.is_unknown() {
+        if srow.as_ref().is_some_and(|s| {
+            !s.is_isolated_gate
+                && (s.isolation_state == "root" || s.user_why_seq > 0 || s.session_turn_seq > 0)
+        }) {
+            return Ok(ResolvedHookIsolation {
+                iso: SessionIsolation::Root,
+                srow,
+                state_label: "persisted_root",
+            });
+        }
+        return Ok(ResolvedHookIsolation {
+            iso: SessionIsolation::UnknownPending,
+            srow,
+            state_label: "unknown",
+        });
+    }
+
+    Ok(ResolvedHookIsolation {
+        iso: live_iso,
+        srow,
+        state_label: live_iso.as_str(),
+    })
+}
+
 fn resolve_dynamic_pivot_project(
     payload: &HookPayload,
     chash: &str,
-    inv_num: i64,
+    allow_l1_prompt_pivot: bool,
     rt_ro: Option<&RuntimeStore>,
     policy: &WorkspacePolicy,
 ) -> Option<(String, String, String, String)> {
-    // On new user turn (inv_num == 0), explicit L1 path target in prompt wins
-    if inv_num == 0 {
+    // Explicit L1 path target in prompt wins on new user turns (and one-shot subagent backfill)
+    if allow_l1_prompt_pivot {
         let last_in = payload.last_user_input.as_deref().unwrap_or("");
         if !last_in.trim().is_empty() {
             let l1 = resolve_text_to_projects(last_in, rt_ro, policy);
@@ -147,17 +242,19 @@ fn resolve_dynamic_pivot_project(
         }
     }
     // Most recently edited allowed project in session_projects
-    if let Some(rt) = rt_ro {
-        if let Ok(Some(sp)) = rt.get_most_recent_edited_session_project(chash) {
-            if sp.project_id != GLOBAL_PROJECT_ID {
-                if let Ok(Some(proj)) = rt.get_project_by_id(&sp.project_id) {
-                    if policy.allows_path(&proj.root_path) {
-                        return Some((
-                            proj.project_id,
-                            proj.slug,
-                            proj.vault_file,
-                            proj.root_path,
-                        ));
+    if !chash.is_empty() {
+        if let Some(rt) = rt_ro {
+            if let Ok(Some(sp)) = rt.get_most_recent_edited_session_project(chash) {
+                if sp.project_id != GLOBAL_PROJECT_ID {
+                    if let Ok(Some(proj)) = rt.get_project_by_id(&sp.project_id) {
+                        if policy.allows_path(&proj.root_path) {
+                            return Some((
+                                proj.project_id,
+                                proj.slug,
+                                proj.vault_file,
+                                proj.root_path,
+                            ));
+                        }
                     }
                 }
             }
@@ -345,10 +442,111 @@ fn is_substantive_user_why(raw: &str) -> bool {
     true
 }
 
+/// Single-shot read-only `<ag-memory-index>` delivery for non-GC, non-gate subagents.
+///
+/// Shared SSOT across `SessionStart` and `PreInvocation` so subagents that defer at
+/// `SessionStart` (empty/`SYSTEM_SDK`-only transcript) are backfilled on their first
+/// `PreInvocation` while multi-turn wakeups and intra-turn continuations remain O(1) no-ops.
+/// Persists deduplication state ONLY in `session_projects` (zero `session_seen` writes).
+#[allow(clippy::too_many_arguments)]
+fn handle_subagent_index_once(
+    payload: &HookPayload,
+    layout: &DataLayout,
+    cfg: &Config,
+    rt_ro: Option<&RuntimeStore>,
+    policy: &WorkspacePolicy,
+    chash: &str,
+    has_real_conv_id: bool,
+    inv_num: Option<i64>,
+    config_issue: Option<&str>,
+    now: i64,
+) -> AppResult<HookRunMeta> {
+    if !has_real_conv_id && inv_num.is_some() {
+        return Ok(HookRunMeta {
+            output: HookOutput::empty(),
+            outcome: "isolated".to_string(),
+            project_id: String::new(),
+            slug: String::new(),
+            conv_hash: chash.to_string(),
+            skip_log: true,
+            details: serde_json::json!({ "is_subagent": true, "reason": "missing_conv_id" }),
+        });
+    }
+
+    if has_real_conv_id {
+        if let Some(injected_pid) =
+            rt_ro.and_then(|rt| rt.has_any_session_index_injected(chash).ok().flatten())
+        {
+            let pid = if injected_pid == GLOBAL_PROJECT_ID {
+                String::new()
+            } else {
+                injected_pid
+            };
+            return Ok(HookRunMeta {
+                output: HookOutput::empty(),
+                outcome: "subagent_already_injected".to_string(),
+                project_id: pid,
+                slug: String::new(),
+                conv_hash: chash.to_string(),
+                skip_log: true,
+                details: serde_json::json!({ "is_subagent": true }),
+            });
+        }
+    }
+
+    let primary = resolve_dynamic_pivot_project(payload, chash, true, rt_ro, policy);
+
+    let vaults = open_hook_vaults(primary, layout)?;
+    let built = build_index_and_notice(&vaults, layout, cfg, rt_ro, config_issue, false, now)?;
+
+    // Only latch deduplication when entries were actually injected, OR on PreInvocation
+    // (where the subagent prompt has already been seen). Leaving an empty SessionStart
+    // unlatched allows PreInvocation(inv_num=0) to L1-pivot to a target project with memories.
+    if has_real_conv_id && (built.has_any_entries || inv_num.is_some()) {
+        if let Ok(rt_rw) =
+            RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
+        {
+            let _ = rt_rw.record_subagent_index_injected(
+                chash,
+                &built.project_id,
+                built.index_epoch,
+                built.critical_epoch,
+                &built.index_hash,
+                now,
+            );
+        }
+    }
+
+    let output = if built.has_any_entries {
+        HookOutput::inject(built.xml, false, None)
+    } else {
+        HookOutput::empty()
+    };
+    Ok(HookRunMeta {
+        output,
+        outcome: if built.has_any_entries {
+            "subagent_index_injected"
+        } else {
+            "empty"
+        }
+        .to_string(),
+        project_id: built.project_id,
+        slug: built.slug,
+        conv_hash: chash.to_string(),
+        skip_log: !built.has_any_entries,
+        details: serde_json::json!({
+            "is_subagent": true,
+            "via": if inv_num.is_some() { "pre_invocation" } else { "session_start" },
+            "chars": built.total_chars,
+            "zone3_modules": built.zone3_count,
+        }),
+    })
+}
+
 /// `SessionStart`: emits 3-Zone `<ag-memory-index>` (<= 2400c, global-only for unqualified dirs)
 /// with strict protojson dual-channel `injectSteps`.
-/// Non-GC subagents receive a read-only `<ag-memory-index>` (zero notices, zero DB writes) so
-/// coding subagents are never blind to project memories.
+/// Non-GC, non-gate subagents receive a one-time read-only `<ag-memory-index>` (zero notices,
+/// zero `session_seen` writes) so coding subagents are never blind to project memories.
 pub fn handle_session_start_with_issue(
     payload: &HookPayload,
     layout: &DataLayout,
@@ -356,13 +554,40 @@ pub fn handle_session_start_with_issue(
     config_issue: Option<&str>,
 ) -> AppResult<HookRunMeta> {
     let now = now_ts();
-    let chash = payload
-        .conversation_id
-        .as_deref()
-        .map(conv_hash)
-        .unwrap_or_default();
-    let iso = classify_isolation(payload, true);
-    if iso.state == IsolationState::UnknownPending {
+    let raw_conv_id = payload.conversation_id.as_deref().unwrap_or("").trim();
+    let has_real_conv_id = !raw_conv_id.is_empty();
+    let chash = if has_real_conv_id {
+        conv_hash(raw_conv_id)
+    } else {
+        String::new()
+    };
+    let rt_ro = RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)?;
+    let resolved_iso = resolve_hook_isolation(
+        payload,
+        true,
+        layout,
+        &chash,
+        has_real_conv_id,
+        rt_ro.as_ref(),
+        now,
+    )?;
+    let iso = resolved_iso.iso;
+    if iso.is_hard_isolated() {
+        return Ok(HookRunMeta {
+            output: HookOutput::empty(),
+            outcome: "isolated".to_string(),
+            project_id: String::new(),
+            slug: String::new(),
+            conv_hash: chash,
+            skip_log: true,
+            details: serde_json::json!({
+                "isolation_state": resolved_iso.state_label,
+                "is_gc": iso.is_gc(),
+            }),
+        });
+    }
+
+    if iso.is_unknown() {
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
             outcome: "deferred_unknown".to_string(),
@@ -373,20 +598,24 @@ pub fn handle_session_start_with_issue(
             details: serde_json::json!({ "isolation_state": "unknown" }),
         });
     }
-    if iso.is_gc {
-        return Ok(HookRunMeta {
-            output: HookOutput::empty(),
-            outcome: "isolated".to_string(),
-            project_id: String::new(),
-            slug: String::new(),
-            conv_hash: chash,
-            skip_log: true,
-            details: serde_json::json!({ "is_gc": iso.is_gc, "is_subagent": iso.is_subagent }),
-        });
-    }
 
     let policy = WorkspacePolicy::from_env();
-    let rt_ro = RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)?;
+
+    if iso.is_subagent() {
+        return handle_subagent_index_once(
+            payload,
+            layout,
+            cfg,
+            rt_ro.as_ref(),
+            &policy,
+            &chash,
+            has_real_conv_id,
+            None,
+            config_issue,
+            now,
+        );
+    }
+
     let primary = resolve_primary_project(payload, rt_ro.as_ref(), &policy);
     let vaults = open_hook_vaults(primary, layout)?;
     let built = build_index_and_notice(
@@ -395,38 +624,11 @@ pub fn handle_session_start_with_issue(
         cfg,
         rt_ro.as_ref(),
         config_issue,
-        !iso.is_subagent,
+        true,
         now,
     )?;
 
-    // Non-GC subagents receive read-only index injection without mutating session_seen/session_projects
-    if iso.is_subagent {
-        let output = if built.has_any_entries {
-            HookOutput::inject(built.xml, false, None)
-        } else {
-            HookOutput::empty()
-        };
-        return Ok(HookRunMeta {
-            output,
-            outcome: if built.has_any_entries {
-                "subagent_index_injected"
-            } else {
-                "empty"
-            }
-            .to_string(),
-            project_id: built.project_id,
-            slug: built.slug,
-            conv_hash: chash,
-            skip_log: !built.has_any_entries,
-            details: serde_json::json!({
-                "is_subagent": true,
-                "chars": built.total_chars,
-                "zone3_modules": built.zone3_count,
-            }),
-        });
-    }
-
-    if !chash.is_empty() {
+    if has_real_conv_id {
         let (c_ino, c_off, c_step) =
             transcript_eof_cursor(payload.transcript_path.as_deref().unwrap_or(""));
         let init_step = payload.initial_num_steps.unwrap_or(0).max(c_step);
@@ -500,21 +702,28 @@ pub fn handle_pre_invocation_with_issue(
     config_issue: Option<&str>,
 ) -> AppResult<HookRunMeta> {
     let inv_num = payload.invocation_num.unwrap_or(0);
-    let conv_id = payload.conversation_id.as_deref().unwrap_or("unknown");
-    let chash = conv_hash(conv_id);
-    let now = now_ts();
-    let iso = classify_isolation(payload, false);
-
-    let rt_ro = RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)?;
-    let srow_opt = match &rt_ro {
-        Some(rt) => rt.get_session_seen(&chash)?,
-        None => None,
+    let raw_conv_id = payload.conversation_id.as_deref().unwrap_or("").trim();
+    let has_real_conv_id = !raw_conv_id.is_empty();
+    let chash = if has_real_conv_id {
+        conv_hash(raw_conv_id)
+    } else {
+        String::new()
     };
+    let now = now_ts();
+    let rt_ro = RuntimeStore::open_with_profile_ro(&layout.runtime_db(), OpenProfile::HookRo)?;
+    let resolved_iso = resolve_hook_isolation(
+        payload,
+        false,
+        layout,
+        &chash,
+        has_real_conv_id,
+        rt_ro.as_ref(),
+        now,
+    )?;
+    let iso = resolved_iso.iso;
+    let srow_opt = resolved_iso.srow;
 
-    if iso.is_gc
-        || iso.is_subagent
-        || srow_opt.as_ref().is_some_and(|s| s.is_isolated_gate)
-    {
+    if iso.is_hard_isolated() {
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
             outcome: "isolated".to_string(),
@@ -522,33 +731,67 @@ pub fn handle_pre_invocation_with_issue(
             slug: String::new(),
             conv_hash: chash,
             skip_log: true,
-            details: serde_json::json!({ "isolated": true }),
+            details: serde_json::json!({
+                "isolated": true,
+                "isolation_state": resolved_iso.state_label,
+            }),
         });
+    }
+
+    if iso.is_unknown() {
+        return Ok(HookRunMeta {
+            output: HookOutput::empty(),
+            outcome: "deferred_unknown".to_string(),
+            project_id: String::new(),
+            slug: String::new(),
+            conv_hash: chash,
+            skip_log: true,
+            details: serde_json::json!({ "isolation_state": "unknown" }),
+        });
+    }
+
+    let policy = WorkspacePolicy::from_env();
+    if iso.is_subagent() {
+        return handle_subagent_index_once(
+            payload,
+            layout,
+            cfg,
+            rt_ro.as_ref(),
+            &policy,
+            &chash,
+            has_real_conv_id,
+            Some(inv_num),
+            config_issue,
+            now,
+        );
     }
 
     let mut s = srow_opt.unwrap_or(SessionSeenRecord {
         conv_hash: chash.clone(),
         ..SessionSeenRecord::default()
     });
-    let policy = WorkspacePolicy::from_env();
 
     // Dynamic Pivot: prefer L1 prompt target (inv_num == 0) or most recent edited allowed project
     let pivot_primary =
-        resolve_dynamic_pivot_project(payload, &chash, inv_num, rt_ro.as_ref(), &policy);
+        resolve_dynamic_pivot_project(payload, &chash, inv_num == 0, rt_ro.as_ref(), &policy);
     let vaults = open_hook_vaults(pivot_primary, layout)?;
     let target_pid_key = if vaults.project_id.is_empty() {
         GLOBAL_PROJECT_ID.to_string()
     } else {
         vaults.project_id.clone()
     };
-    let sp = rt_ro
-        .as_ref()
-        .and_then(|rt| rt.get_session_project(&chash, &target_pid_key).ok().flatten())
-        .unwrap_or(SessionProjectRecord {
-            conv_hash: chash.clone(),
-            project_id: target_pid_key.clone(),
-            ..SessionProjectRecord::default()
-        });
+    let sp = if has_real_conv_id {
+        rt_ro
+            .as_ref()
+            .and_then(|rt| rt.get_session_project(&chash, &target_pid_key).ok().flatten())
+    } else {
+        None
+    }
+    .unwrap_or(SessionProjectRecord {
+        conv_hash: chash.clone(),
+        project_id: target_pid_key.clone(),
+        ..SessionProjectRecord::default()
+    });
     let (cur_epoch, cur_crit) = read_epochs(vaults.pv.as_ref(), vaults.gv.as_ref());
 
     // Stream new complete transcript lines read-only for S2 (rollback) / S3 (structured CHECKPOINT).
@@ -559,7 +802,7 @@ pub fn handle_pre_invocation_with_issue(
     let s2_step_rollback =
         cur_steps_payload > 0 && s.last_initial_steps > 0 && cur_steps_payload < s.last_initial_steps;
     let s2_rollback = s2_step_rollback || scan.s2_rollback;
-    let backfill = iso.state == IsolationState::RootConfirmed && sp.last_index_hash.is_empty();
+    let backfill = iso.is_root() && sp.last_index_hash.is_empty();
     let s3_compact_event = scan.s3_compact_event;
 
     // Fast path for intra-turn tool continuation (`invocationNum > 0`):
@@ -569,7 +812,7 @@ pub fn handle_pre_invocation_with_issue(
         if !backfill && !mid_turn_compact && cur_crit <= sp.last_critical_epoch {
             let cursor_grew_far = (scan.inode > 0 && scan.inode != s.compact_inode)
                 || scan.offset.saturating_sub(s.compact_offset) >= MID_TURN_CURSOR_FLUSH_BYTES;
-            if cursor_grew_far {
+            if has_real_conv_id && cursor_grew_far {
                 if let Ok(rt_rw) =
                     RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
                 {
@@ -651,7 +894,7 @@ pub fn handle_pre_invocation_with_issue(
     };
 
     let persist_turn_state = |rt_rw: &RuntimeStore| {
-        if state_dirty || compact_cursor_dirty {
+        if has_real_conv_id && (state_dirty || compact_cursor_dirty) {
             let _ = rt_rw.update_pre_invocation_turn_state(
                 &chash,
                 s.session_turn_seq,
@@ -670,7 +913,7 @@ pub fn handle_pre_invocation_with_issue(
 
     let should_render = force_reinject || critical_changed || epoch_changed;
     if !should_render {
-        if state_dirty || compact_cursor_dirty {
+        if has_real_conv_id && (state_dirty || compact_cursor_dirty) {
             if let Ok(rt_rw) =
                 RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
             {
@@ -690,7 +933,7 @@ pub fn handle_pre_invocation_with_issue(
 
     // Debounce ordinary index_epoch changes unless >= 300s OR >= 3 turns elapsed.
     if !force_reinject && !critical_changed && epoch_changed && time_delta < 300 && turn_delta < 3 {
-        if state_dirty || compact_cursor_dirty {
+        if has_real_conv_id && (state_dirty || compact_cursor_dirty) {
             if let Ok(rt_rw) =
                 RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
             {
@@ -724,18 +967,20 @@ pub fn handle_pre_invocation_with_issue(
 
     // Even if epoch changed, skip re-inject when rendered hash is identical and not forced.
     if !force_reinject && !critical_changed && built.index_hash == sp.last_index_hash {
-        if let Ok(rt_rw) =
-            RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
-        {
-            persist_turn_state(&rt_rw);
-            let _ = rt_rw.update_session_project_index_epoch_and_cursor(
-                &chash,
-                &built.project_id,
-                built.index_epoch,
-                scan.inode,
-                scan.offset,
-                now,
-            );
+        if has_real_conv_id {
+            if let Ok(rt_rw) =
+                RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
+            {
+                persist_turn_state(&rt_rw);
+                let _ = rt_rw.update_session_project_index_epoch_and_cursor(
+                    &chash,
+                    &built.project_id,
+                    built.index_epoch,
+                    scan.inode,
+                    scan.offset,
+                    now,
+                );
+            }
         }
         return Ok(HookRunMeta {
             output: HookOutput::empty(),
@@ -766,30 +1011,29 @@ pub fn handle_pre_invocation_with_issue(
         "index_epoch_changed"
     };
 
-    if let Ok(rt_rw) = RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
-    {
-        persist_turn_state(&rt_rw);
-        let iso_str = if iso.state == IsolationState::RootConfirmed {
-            "root"
-        } else {
-            ""
-        };
-        let _ = rt_rw.record_session_project_index_injected(
-            &chash,
-            &built.project_id,
-            iso_str,
-            built.index_epoch,
-            built.critical_epoch,
-            &built.index_hash,
-            s.session_turn_seq,
-            effective_steps,
-            now,
-            effective_steps,
-            s2_rollback,
-            scan.inode,
-            scan.offset,
-            now,
-        );
+    if has_real_conv_id {
+        if let Ok(rt_rw) =
+            RuntimeStore::open_with_profile_rw(&layout.runtime_db(), OpenProfile::HookRw)
+        {
+            persist_turn_state(&rt_rw);
+            let iso_str = if iso.is_root() { "root" } else { "" };
+            let _ = rt_rw.record_session_project_index_injected(
+                &chash,
+                &built.project_id,
+                iso_str,
+                built.index_epoch,
+                built.critical_epoch,
+                &built.index_hash,
+                s.session_turn_seq,
+                effective_steps,
+                now,
+                effective_steps,
+                s2_rollback,
+                scan.inode,
+                scan.offset,
+                now,
+            );
+        }
     }
 
     let output = if built.has_any_entries {

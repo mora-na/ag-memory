@@ -47,6 +47,8 @@ pub fn run_hook_cli(mode: &str, layout: &DataLayout) -> i32 {
     let chash = payload
         .conversation_id
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(conv_hash)
         .unwrap_or_default();
 

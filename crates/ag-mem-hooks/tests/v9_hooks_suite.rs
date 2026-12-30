@@ -19,7 +19,12 @@ impl RootSessionEnvGuard {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut saved = Vec::new();
         for (k, v) in std::env::vars() {
-            if k.starts_with("ANTIGRAVITY_") || k == "AGENT_API" {
+            if k.starts_with("ANTIGRAVITY_")
+                || matches!(
+                    k.as_str(),
+                    "AGENT_API" | "AG_MEMORY_GC_MODE" | "AG_MEMORY_GATE_PREFIXES"
+                )
+            {
                 saved.push((k.clone(), v));
                 std::env::remove_var(&k);
             }
@@ -1515,4 +1520,801 @@ fn v12_arch_refactor_subagent_index_nudge_dedup_lowercase_args_and_why_guard() {
     ).unwrap();
     assert_eq!(pref_cnt, 1);
     assert_eq!(blind_cnt2, 0);
+}
+
+#[test]
+fn v12_hard_isolation_blocks_gate_prefix_and_transcript_gc_across_all_hooks() {
+    let _env = RootSessionEnvGuard::acquire();
+    let (dir, layout, repo, root) = setup_qualified_repo();
+    let cfg = Config::default();
+    let ctx = resolve_workspace(&root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    rt.upsert_project(&ctx, now_ts()).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&ctx.vault_file)).unwrap();
+    op_record(
+        &pv,
+        &ctx.project_id,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "Critical lock ordering".into(),
+            summary: "Always acquire runtime before vault".into(),
+            why_context: "Avoids cross-DB deadlock".into(),
+            search_aliases: "lock ordering deadlock".into(),
+            paths: vec!["src/legacy-billing/TaxCalc.rs".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+
+    // Scenario 1: Transcript line 1 has [AG-MEMORY-GC], while last_user_input & trajectory_source are empty.
+    let gc_tp = dir.path().join("t-gc-transcript.jsonl");
+    write_user_transcript(
+        &gc_tp,
+        &[serde_json::json!({
+            "source": "USER",
+            "type": "USER_INPUT",
+            "content": "[AG-MEMORY-GC] Run unattended single-project memory Dreaming"
+        })],
+    );
+    let gc_base = HookPayload {
+        conversation_id: Some("gc-transcript-conv".into()),
+        workspace_paths: Some(vec![root.clone()]),
+        transcript_path: Some(gc_tp.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let gc_ss = handle_session_start(&gc_base, &layout, &cfg).unwrap();
+    assert_eq!(gc_ss.outcome, "isolated");
+    assert!(gc_ss.output.inject_steps.is_none(), "GC transcript must NEVER leak index on SessionStart");
+
+    let gc_pre = handle_pre_invocation(&gc_base, &layout, &cfg).unwrap();
+    assert_eq!(gc_pre.outcome, "isolated");
+    assert!(gc_pre.output.inject_steps.is_none());
+
+    let mut gc_edit_payload = gc_base.clone();
+    gc_edit_payload.tool_call = Some(HookToolCall {
+        name: "edit_file".into(),
+        args: serde_json::json!({ "Path": repo.join("src/legacy-billing/TaxCalc.rs").to_string_lossy() }),
+    });
+    let gc_post = handle_post_tool_use(&gc_edit_payload, &layout, &cfg).unwrap();
+    assert_eq!(gc_post.outcome, "isolated", "GC transcript must be blocked in PostToolUse");
+
+    let gc_stop = handle_stop(&gc_base, &layout, &cfg).unwrap();
+    assert_eq!(gc_stop.outcome, "isolated", "GC transcript must be blocked in Stop");
+    assert_eq!(gc_stop.output.decision.as_deref(), Some("allow"));
+
+    // Scenario 2: AG_MEMORY_GATE_PREFIXES matched on SessionStart / PreInvocation / PostToolUse / Stop
+    struct GatePrefixEnvGuard(Option<String>);
+    impl Drop for GatePrefixEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("AG_MEMORY_GATE_PREFIXES", v),
+                None => std::env::remove_var("AG_MEMORY_GATE_PREFIXES"),
+            }
+        }
+    }
+    let _gate_guard = GatePrefixEnvGuard(std::env::var("AG_MEMORY_GATE_PREFIXES").ok());
+    std::env::set_var("AG_MEMORY_GATE_PREFIXES", "WORKER_GATE:,AUDIT_ONLY:");
+
+    let gate_payload = HookPayload {
+        conversation_id: Some("gate-prefix-conv".into()),
+        workspace_paths: Some(vec![root.clone()]),
+        last_user_input: Some("WORKER_GATE: run isolated verification".into()),
+        ..Default::default()
+    };
+    let gate_ss = handle_session_start(&gate_payload, &layout, &cfg).unwrap();
+    assert_eq!(gate_ss.outcome, "isolated");
+    assert!(gate_ss.output.inject_steps.is_none(), "AG_MEMORY_GATE_PREFIXES must NEVER leak index on SessionStart");
+
+    let mut gate_edit = gate_payload.clone();
+    gate_edit.tool_call = Some(HookToolCall {
+        name: "edit_file".into(),
+        args: serde_json::json!({ "Path": repo.join("src/legacy-billing/TaxCalc.rs").to_string_lossy() }),
+    });
+    assert_eq!(handle_post_tool_use(&gate_edit, &layout, &cfg).unwrap().outcome, "isolated");
+    assert_eq!(handle_stop(&gate_payload, &layout, &cfg).unwrap().outcome, "isolated");
+
+    // Scenario 3: Persisted `session_seen.is_isolated_gate = 1` blocks ALL 4 hooks uniformly
+    // (including PostToolUse and Stop even when last_user_input & transcript_path are absent).
+    let persisted_conv = "persisted-gate-conv";
+    let persisted_ch = conv_hash(persisted_conv);
+    rt.conn()
+        .execute(
+            "INSERT INTO session_seen(conv_hash, is_isolated_gate, isolation_state, updated_at)
+             VALUES (?1, 1, 'gate_prefix', ?2)",
+            rusqlite::params![persisted_ch, now_ts()],
+        )
+        .unwrap();
+    let persisted_base = HookPayload {
+        conversation_id: Some(persisted_conv.into()),
+        workspace_paths: Some(vec![root.clone()]),
+        ..Default::default()
+    };
+    assert_eq!(handle_session_start(&persisted_base, &layout, &cfg).unwrap().outcome, "isolated");
+    assert_eq!(handle_pre_invocation(&persisted_base, &layout, &cfg).unwrap().outcome, "isolated");
+    let mut persisted_edit = persisted_base.clone();
+    persisted_edit.tool_call = Some(HookToolCall {
+        name: "edit_file".into(),
+        args: serde_json::json!({ "Path": repo.join("src/legacy-billing/TaxCalc.rs").to_string_lossy() }),
+    });
+    assert_eq!(handle_post_tool_use(&persisted_edit, &layout, &cfg).unwrap().outcome, "isolated");
+    assert_eq!(handle_stop(&persisted_base, &layout, &cfg).unwrap().outcome, "isolated");
+
+    let wal_cnt: i64 = pv
+        .conn()
+        .query_row("SELECT COUNT(*) FROM wal_events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(wal_cnt, 0, "Hard-isolated GC/gate sessions must write zero WAL rows");
+}
+
+#[test]
+fn v12_deferred_subagent_backfills_index_on_first_pre_invocation_and_dedups_wakeups() {
+    let _env = RootSessionEnvGuard::acquire();
+    let (dir, layout, repo, root) = setup_qualified_repo();
+    let cfg = Config::default();
+    let ctx = resolve_workspace(&root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    rt.upsert_project(&ctx, now_ts()).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&ctx.vault_file)).unwrap();
+    op_record(
+        &pv,
+        &ctx.project_id,
+        &root,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "Subagent visibility rule".into(),
+            summary: "Always validate tax rounding mode".into(),
+            why_context: "Prevents downstream penny drift".into(),
+            search_aliases: "tax rounding subagent".into(),
+            paths: vec!["src/legacy-billing/TaxCalc.rs".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+
+    // Real Antigravity subagent startup: no env IDs, no parentConversationId, no trajectorySource,
+    // transcript has only SYSTEM_SDK at SessionStart.
+    let tp = dir.path().join("t-sub-deferred.jsonl");
+    write_user_transcript(
+        &tp,
+        &[serde_json::json!({
+            "source": "SYSTEM_SDK",
+            "type": "SYSTEM_MESSAGE",
+            "content": "[session-snapshot] workspace ready"
+        })],
+    );
+    let conv_id = "sub-real-deferred-1";
+    let base = HookPayload {
+        conversation_id: Some(conv_id.into()),
+        workspace_paths: Some(vec![root.clone()]),
+        transcript_path: Some(tp.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+
+    // 1. SessionStart defers cleanly (UnknownPending)
+    let ss = handle_session_start(&base, &layout, &cfg).unwrap();
+    assert_eq!(ss.outcome, "deferred_unknown");
+    assert!(ss.output.inject_steps.is_none());
+
+    // 2. First PreInvocation (invocationNum=0) sees SYSTEM_SDK-only transcript -> Subagent -> backfills index ONCE!
+    let mut pre0 = base.clone();
+    pre0.invocation_num = Some(0);
+    let r0 = handle_pre_invocation(&pre0, &layout, &cfg).unwrap();
+    assert_eq!(r0.outcome, "subagent_index_injected");
+    let steps = r0.output.inject_steps.as_ref().expect("subagent backfill must inject index");
+    assert_eq!(steps.len(), 1, "subagent index must be model-only (no human notice)");
+    assert!(steps[0].system_message.system_message.contains("<ag-memory-index "));
+    assert!(
+        rt.get_session_seen(&conv_hash(conv_id)).unwrap().is_none(),
+        "subagent index backfill must NOT create a session_seen row"
+    );
+
+    // 3. Intra-turn PreInvocation (invocationNum=1) MUST NOT re-inject
+    let mut pre1 = base.clone();
+    pre1.invocation_num = Some(1);
+    let r1 = handle_pre_invocation(&pre1, &layout, &cfg).unwrap();
+    assert_eq!(r1.outcome, "subagent_already_injected");
+    assert!(r1.output.inject_steps.is_none());
+    assert!(r1.skip_log);
+
+    // 4. Multi-turn wakeup PreInvocation (invocationNum=0 again!) MUST NOT duplicate-inject
+    let r_wake = handle_pre_invocation(&pre0, &layout, &cfg).unwrap();
+    assert_eq!(r_wake.outcome, "subagent_already_injected");
+    assert!(r_wake.output.inject_steps.is_none());
+
+    // 5. Read-only subagent Stop still skips cleanly (edit_count == 0)
+    let stop_ro = handle_stop(&base, &layout, &cfg).unwrap();
+    assert_eq!(stop_ro.outcome, "subagent_readonly_skip");
+
+    // 6. Cross-hook dedup: subagent injected directly at SessionStart (via parent_conversation_id)
+    //    must NOT be re-injected on its subsequent PreInvocation!
+    let direct_sub = HookPayload {
+        conversation_id: Some("sub-direct-dedup".into()),
+        parent_conversation_id: Some("parent-root".into()),
+        workspace_paths: Some(vec![root.clone()]),
+        invocation_num: Some(0),
+        ..Default::default()
+    };
+    let d_ss = handle_session_start(&direct_sub, &layout, &cfg).unwrap();
+    assert_eq!(d_ss.outcome, "subagent_index_injected");
+    assert!(rt.get_session_seen(&conv_hash("sub-direct-dedup")).unwrap().is_none());
+    let d_pre = handle_pre_invocation(&direct_sub, &layout, &cfg).unwrap();
+    assert_eq!(d_pre.outcome, "subagent_already_injected");
+    assert!(d_pre.output.inject_steps.is_none());
+
+    // 7. Coding subagent edit after deferred backfill still appends WAL without Zone-3 nudge
+    let mut sub_edit = base.clone();
+    sub_edit.tool_call = Some(HookToolCall {
+        name: "edit_file".into(),
+        args: serde_json::json!({ "Path": repo.join("src/legacy-billing/TaxCalc.rs").to_string_lossy() }),
+    });
+    let ed = handle_post_tool_use(&sub_edit, &layout, &cfg).unwrap();
+    assert_eq!(ed.outcome, "wal_appended");
+    assert!(ed.output.inject_steps.is_none(), "subagent edit must not emit Zone-3 nudge");
+
+    // 8. Pre-creation transcript ENOENT on first PreInvocation defers cleanly (UnknownPending,
+    //    zero session_seen writes) and backfills once transcript arrives.
+    let late_tp = dir.path().join("t-sub-late-create.jsonl");
+    let late_conv = "sub-late-transcript-1";
+    let late_payload = HookPayload {
+        conversation_id: Some(late_conv.into()),
+        workspace_paths: Some(vec![root.clone()]),
+        transcript_path: Some(late_tp.to_string_lossy().into_owned()),
+        invocation_num: Some(0),
+        ..Default::default()
+    };
+    let late_pre_before = handle_pre_invocation(&late_payload, &layout, &cfg).unwrap();
+    assert_eq!(late_pre_before.outcome, "deferred_unknown");
+    assert!(late_pre_before.output.inject_steps.is_none());
+    assert!(rt.get_session_seen(&conv_hash(late_conv)).unwrap().is_none());
+
+    write_user_transcript(
+        &late_tp,
+        &[serde_json::json!({
+            "source": "SYSTEM_SDK",
+            "type": "SYSTEM_MESSAGE",
+            "content": "[session-snapshot] workspace ready"
+        })],
+    );
+    let late_pre_after = handle_pre_invocation(&late_payload, &layout, &cfg).unwrap();
+    assert_eq!(late_pre_after.outcome, "subagent_index_injected");
+    assert!(late_pre_after.output.inject_steps.is_some());
+    assert!(rt.get_session_seen(&conv_hash(late_conv)).unwrap().is_none());
+}
+
+#[test]
+fn v12_subagent_l1_pivot_single_shot_and_isolation_fsm_boundaries() {
+    let _env = RootSessionEnvGuard::acquire();
+    let (dir, layout, repo_a, root_a) = setup_qualified_repo();
+    let cfg = Config::default();
+
+    // Create sibling project B with its own active memory
+    let repo_b = dir.path().join("sibling-b");
+    std::fs::create_dir_all(repo_b.join("src/payments")).unwrap();
+    std::fs::write(repo_b.join("Cargo.toml"), "[package]\nname=\"sibling-b\"\n").unwrap();
+    std::fs::write(repo_b.join("src/payments/ledger.rs"), "pub fn settle() {}\n").unwrap();
+    let root_b = repo_b.to_string_lossy().to_string();
+
+    let ctx_a = resolve_workspace(&root_a, None).unwrap();
+    let ctx_b = resolve_workspace(&root_b, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    let now = now_ts();
+    rt.upsert_project(&ctx_a, now).unwrap();
+    rt.upsert_project(&ctx_b, now).unwrap();
+
+    let va = VaultStore::open_rw(&layout.vaults_dir().join(&ctx_a.vault_file)).unwrap();
+    op_record(
+        &va,
+        &ctx_a.project_id,
+        &root_a,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "Project A anchor rule".into(),
+            summary: "Project A invariant".into(),
+            why_context: "Seed A".into(),
+            search_aliases: "project_a anchor".into(),
+            paths: vec!["src/legacy-billing/TaxCalc.rs".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+    let vb = VaultStore::open_rw(&layout.vaults_dir().join(&ctx_b.vault_file)).unwrap();
+    op_record(
+        &vb,
+        &ctx_b.project_id,
+        &root_b,
+        "main",
+        &RecordRequest {
+            scope: Scope::Project,
+            kind: MemoryKind::Gotcha,
+            title: "Project B ledger rule".into(),
+            summary: "Project B settlement invariant".into(),
+            why_context: "Seed B".into(),
+            search_aliases: "project_b ledger".into(),
+            paths: vec!["src/payments/ledger.rs".into()],
+            ..RecordRequest::default()
+        },
+        &cfg,
+    )
+    .unwrap();
+
+    // 1. Subagent L1 dynamic pivot at inv_num=0 injects Project B ONCE;
+    //    inv_num=1 (same turn, no edits) MUST NOT fall back to Project A and re-inject!
+    let sub_tp = dir.path().join("t-sub-pivot.jsonl");
+    write_user_transcript(
+        &sub_tp,
+        &[serde_json::json!({
+            "source": "SYSTEM_SDK",
+            "type": "SYSTEM_MESSAGE",
+            "content": "[session-snapshot] ready"
+        })],
+    );
+    let sub_conv = "sub-l1-pivot-once";
+    let pre0 = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(sub_conv.into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            transcript_path: Some(sub_tp.to_string_lossy().into_owned()),
+            last_user_input: Some(format!(
+                "Inspect {}",
+                repo_b.join("src/payments/ledger.rs").display()
+            )),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(pre0.outcome, "subagent_index_injected");
+    assert_eq!(pre0.project_id, ctx_b.project_id);
+    assert!(pre0.output.inject_steps.is_some());
+
+    let pre1 = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(sub_conv.into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            transcript_path: Some(sub_tp.to_string_lossy().into_owned()),
+            invocation_num: Some(1),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        pre1.outcome, "subagent_already_injected",
+        "inv_num=1 after L1 pivot must NEVER fall back to workspace A and re-inject"
+    );
+    assert!(pre1.output.inject_steps.is_none());
+    assert!(rt.get_session_seen(&conv_hash(sub_conv)).unwrap().is_none());
+
+    // 2. AGENT_API + USER_INPUT leaks zero index & zero session_seen='root';
+    //    role=user + source=SUBAGENT classifies as Subagent & creates zero session_seen!
+    let api_tp = dir.path().join("t-api-user.jsonl");
+    write_user_transcript(
+        &api_tp,
+        &[serde_json::json!({
+            "type": "USER_INPUT",
+            "source": "AGENT_API",
+            "content": "background job"
+        })],
+    );
+    let api_conv = "conv-api-user-input";
+    let api_ss = handle_session_start(
+        &HookPayload {
+            conversation_id: Some(api_conv.into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            transcript_path: Some(api_tp.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(api_ss.outcome, "isolated");
+    assert!(api_ss.output.inject_steps.is_none());
+    let api_seen = rt.get_session_seen(&conv_hash(api_conv)).unwrap().unwrap();
+    assert!(api_seen.is_isolated_gate, "AGENT_API must latch is_isolated_gate=1");
+    assert_eq!(api_seen.isolation_state, "gc_sidecar");
+
+    let sub_role_tp = dir.path().join("t-sub-role-user.jsonl");
+    write_user_transcript(
+        &sub_role_tp,
+        &[serde_json::json!({
+            "role": "user",
+            "source": "SUBAGENT",
+            "content": "review code"
+        })],
+    );
+    let sub_role_conv = "conv-sub-role-user";
+    let sub_role_ss = handle_session_start(
+        &HookPayload {
+            conversation_id: Some(sub_role_conv.into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            transcript_path: Some(sub_role_tp.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(sub_role_ss.outcome, "subagent_index_injected");
+    assert!(
+        rt.get_session_seen(&conv_hash(sub_role_conv)).unwrap().is_none(),
+        "role=user + source=SUBAGENT must NOT pollute session_seen"
+    );
+
+    // 3. Auto-persisted gate latch: PreInvocation sees AG_MEMORY_GATE_PREFIXES -> latches
+    //    session_seen.is_isolated_gate=1 -> downstream PostToolUse & Stop WITHOUT
+    //    last_user_input or transcript_path stay isolated with zero WAL / pending_cmds!
+    std::env::set_var("AG_MEMORY_GATE_PREFIXES", "WORKER_GATE:");
+    std::env::set_var("ANTIGRAVITY_CONVERSATION_ID", "gate-latch-1");
+    std::env::set_var("ANTIGRAVITY_ROOT_CONVERSATION_ID", "gate-latch-1");
+    let enoent_tp = dir.path().join("never-created-gate.jsonl");
+    let gate_ss = handle_session_start(
+        &HookPayload {
+            conversation_id: Some("gate-latch-1".into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            transcript_path: Some(enoent_tp.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        gate_ss.outcome, "deferred_unknown",
+        "env_conv==env_root + ENOENT + AG_MEMORY_GATE_PREFIXES must defer at SessionStart"
+    );
+    assert!(gate_ss.output.inject_steps.is_none());
+
+    let gate_pre = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some("gate-latch-1".into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            last_user_input: Some("WORKER_GATE: audit release".into()),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(gate_pre.outcome, "isolated");
+    let gate_seen = rt
+        .get_session_seen(&conv_hash("gate-latch-1"))
+        .unwrap()
+        .expect("gate prefix must latch session_seen.is_isolated_gate=1");
+    assert!(gate_seen.is_isolated_gate);
+    assert_eq!(gate_seen.isolation_state, "gate_prefix");
+
+    // Downstream PostToolUse & Stop omit BOTH last_user_input and transcript_path!
+    let gate_post = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some("gate-latch-1".into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            tool_call: Some(HookToolCall {
+                name: "edit_file".into(),
+                args: serde_json::json!({ "Path": repo_a.join("src/legacy-billing/TaxCalc.rs").to_string_lossy() }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(gate_post.outcome, "isolated");
+    let gate_stop = handle_stop(
+        &HookPayload {
+            conversation_id: Some("gate-latch-1".into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            termination_reason: Some("NO_TOOL_CALL".into()),
+            fully_idle: Some(true),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(gate_stop.outcome, "isolated");
+
+    // 4. ENOENT UnknownPending in PostToolUse(run_command) & Stop fails closed (zero pending_cmds/WAL)
+    std::env::remove_var("AG_MEMORY_GATE_PREFIXES");
+    std::env::remove_var("ANTIGRAVITY_CONVERSATION_ID");
+    std::env::remove_var("ANTIGRAVITY_ROOT_CONVERSATION_ID");
+    let unk_conv = "unknown-enoent-cmd";
+    let unk_tp = dir.path().join("unknown-missing.jsonl");
+    let unk_post = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some(unk_conv.into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            transcript_path: Some(unk_tp.to_string_lossy().into_owned()),
+            step_idx: Some(7),
+            tool_call: Some(HookToolCall {
+                name: "run_command".into(),
+                args: serde_json::json!({ "CommandLine": "cargo test" }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(unk_post.outcome, "deferred_unknown");
+    assert!(
+        rt.list_pending_cmds(&conv_hash(unk_conv)).unwrap().is_empty(),
+        "UnknownPending PostToolUse(run_command) must NOT write pending_cmds"
+    );
+    let unk_stop = handle_stop(
+        &HookPayload {
+            conversation_id: Some(unk_conv.into()),
+            workspace_paths: Some(vec![root_a.clone()]),
+            transcript_path: Some(unk_tp.to_string_lossy().into_owned()),
+            termination_reason: Some("NO_TOOL_CALL".into()),
+            fully_idle: Some(true),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(unk_stop.outcome, "deferred_unknown");
+    assert!(rt.get_session_seen(&conv_hash(unk_conv)).unwrap().is_none());
+
+    // 5. Empty SessionStart for a subagent (unpopulated workspace C, 0 global memories) MUST NOT
+    //    permanently block PreInvocation(inv_num=0) L1-pivoting to Project B!
+    let repo_c = dir.path().join("empty-ws-c");
+    std::fs::create_dir_all(repo_c.join("src")).unwrap();
+    std::fs::write(repo_c.join("Cargo.toml"), "[package]\nname=\"empty-ws-c\"\n").unwrap();
+    let root_c = repo_c.to_string_lossy().to_string();
+    let sub_empty_conv = "sub-empty-ss-then-pivot";
+    let ss_empty = handle_session_start(
+        &HookPayload {
+            conversation_id: Some(sub_empty_conv.into()),
+            parent_conversation_id: Some("root-parent".into()),
+            workspace_paths: Some(vec![root_c.clone()]),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(ss_empty.outcome, "empty");
+    assert!(ss_empty.output.inject_steps.is_none());
+
+    let pre_pivot_after_empty = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(sub_empty_conv.into()),
+            parent_conversation_id: Some("root-parent".into()),
+            workspace_paths: Some(vec![root_c.clone()]),
+            last_user_input: Some(format!(
+                "Inspect {}",
+                repo_b.join("src/payments/ledger.rs").display()
+            )),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(pre_pivot_after_empty.outcome, "subagent_index_injected");
+    assert_eq!(pre_pivot_after_empty.project_id, ctx_b.project_id);
+    assert!(pre_pivot_after_empty.output.inject_steps.is_some());
+
+    let pre_pivot_inv1 = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some(sub_empty_conv.into()),
+            parent_conversation_id: Some("root-parent".into()),
+            workspace_paths: Some(vec![root_c]),
+            invocation_num: Some(1),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(pre_pivot_inv1.outcome, "subagent_already_injected");
+
+    // 6. PreInvocation with empty/missing conversation_id must NEVER pollute `conv_hash("unknown")`
+    //    in `session_seen`!
+    let _no_cid = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: None,
+            workspace_paths: Some(vec![root_a.clone()]),
+            last_user_input: Some("Fix billing rule in src/legacy-billing/TaxCalc.rs".into()),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert!(
+        rt.get_session_seen(&conv_hash("unknown")).unwrap().is_none(),
+        "missing conversation_id must never create a synthetic session_seen row"
+    );
+
+    // 7. Persisted `is_isolated_gate=1` short-circuits BEFORE reading transcript_path
+    //    (even if payload passes a normal Root USER_INPUT transcript).
+    let fake_root_tp = dir.path().join("fake-root-override.jsonl");
+    write_user_transcript(
+        &fake_root_tp,
+        &[serde_json::json!({
+            "type": "USER_INPUT",
+            "role": "user",
+            "content": "normal prompt"
+        })],
+    );
+    let gate_recheck = handle_pre_invocation(
+        &HookPayload {
+            conversation_id: Some("gate-latch-1".into()),
+            workspace_paths: Some(vec![root_a]),
+            transcript_path: Some(fake_root_tp.to_string_lossy().into_owned()),
+            last_user_input: Some("normal prompt".into()),
+            invocation_num: Some(0),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(gate_recheck.outcome, "isolated");
+    assert_eq!(gate_recheck.details["isolation_state"], "persisted_gate");
+}
+
+#[test]
+fn capture_hooks_guard_missing_conv_id_and_subagent_mcp_prefetch_zero_pollution() {
+    let _env = RootSessionEnvGuard::acquire();
+    let (dir, layout, repo, root) = setup_qualified_repo();
+    let cfg = Config::default();
+    let ctx = resolve_workspace(&root, None).unwrap();
+    let rt = RuntimeStore::open_rw(&layout.runtime_db()).unwrap();
+    rt.upsert_project(&ctx, now_ts()).unwrap();
+    let pv = VaultStore::open_rw(&layout.vaults_dir().join(&ctx.vault_file)).unwrap();
+
+    std::fs::create_dir_all(repo.join("src/pay")).unwrap();
+    std::fs::write(repo.join("src/pay/settle.rs"), "pub fn settle() {}\n").unwrap();
+
+    // 1. Missing / whitespace-only conversation_id in PostToolUse (write_file, run_command,
+    //    call_mcp_tool) and Stop MUST return skipped_missing_conv_id with ZERO writes to
+    //    session_projects, session_seen, pending_cmds, or wal_events!
+    let unknown_ch = conv_hash("unknown");
+    for cid in [None, Some(String::new()), Some("   ".to_string())] {
+        let ptu_edit = handle_post_tool_use(
+            &HookPayload {
+                conversation_id: cid.clone(),
+                workspace_paths: Some(vec![root.clone()]),
+                tool_call: Some(HookToolCall {
+                    name: "write_file".into(),
+                    args: serde_json::json!({
+                        "Path": repo.join("src/pay/settle.rs").to_string_lossy(),
+                        "Content": "pub fn settle() { /* v2 */ }\n"
+                    }),
+                }),
+                ..Default::default()
+            },
+            &layout,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(ptu_edit.outcome, "skipped_missing_conv_id");
+        assert!(ptu_edit.conv_hash.is_empty());
+
+        let ptu_cmd = handle_post_tool_use(
+            &HookPayload {
+                conversation_id: cid.clone(),
+                workspace_paths: Some(vec![root.clone()]),
+                step_index: Some(11),
+                tool_call: Some(HookToolCall {
+                    name: "run_command".into(),
+                    args: serde_json::json!({ "CommandLine": "cargo test" }),
+                }),
+                ..Default::default()
+            },
+            &layout,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(ptu_cmd.outcome, "skipped_missing_conv_id");
+        assert!(ptu_cmd.conv_hash.is_empty());
+
+        let ptu_mcp = handle_post_tool_use(
+            &HookPayload {
+                conversation_id: cid.clone(),
+                workspace_paths: Some(vec![root.clone()]),
+                tool_call: Some(HookToolCall {
+                    name: "call_mcp_tool".into(),
+                    args: serde_json::json!({
+                        "ServerName": "ag-memory_store",
+                        "ToolName": "search",
+                        "Arguments": { "workspace_path": root, "module_scope": "pay" }
+                    }),
+                }),
+                ..Default::default()
+            },
+            &layout,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(ptu_mcp.outcome, "skipped_missing_conv_id");
+        assert!(ptu_mcp.conv_hash.is_empty());
+
+        let stop_res = handle_stop(
+            &HookPayload {
+                conversation_id: cid,
+                workspace_paths: Some(vec![root.clone()]),
+                termination_reason: Some("NO_TOOL_CALL".into()),
+                fully_idle: Some(true),
+                ..Default::default()
+            },
+            &layout,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(stop_res.outcome, "skipped_missing_conv_id");
+        assert!(stop_res.conv_hash.is_empty());
+        assert_eq!(stop_res.output.decision.as_deref(), Some("allow"));
+    }
+
+    assert!(rt.get_session_seen(&unknown_ch).unwrap().is_none());
+    assert!(rt.list_session_projects(&unknown_ch).unwrap().is_empty());
+    assert!(rt.list_pending_cmds(&unknown_ch).unwrap().is_empty());
+    let wal_cnt: i64 = pv
+        .conn()
+        .query_row("SELECT COUNT(*) FROM wal_events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(wal_cnt, 0, "missing conv_id must NEVER append wal_events");
+
+    // 2. Subagent calling ag-memory_store search/get in PostToolUse MUST NOT pollute session_projects.
+    let sub_cid = "sub-readonly-mcp-prefetch";
+    let sub_ch = conv_hash(sub_cid);
+    let sub_tp = dir.path().join("sub-mcp.jsonl");
+    write_user_transcript(
+        &sub_tp,
+        &[serde_json::json!({
+            "source": "SUBAGENT",
+            "role": "user",
+            "content": "search memory for pay module"
+        })],
+    );
+    let sub_mcp = handle_post_tool_use(
+        &HookPayload {
+            conversation_id: Some(sub_cid.into()),
+            parent_conversation_id: Some("root-parent".into()),
+            workspace_paths: Some(vec![root.clone()]),
+            transcript_path: Some(sub_tp.to_string_lossy().into_owned()),
+            tool_call: Some(HookToolCall {
+                name: "call_mcp_tool".into(),
+                args: serde_json::json!({
+                    "ServerName": "ag-memory_store",
+                    "ToolName": "search",
+                    "Arguments": { "workspace_path": root, "module_scope": "pay" }
+                }),
+            }),
+            ..Default::default()
+        },
+        &layout,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(sub_mcp.outcome, "subagent_readonly_skip");
+    assert!(
+        rt.list_session_projects(&sub_ch).unwrap().is_empty(),
+        "subagent MCP search/get must NOT create dead session_projects rows"
+    );
+    assert!(
+        rt.get_session_seen(&sub_ch).unwrap().is_none(),
+        "subagent MCP search/get must NOT touch session_seen"
+    );
 }
