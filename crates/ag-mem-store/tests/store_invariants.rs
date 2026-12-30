@@ -997,3 +997,85 @@ fn wal_episode_reverse_window_and_empty_cleanup() {
     .unwrap();
     assert!(v.get_wal_episode_by_id(ep_id).unwrap().is_none());
 }
+
+#[test]
+fn coord_lease_guard_handoff_never_deletes_successor_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt_path = dir.path().join("runtime_handoff.db");
+    let _init = RuntimeStore::open_rw(&rt_path).unwrap();
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let p = rt_path.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let rt = RuntimeStore::open_rw(&p).unwrap();
+            b.wait();
+            for _ in 0..25 {
+                if let Some(_g) = rt.try_acquire_coord_lease_guard("handoff_test", 60, now_ts()).unwrap() {
+                    let exists: i64 = rt
+                        .conn()
+                        .query_row(
+                            "SELECT COUNT(*) FROM coord_leases WHERE lease_name = 'handoff_test'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        exists, 1,
+                        "SQLite coord_leases row must remain present for the entire lifetime of CoordLeaseGuard"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let rt = RuntimeStore::open_rw(&rt_path).unwrap();
+    let rem: i64 = rt
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM coord_leases WHERE lease_name = 'handoff_test'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rem, 0, "all guards dropped -> lease row cleaned up");
+
+    // Out-of-order reentrant drop on the same thread MUST keep the SQLite lease row alive
+    // until the LAST surviving guard drops.
+    let g1 = rt
+        .try_acquire_coord_lease_guard("reentrant_ooo", 60, now_ts())
+        .unwrap()
+        .expect("outer guard");
+    let g2 = rt
+        .try_acquire_coord_lease_guard("reentrant_ooo", 60, now_ts())
+        .unwrap()
+        .expect("inner reentrant guard");
+    drop(g1);
+    let while_g2_alive: i64 = rt
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM coord_leases WHERE lease_name = 'reentrant_ooo'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        while_g2_alive, 1,
+        "dropping outer guard first must NOT delete SQLite lease while inner guard is still held"
+    );
+    drop(g2);
+    let after_g2: i64 = rt
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM coord_leases WHERE lease_name = 'reentrant_ooo'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(after_g2, 0, "last reentrant guard dropped -> lease row deleted");
+}

@@ -704,6 +704,13 @@ fn v12_arch_refactor_prioritized_skeleton_symbols_and_aux_path_missing() {
     let ex = extract_type_signature(&spring_java, Lang::Java, "OrderSvc").unwrap();
     let skel = ex.compact_skeleton.as_deref().unwrap();
     assert!(!ex.skeleton_truncated, "prioritized skeleton must fit all methods without truncating: len={}", skel.len());
+    assert!(ex.skeleton_fields_omitted, "field omission must be tracked truthfully on prioritized skeleton");
+    assert!(
+        ex.omitted_field_tokens.iter().any(|t| t == "longInjectedFieldName_0")
+            && ex.omitted_field_tokens.iter().any(|t| t == "app.config.long.property.name.number_0"),
+        "omitted field identifiers & @Value keys must be extracted: {:?}",
+        ex.omitted_field_tokens
+    );
     assert!(skel.contains("processOrder_0") && skel.contains("processOrder_4"), "method signatures must be visible: {skel}");
     assert!(skel.contains("omitted"), "injected fields should be summarized: {skel}");
 

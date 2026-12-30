@@ -20,7 +20,7 @@ pub fn lemmatize_en(word: &str) -> String {
 }
 
 fn lemmatize_step(w: &str) -> String {
-    if w.len() <= 2 || PROTECTED_EN.contains(w) {
+    if w.len() <= 2 || !w.is_ascii() || PROTECTED_EN.contains(w) {
         return w.to_string();
     }
 

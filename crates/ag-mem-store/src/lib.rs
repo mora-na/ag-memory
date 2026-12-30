@@ -51,11 +51,13 @@ pub use proc_info::{
 };
 pub use runtime::{CoordLeaseGuard, GcStateRecord, RuntimeStore};
 pub use schema::{
-    migrate_all_to_v10, migrate_all_to_v11, migrate_all_to_v12, migrate_runtime_v10_to_v11,
-    migrate_runtime_v11_to_v12, migrate_runtime_v8_to_v9, migrate_runtime_v9_to_v10,
-    migrate_telemetry_v10_to_v11, migrate_telemetry_v11_to_v12, migrate_telemetry_v8_to_v9,
-    migrate_telemetry_v9_to_v10, migrate_vault_v10_to_v11, migrate_vault_v11_to_v12,
-    migrate_vault_v8_to_v9, migrate_vault_v9_to_v10, OpenProfile,
+    is_wal_file_bloated, migrate_all_to_v10, migrate_all_to_v11, migrate_all_to_v12,
+    migrate_runtime_v10_to_v11, migrate_runtime_v11_to_v12, migrate_runtime_v8_to_v9,
+    migrate_runtime_v9_to_v10, migrate_telemetry_v10_to_v11, migrate_telemetry_v11_to_v12,
+    migrate_telemetry_v8_to_v9, migrate_telemetry_v9_to_v10, migrate_vault_v10_to_v11,
+    migrate_vault_v11_to_v12, migrate_vault_v8_to_v9, migrate_vault_v9_to_v10, OpenProfile,
+    WAL_AUTOCHECKPOINT_PAGES, WAL_BLOAT_HARD_BYTES, WAL_ESTIMATED_FRAME_BYTES,
+    WAL_JOURNAL_SIZE_LIMIT_BYTES,
 };
 pub use telemetry::{TelemetryStore, TelemetryWriter};
 pub use vault::{

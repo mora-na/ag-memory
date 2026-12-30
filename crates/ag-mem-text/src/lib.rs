@@ -17,9 +17,10 @@ pub use module_scope::{
 pub use path_extract::extract_explicit_paths_from_text;
 pub use rule_corpus::{RuleCorpus, RuleShadowCheck};
 pub use security::{
-    clip_escaped_safe, clip_utf8_safe, contains_secret, detect_secrets, escape_card_field,
-    is_secret_path, might_contain_secret_fast, redact_secrets, scrub_text,
-    strip_invisible_and_bidi, tier1_rule_count, SecretFinding, TIER2_ENTROPY_THRESHOLD,
+    clip_escaped_safe, clip_utf8_bytes_safe, clip_utf8_safe, contains_secret, detect_secrets,
+    escape_card_field, is_secret_path, might_contain_secret_fast, redact_secrets,
+    redact_secrets_bytes, scrub_text, strip_invisible_and_bidi, tier1_rule_count, SecretFinding,
+    TIER2_ENTROPY_THRESHOLD,
 };
 pub use synonyms::{
     compile_synonym_atom, PhraseSlot, SynonymAtom, SynonymSlotExpansion, SynonymsStore,

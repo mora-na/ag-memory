@@ -1013,20 +1013,14 @@ pub fn contains_secret(text: &str) -> bool {
     !detect_secrets(text).is_empty()
 }
 
-/// Redact all Tier-1 and Tier-2 secrets linearly; returns `(redacted_text, was_redacted)`.
-pub fn redact_secrets(text: &str, max_len: usize) -> (String, bool) {
+fn redact_secrets_unbounded(text: &str) -> (String, bool) {
     if text.is_empty() {
         return (String::new(), false);
     }
     let clean = strip_invisible_and_bidi(text);
     let clean_ref = clean.as_ref();
     if !might_contain_secret_fast(clean_ref) {
-        let clipped = if max_len > 0 {
-            clip_utf8_safe(clean_ref, max_len)
-        } else {
-            clean_ref.to_string()
-        };
-        return (clipped, false);
+        return (clean_ref.to_string(), false);
     }
     let mut out = clean_ref.to_string();
     let mut redacted = false;
@@ -1059,8 +1053,27 @@ pub fn redact_secrets(text: &str, max_len: usize) -> (String, bool) {
         }
     }
 
+    (out, redacted)
+}
+
+/// Redact all Tier-1 and Tier-2 secrets linearly; returns `(redacted_text, was_redacted)`.
+/// When `max_len > 0`, truncates to at most `max_len` Unicode scalar values (`clip_utf8_safe`).
+pub fn redact_secrets(text: &str, max_len: usize) -> (String, bool) {
+    let (out, redacted) = redact_secrets_unbounded(text);
     let clipped = if max_len > 0 {
         clip_utf8_safe(&out, max_len)
+    } else {
+        out
+    };
+    (clipped, redacted)
+}
+
+/// Redact all Tier-1 and Tier-2 secrets linearly and enforce a strict UTF-8 byte cap
+/// (`<= max_bytes`) when `max_bytes > 0`, never splitting a multi-byte character.
+pub fn redact_secrets_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+    let (out, redacted) = redact_secrets_unbounded(text);
+    let clipped = if max_bytes > 0 {
+        clip_utf8_bytes_safe(&out, max_bytes)
     } else {
         out
     };
@@ -1162,6 +1175,35 @@ pub fn clip_utf8_safe(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// Truncate `s` so the returned UTF-8 string is strictly `<= max_bytes` bytes long,
+/// never splitting a multi-byte character. Appends `'…'` (3 UTF-8 bytes) when truncated
+/// and `max_bytes >= '…'.len_utf8()`.
+pub fn clip_utf8_bytes_safe(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || s.is_empty() {
+        return String::new();
+    }
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    let ellipsis_len = ELLIPSIS.len();
+    if max_bytes < ellipsis_len {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let mut end = max_bytes - ellipsis_len;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + ellipsis_len);
+    out.push_str(&s[..end]);
+    out.push_str(ELLIPSIS);
+    out
+}
+
 /// Clip escaped text without cutting inside an HTML entity like `&lt;` / `&quot;`.
 pub fn clip_escaped_safe(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
@@ -1183,7 +1225,44 @@ pub fn clip_escaped_safe(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::detect_secrets;
+    use super::{clip_utf8_bytes_safe, detect_secrets, redact_secrets_bytes};
+
+    #[test]
+    fn redact_secrets_bytes_enforces_strict_byte_cap_on_cjk_with_secret() {
+        let tok = format!("ghp_{}", "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2");
+        let raw = format!("前缀 {tok} {}", "中".repeat(2000));
+        let (out, redacted) = redact_secrets_bytes(&raw, 600);
+        assert!(redacted);
+        assert!(out.contains("[REDACTED_SECRET]"));
+        assert!(!out.contains(&tok));
+        assert!(out.len() <= 600, "len={}", out.len());
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn clip_utf8_bytes_safe_enforces_strict_byte_cap_on_multibyte_utf8() {
+        assert_eq!(clip_utf8_bytes_safe("hello", 0), "");
+        assert_eq!(clip_utf8_bytes_safe("", 10), "");
+        assert_eq!(clip_utf8_bytes_safe("hello", 5), "hello");
+        assert_eq!(clip_utf8_bytes_safe("abcdef", 2), "ab");
+        assert_eq!(clip_utf8_bytes_safe("abcdef", 3), "…");
+        assert_eq!(clip_utf8_bytes_safe("你好", 1), "");
+        assert_eq!(clip_utf8_bytes_safe("你好", 2), "");
+        assert_eq!(clip_utf8_bytes_safe("你好", 3), "…");
+        assert_eq!(clip_utf8_bytes_safe("你好世界", 6), "你…");
+
+        // 4000 CJK chars = 12000 bytes (> 8192 bytes, even though chars <= 8192!)
+        let cjk = "中".repeat(4000);
+        let clipped_cjk = clip_utf8_bytes_safe(&cjk, 8192);
+        assert!(clipped_cjk.len() <= 8192, "len={}", clipped_cjk.len());
+        assert!(clipped_cjk.ends_with('…'));
+
+        // 3000 4-byte emoji = 12000 bytes
+        let emoji = "🚀".repeat(3000);
+        let clipped_emoji = clip_utf8_bytes_safe(&emoji, 8192);
+        assert!(clipped_emoji.len() <= 8192, "len={}", clipped_emoji.len());
+        assert!(clipped_emoji.ends_with('…'));
+    }
 
     #[test]
     fn hardening_6_slash_prefix_and_rightmost_context_precedence() {

@@ -49,9 +49,7 @@ impl TelemetryWriter {
         error: &str,
         details: &serde_json::Value,
     ) {
-        let Ok(mut guard) = self.store.lock() else {
-            return;
-        };
+        let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             if let Ok(st) = TelemetryStore::open_rw(&self.path, self.busy_timeout_ms) {
                 *guard = Some(st);
@@ -78,9 +76,7 @@ impl TelemetryWriter {
     }
 
     pub fn log_tool_metric(&self, rec: &ToolMetricRecord) {
-        let Ok(mut guard) = self.store.lock() else {
-            return;
-        };
+        let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             if let Ok(st) = TelemetryStore::open_rw(&self.path, self.busy_timeout_ms) {
                 *guard = Some(st);
@@ -94,9 +90,7 @@ impl TelemetryWriter {
     }
 
     pub fn log_gc_run(&self, rec: &GcRunRecord) {
-        let Ok(mut guard) = self.store.lock() else {
-            return;
-        };
+        let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             if let Ok(st) = TelemetryStore::open_rw(&self.path, self.busy_timeout_ms) {
                 *guard = Some(st);

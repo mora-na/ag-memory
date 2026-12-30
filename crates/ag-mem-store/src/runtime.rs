@@ -29,13 +29,29 @@ pub struct CoordLeaseGuard<'a> {
     runtime: &'a RuntimeStore,
     lease_name: String,
     inproc_key: String,
-    is_outermost: bool,
 }
 
 impl Drop for CoordLeaseGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut map) = INPROC_LEASES.lock() {
-            let tid = std::thread::current().id();
+        let tid = std::thread::current().id();
+        // Inspect refcount first: only release the SQLite lease when the LAST reentrant guard
+        // on this thread drops (even if guards are dropped out of acquisition order), AND keep
+        // `INPROC_LEASES` occupied while deleting the DB row so no sibling thread in this process
+        // can acquire the same (pid, start_us) DB lease and then have its row deleted here.
+        let is_last = {
+            let mut map = INPROC_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get_mut(&self.inproc_key) {
+                Some((owner, count)) if *owner == tid && *count > 1 => {
+                    *count -= 1;
+                    return;
+                }
+                Some((owner, count)) if *owner == tid && *count == 1 => true,
+                _ => false,
+            }
+        };
+        if is_last {
+            let _ = self.runtime.release_coord_lease_raw(&self.lease_name);
+            let mut map = INPROC_LEASES.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((owner, count)) = map.get_mut(&self.inproc_key) {
                 if *owner == tid {
                     *count = count.saturating_sub(1);
@@ -44,9 +60,6 @@ impl Drop for CoordLeaseGuard<'_> {
                     }
                 }
             }
-        }
-        if self.is_outermost {
-            let _ = self.runtime.release_coord_lease_raw(&self.lease_name);
         }
     }
 }
@@ -583,6 +596,54 @@ impl RuntimeStore {
         Ok(v.is_some())
     }
 
+    /// Returns `Some(project_id)` if this conversation has ALREADY received `<ag-memory-index>`
+    /// for any project (or `__global__`) in `session_projects`, enabling O(1) single-shot
+    /// subagent deduplication across dynamic L1 pivots, intra-turn continuations, and wakeups.
+    pub fn has_any_session_index_injected(&self, conv_hash: &str) -> AppResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT project_id FROM session_projects
+                 WHERE conv_hash = ?1 AND (last_index_ts > 0 OR last_index_hash != '')
+                 ORDER BY last_touched_at DESC, project_id ASC
+                 LIMIT 1",
+                [conv_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_err("has_any_session_index_injected", e))
+    }
+
+    /// Latches a conversation as permanently hard-isolated (`is_isolated_gate = 1`) in
+    /// `session_seen` so subsequent hooks (`PostToolUse` / `Stop` / `PreInvocation`) stay
+    /// isolated even when `last_user_input` or `transcript_path` is absent from the payload.
+    pub fn record_isolated_gate(
+        &self,
+        conv_hash: &str,
+        isolation_state: &str,
+        now: i64,
+    ) -> AppResult<()> {
+        if conv_hash.is_empty() {
+            return Ok(());
+        }
+        let state = if isolation_state.is_empty() {
+            "gate_prefix"
+        } else {
+            isolation_state
+        };
+        self.conn
+            .execute(
+                "INSERT INTO session_seen(conv_hash, is_isolated_gate, isolation_state, updated_at)
+                 VALUES (?1, 1, ?2, ?3)
+                 ON CONFLICT(conv_hash) DO UPDATE SET
+                    is_isolated_gate = 1,
+                    isolation_state = excluded.isolation_state,
+                    updated_at = excluded.updated_at",
+                params![conv_hash, state, now],
+            )
+            .map_err(|e| map_sqlite_err("record_isolated_gate", e))?;
+        Ok(())
+    }
+
     pub fn has_project_file_edits(&self, conv_hash: &str, project_id: &str) -> AppResult<bool> {
         let v: Option<i64> = self
             .conn
@@ -621,6 +682,49 @@ impl RuntimeStore {
                 params![conv_hash, project_id, edit_delta, cmd_delta, plan_delta, now],
             )
             .map_err(|e| map_sqlite_err("record_session_project_activity", e))?;
+        Ok(())
+    }
+
+    /// Records read-only index injection for a non-GC subagent in `session_projects` ONLY
+    /// (never creates or mutates a `session_seen` row), enabling O(1) cross-hook and multi-turn
+    /// deduplication across `SessionStart` and `PreInvocation`.
+    pub fn record_subagent_index_injected(
+        &self,
+        conv_hash: &str,
+        project_id: &str,
+        index_epoch: i64,
+        critical_epoch: i64,
+        index_hash: &str,
+        now: i64,
+    ) -> AppResult<()> {
+        let pid_key = if project_id.is_empty() {
+            ag_mem_types::GLOBAL_PROJECT_ID
+        } else {
+            project_id
+        };
+        self.conn
+            .execute(
+                "INSERT INTO session_projects(
+                    conv_hash, project_id,
+                    last_index_epoch, last_critical_epoch, last_index_hash,
+                    last_index_ts, last_touched_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT(conv_hash, project_id) DO UPDATE SET
+                    last_index_epoch = excluded.last_index_epoch,
+                    last_critical_epoch = excluded.last_critical_epoch,
+                    last_index_hash = excluded.last_index_hash,
+                    last_index_ts = excluded.last_index_ts,
+                    last_touched_at = excluded.last_touched_at",
+                params![
+                    conv_hash,
+                    pid_key,
+                    index_epoch,
+                    critical_epoch,
+                    index_hash,
+                    now,
+                ],
+            )
+            .map_err(|e| map_sqlite_err("record_subagent_index_injected", e))?;
         Ok(())
     }
 
@@ -1219,7 +1323,8 @@ impl RuntimeStore {
         now: i64,
     ) -> AppResult<Option<CoordLeaseGuard<'_>>> {
         let tid = std::thread::current().id();
-        let inproc_key = format!("{}::{lease_name}", self.path.display());
+        let canon_path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let inproc_key = format!("{}::{lease_name}", canon_path.display());
         {
             let mut map = INPROC_LEASES.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((owner, count)) = map.get_mut(&inproc_key) {
@@ -1231,7 +1336,6 @@ impl RuntimeStore {
                     runtime: self,
                     lease_name: lease_name.to_string(),
                     inproc_key,
-                    is_outermost: false,
                 }));
             }
             map.insert(inproc_key.clone(), (tid, 1));
@@ -1242,18 +1346,15 @@ impl RuntimeStore {
                 runtime: self,
                 lease_name: lease_name.to_string(),
                 inproc_key,
-                is_outermost: true,
             })),
             Ok(false) => {
-                if let Ok(mut map) = INPROC_LEASES.lock() {
-                    map.remove(&inproc_key);
-                }
+                let mut map = INPROC_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(&inproc_key);
                 Ok(None)
             }
             Err(e) => {
-                if let Ok(mut map) = INPROC_LEASES.lock() {
-                    map.remove(&inproc_key);
-                }
+                let mut map = INPROC_LEASES.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(&inproc_key);
                 Err(e)
             }
         }

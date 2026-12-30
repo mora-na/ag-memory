@@ -10,6 +10,36 @@ use rusqlite::{params, Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Estimated WAL frame footprint assuming SQLite's default 4 KiB page + 24-byte frame header.
+pub const WAL_ESTIMATED_FRAME_BYTES: u64 = 4096 + 24;
+/// Auto-checkpoint page threshold (~1.01 MiB at 4 KiB pages) applied to every RW SQLite connection.
+pub const WAL_AUTOCHECKPOINT_PAGES: u64 = 250;
+/// Steady-state WAL file size limit enforced on checkpoint/close (1.5 MiB).
+/// Strictly exceeds `WAL_AUTOCHECKPOINT_PAGES * WAL_ESTIMATED_FRAME_BYTES + 32` so healthy
+/// databases inside the pragma envelope never breach this threshold.
+pub const WAL_JOURNAL_SIZE_LIMIT_BYTES: u64 = 1_572_864;
+/// Hard WAL bloat threshold (3 MiB = 2x `WAL_JOURNAL_SIZE_LIMIT_BYTES`): flags genuine
+/// checkpoint starvation regardless of main database size.
+pub const WAL_BLOAT_HARD_BYTES: u64 = WAL_JOURNAL_SIZE_LIMIT_BYTES * 2;
+
+const _: () = {
+    assert!(32 + WAL_AUTOCHECKPOINT_PAGES * WAL_ESTIMATED_FRAME_BYTES < WAL_JOURNAL_SIZE_LIMIT_BYTES);
+    assert!(WAL_JOURNAL_SIZE_LIMIT_BYTES < WAL_BLOAT_HARD_BYTES);
+};
+
+/// Single Source of Truth WAL bloat detector shared between SQLite pragmas and `doctor`.
+///
+/// Guarantees zero false positives for healthy small databases while `wal_bytes` remains within
+/// `WAL_JOURNAL_SIZE_LIMIT_BYTES` (above `WAL_AUTOCHECKPOINT_PAGES`), and flags:
+/// - `wal_bytes > WAL_BLOAT_HARD_BYTES` (3 MiB), or
+/// - `wal_bytes > WAL_JOURNAL_SIZE_LIMIT_BYTES` (1.5 MiB) AND `wal_bytes > 1.5 * db_bytes`.
+pub const fn is_wal_file_bloated(wal_bytes: u64, db_bytes: u64) -> bool {
+    wal_bytes > WAL_BLOAT_HARD_BYTES
+        || (wal_bytes > WAL_JOURNAL_SIZE_LIMIT_BYTES
+            && db_bytes > 0
+            && wal_bytes.saturating_mul(2) > db_bytes.saturating_mul(3))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenProfile {
     HookRo,
@@ -135,16 +165,20 @@ pub fn apply_common_pragmas(
                 .map(|m| !m.eq_ignore_ascii_case("wal"))
                 .unwrap_or(true);
             let sql = if need_wal {
-                "PRAGMA journal_mode = WAL;\n\
-                 PRAGMA synchronous = NORMAL;\n\
-                 PRAGMA wal_autocheckpoint = 500;\n\
-                 PRAGMA journal_size_limit = 8388608;"
+                format!(
+                    "PRAGMA journal_mode = WAL;\n\
+                     PRAGMA synchronous = NORMAL;\n\
+                     PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_PAGES};\n\
+                     PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES};"
+                )
             } else {
-                "PRAGMA synchronous = NORMAL;\n\
-                 PRAGMA wal_autocheckpoint = 500;\n\
-                 PRAGMA journal_size_limit = 8388608;"
+                format!(
+                    "PRAGMA synchronous = NORMAL;\n\
+                     PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_PAGES};\n\
+                     PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES};"
+                )
             };
-            match conn.execute_batch(sql) {
+            match conn.execute_batch(&sql) {
                 Ok(()) => {
                     wal_err = None;
                     break;
@@ -2894,4 +2928,44 @@ pub fn migrate_all_to_v12(layout: &DataLayout) -> AppResult<Vec<String>> {
         }
     }
     Ok(migrated)
+}
+
+#[cfg(test)]
+mod wal_contract_tests {
+    use super::*;
+
+    #[test]
+    fn wal_pragma_and_doctor_bloat_thresholds_are_mathematically_aligned() {
+        let autocheckpoint_bytes = 32 + WAL_AUTOCHECKPOINT_PAGES * WAL_ESTIMATED_FRAME_BYTES;
+
+        // Healthy small DB (200 KiB): WAL inside pragma envelope (600 KiB, ~1.01 MiB, 1.5 MiB)
+        // must NEVER false-positive as bloated.
+        let small_db = 200 * 1024;
+        assert!(!is_wal_file_bloated(600 * 1024, small_db));
+        assert!(!is_wal_file_bloated(autocheckpoint_bytes, small_db));
+        assert!(!is_wal_file_bloated(WAL_JOURNAL_SIZE_LIMIT_BYTES, small_db));
+
+        // Checkpoint starvation on small DB (> journal_size_limit AND > 1.5x DB size) MUST flag.
+        assert!(is_wal_file_bloated(WAL_JOURNAL_SIZE_LIMIT_BYTES + 1, small_db));
+
+        // Large healthy DB (10 MiB): 2.0 MiB WAL burst is <= 1.5x DB and <= hard cap -> OK;
+        // > hard cap (3 MiB) MUST flag.
+        let large_db = 10 * 1024 * 1024;
+        assert!(!is_wal_file_bloated(2 * 1024 * 1024, large_db));
+        assert!(is_wal_file_bloated(WAL_BLOAT_HARD_BYTES + 1, large_db));
+
+        // Verify actual SQLite RW connection applies the exact SSOT pragma values.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("wal-contract.db");
+        let conn = Connection::open(&db).unwrap();
+        apply_common_pragmas(&conn, 1000, -2000, false).unwrap();
+        let acp: i64 = conn
+            .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+            .unwrap();
+        let jsl: i64 = conn
+            .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(acp as u64, WAL_AUTOCHECKPOINT_PAGES);
+        assert_eq!(jsl as u64, WAL_JOURNAL_SIZE_LIMIT_BYTES);
+    }
 }

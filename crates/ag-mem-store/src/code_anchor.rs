@@ -15,6 +15,22 @@ pub struct AnchorExtract {
     pub end_line: i64,
     pub compact_skeleton: Option<String>,
     pub skeleton_truncated: bool,
+    pub skeleton_fields_omitted: bool,
+    pub omitted_field_tokens: Vec<String>,
+}
+
+impl AnchorExtract {
+    fn plain(hash: String, start_line: i64, end_line: i64) -> Self {
+        Self {
+            hash,
+            start_line,
+            end_line,
+            compact_skeleton: None,
+            skeleton_truncated: false,
+            skeleton_fields_omitted: false,
+            omitted_field_tokens: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -125,6 +141,10 @@ pub struct ModifiedAnchorInfo {
     pub compact_skeleton: Option<String>,
     #[serde(default)]
     pub skeleton_truncated: bool,
+    #[serde(default)]
+    pub skeleton_fields_omitted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_field_tokens: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1298,15 +1318,44 @@ fn build_brace_type_skeleton(src: &str, masked: &[u8], open_brace: usize, close_
 
 pub const COMPACT_SKELETON_MAX_BYTES: usize = 2800;
 
+fn starts_with_injection_annotation(trimmed: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "@Autowired",
+        "@Resource",
+        "@Value",
+        "@Inject",
+        "@Qualifier",
+        "@Lazy",
+    ];
+    NAMES.iter().any(|ann| {
+        trimmed.strip_prefix(ann).is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+        })
+    })
+}
+
 fn is_injected_or_plain_field_line(trimmed: &str) -> bool {
-    if trimmed.starts_with("@Autowired")
-        || trimmed.starts_with("@Resource")
-        || trimmed.starts_with("@Value")
-        || trimmed.starts_with("@Inject")
-        || trimmed.starts_with("@Qualifier")
-        || trimmed.starts_with("@Lazy")
-    {
-        return true;
+    if starts_with_injection_annotation(trimmed) {
+        let after_ann = strip_leading_annotations(trimmed);
+        if after_ann.is_empty() {
+            return true;
+        }
+        let is_const =
+            after_ann.contains("static final") || after_ann.contains("final static");
+        let is_type_kw = after_ann.contains("class ")
+            || after_ann.contains("interface ")
+            || after_ann.contains("enum ")
+            || after_ann.contains("record ");
+        // Never omit single-line annotated constructors/methods like `@Autowired public Svc(Repo r) {}`.
+        return !after_ann.contains('(')
+            && !after_ann.contains('{')
+            && !is_const
+            && !is_type_kw
+            && after_ann.ends_with(';');
     }
     let has_paren = trimmed.contains('(');
     let is_const = trimmed.contains("static final") || trimmed.contains("final static");
@@ -1325,11 +1374,352 @@ fn is_injected_or_plain_field_line(trimmed: &str) -> bool {
             || trimmed.starts_with("final "))
 }
 
-/// Compact a type skeleton ONCE and truthfully report whether it was truncated.
+/// Strip one or more leading Java/TypeScript annotations (e.g. `@Autowired`,
+/// `@Value("${k:d}")`, `@Qualifier("primary") @Resource(name = "ds,1")`) while
+/// respecting nested parentheses and quoted string/char literals.
+fn strip_leading_annotations(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if !s.starts_with('@') {
+            return s;
+        }
+        let bytes = s.as_bytes();
+        let mut i = 1usize;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'$'))
+        {
+            i += 1;
+        }
+        if i == 1 {
+            return "";
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'(' {
+            let mut depth = 0usize;
+            let mut in_quote: Option<u8> = None;
+            let mut escaped = false;
+            let mut closed = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = in_quote {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == q {
+                        in_quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' => in_quote = Some(b),
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                i += 1;
+                                closed = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            if !closed {
+                return "";
+            }
+        }
+        s = &s[i..];
+    }
+}
+
+/// Bounded single-line lookahead deciding whether `bytes[open_idx] == b'<'` opens a
+/// generic type argument list (`BiFunction<String, Long, Boolean>`, `Map<string, { a: number }>`,
+/// `Fn<(x: number) => boolean, string>`) rather than a comparison operator (`a < b, ok2 = c > d`).
+fn is_generic_angle_open(bytes: &[u8], open_idx: usize) -> bool {
+    let prev = open_idx.checked_sub(1).map(|idx| bytes[idx]);
+    let next = bytes.get(open_idx + 1).copied();
+    if prev == Some(b'<') || matches!(next, Some(b'=') | Some(b'<')) {
+        return false;
+    }
+    let mut depth = 1usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = open_idx + 1;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    return false;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    return false;
+                }
+                bracket -= 1;
+            }
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    return false;
+                }
+                brace -= 1;
+            }
+            b'<' if paren == 0 && bracket == 0 && brace == 0 => {
+                let p = i.checked_sub(1).map(|idx| bytes[idx]);
+                let n = bytes.get(i + 1).copied();
+                if p == Some(b'<') || matches!(n, Some(b'=') | Some(b'<')) {
+                    return false;
+                }
+                depth += 1;
+            }
+            b'>' if paren == 0 && bracket == 0 && brace == 0 => {
+                let p = i.checked_sub(1).map(|idx| bytes[idx]);
+                if !matches!(p, Some(b'-') | Some(b'=')) {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+            }
+            // Top-level statement/expression operators that cannot appear inside a generic type list.
+            b';' if paren == 0 && bracket == 0 && brace == 0 => return false,
+            b'=' if paren == 0
+                && bracket == 0
+                && brace == 0
+                && bytes.get(i + 1).copied() != Some(b'>') =>
+            {
+                return false;
+            }
+            b'&' if paren == 0
+                && bracket == 0
+                && brace == 0
+                && bytes.get(i + 1).copied() == Some(b'&') =>
+            {
+                return false;
+            }
+            b'|' if paren == 0
+                && bracket == 0
+                && brace == 0
+                && bytes.get(i + 1).copied() == Some(b'|') =>
+            {
+                return false;
+            }
+            b'!' if paren == 0
+                && bracket == 0
+                && brace == 0
+                && bytes.get(i + 1).copied() == Some(b'=') =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Split `s` on top-level occurrences of `delim` outside `<...>`, `(...)`, `[...]`, `{...}`,
+/// and quoted literals (`"..."`, `'...'`). Avoids treating `->` / `=>` / `<=` / `>=` / `==` / `!=`
+/// or comparison `<` expressions as generic angle delimiters or assignment operators.
+fn split_top_level(s: &str, delim: u8) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'<' if paren == 0 && bracket == 0 && brace == 0 => {
+                if angle > 0 {
+                    let prev = i.checked_sub(1).map(|idx| bytes[idx]);
+                    let next = bytes.get(i + 1).copied();
+                    if prev != Some(b'<') && !matches!(next, Some(b'=') | Some(b'<')) {
+                        angle += 1;
+                    }
+                } else if is_generic_angle_open(bytes, i) {
+                    angle += 1;
+                }
+            }
+            b'>' if paren == 0 && bracket == 0 && brace == 0 => {
+                let prev = i.checked_sub(1).map(|idx| bytes[idx]);
+                if !matches!(prev, Some(b'-') | Some(b'=')) && angle > 0 {
+                    angle -= 1;
+                }
+            }
+            _ => {}
+        }
+        if b == delim && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+            let is_compound_eq = delim == b'='
+                && (matches!(bytes.get(i + 1), Some(b'=') | Some(b'>'))
+                    || matches!(
+                        i.checked_sub(1).map(|idx| bytes[idx]),
+                        Some(b'=') | Some(b'!') | Some(b'<') | Some(b'>')
+                    ));
+            if !is_compound_eq {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn extract_omitted_field_tokens(trimmed: &str, out: &mut BTreeSet<String>) {
+    const MAX_OMITTED_TOKENS: usize = 256;
+    if out.len() >= MAX_OMITTED_TOKENS {
+        return;
+    }
+    // 1. Extract Spring/config placeholder keys from `${prop.key:default}` inside @Value etc.
+    let mut cursor = 0usize;
+    while let Some(rel) = trimmed[cursor..].find("${") {
+        let start = cursor + rel + 2;
+        let Some(end_rel) = trimmed[start..].find('}') else {
+            break;
+        };
+        let inner = &trimmed[start..start + end_rel];
+        let prop_key = inner.split(':').next().unwrap_or("").trim();
+        if prop_key.len() >= 4
+            && prop_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && out.len() < MAX_OMITTED_TOKENS
+        {
+            out.insert(prop_key.to_string());
+        }
+        cursor = start + end_rel + 1;
+    }
+    if !trimmed.ends_with(';') {
+        return;
+    }
+    // 2. Strip leading single-line annotations (`@Autowired`, `@Value(...)`, etc.) and
+    //    extract declared field identifier(s) using depth-aware top-level delimiter splitting
+    //    so multi-parameter generics (`BiFunction<String, Long, Boolean> validator;`) and
+    //    initializers with commas never leak type parameters as field names.
+    let decl_body = strip_leading_annotations(trimmed)
+        .trim_end_matches(';')
+        .trim();
+    if decl_body.is_empty() {
+        return;
+    }
+    for declarator in split_top_level(decl_body, b',') {
+        let before_eq = split_top_level(declarator, b'=')
+            .into_iter()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let before_type_ann = split_top_level(before_eq, b':')
+            .into_iter()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let mut cleaned = before_type_ann.trim_end_matches(['?', '!']).trim_end();
+        while let Some(stripped) = cleaned.strip_suffix("[]") {
+            cleaned = stripped.trim_end();
+        }
+        let cand = cleaned
+            .rsplit(|c: char| c.is_whitespace() || c == '>')
+            .next()
+            .unwrap_or("");
+        let valid_ident = cand.len() >= 4
+            && cand
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && cand
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if valid_ident
+            && !matches!(
+                cand,
+                "private"
+                    | "protected"
+                    | "public"
+                    | "final"
+                    | "readonly"
+                    | "static"
+                    | "volatile"
+                    | "transient"
+                    | "string"
+                    | "number"
+                    | "boolean"
+                    | "void"
+                    | "null"
+                    | "true"
+                    | "false"
+            )
+            && out.len() < MAX_OMITTED_TOKENS
+        {
+            out.insert(cand.to_string());
+        }
+    }
+}
+
+struct CompactSkeleton {
+    text: String,
+    truncated: bool,
+    fields_omitted: bool,
+    omitted_field_tokens: Vec<String>,
+}
+
+/// Compact a type skeleton ONCE and truthfully report BOTH hard truncation AND
+/// whether field/`@Value`/`@Autowired` lines were summarized out of the skeleton
+/// (along with the omitted field identifiers / `${property}` keys).
 /// When the full skeleton exceeds `max_bytes` (e.g. Spring `@Service` classes with dozens
 /// of `@Autowired`/`@Value` fields), summarizes repetitive field declarations FIRST so
 /// class headers, `static final` constants, and method signatures stay visible.
-fn compact_skeleton_text(raw: &str, max_bytes: usize) -> (String, bool) {
+fn compact_skeleton_text(raw: &str, max_bytes: usize) -> CompactSkeleton {
     let mut lines: Vec<String> = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -1344,16 +1734,23 @@ fn compact_skeleton_text(raw: &str, max_bytes: usize) -> (String, bool) {
     }
     let joined = lines.join("\n");
     if joined.len() <= max_bytes {
-        return (joined, false);
+        return CompactSkeleton {
+            text: joined,
+            truncated: false,
+            fields_omitted: false,
+            omitted_field_tokens: Vec::new(),
+        };
     }
 
     let mut prioritized: Vec<String> = Vec::new();
     let mut omitted_fields = 0usize;
     let mut field_marker_emitted = false;
+    let mut omitted_tokens: BTreeSet<String> = BTreeSet::new();
     for line in &lines {
         let t = line.trim();
         if is_injected_or_plain_field_line(t) {
             omitted_fields += 1;
+            extract_omitted_field_tokens(t, &mut omitted_tokens);
             if !field_marker_emitted {
                 prioritized.push("    /* ... injected/instance fields summarized ... */".to_string());
                 field_marker_emitted = true;
@@ -1370,16 +1767,27 @@ fn compact_skeleton_text(raw: &str, max_bytes: usize) -> (String, bool) {
             }
         }
     }
+    let omitted_field_tokens: Vec<String> = omitted_tokens.into_iter().collect();
     let prio_joined = prioritized.join("\n");
     if prio_joined.len() <= max_bytes {
-        return (prio_joined, false);
+        return CompactSkeleton {
+            text: prio_joined,
+            truncated: false,
+            fields_omitted: omitted_fields > 0,
+            omitted_field_tokens,
+        };
     }
 
     let mut end = max_bytes.saturating_sub(16);
     while end > 0 && !prio_joined.is_char_boundary(end) {
         end -= 1;
     }
-    (format!("{}\n/* ... */", &prio_joined[..end]), true)
+    CompactSkeleton {
+        text: format!("{}\n/* ... */", &prio_joined[..end]),
+        truncated: true,
+        fields_omitted: omitted_fields > 0,
+        omitted_field_tokens,
+    }
 }
 
 /// Extract a signature-level anchor (`TypeSignature`) for Java `class`/`interface`,
@@ -1432,13 +1840,15 @@ fn extract_type_signature_with_masked(
             let end_line = matched.iter().map(|m| m.2).max().unwrap_or(start_line);
             let combined = matched.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join("|");
             let raw_joined = matched.iter().map(|m| m.3.as_str()).collect::<Vec<_>>().join("\n\n");
-            let (compact_skel, skeleton_truncated) = compact_skeleton_text(&raw_joined, COMPACT_SKELETON_MAX_BYTES);
+            let compacted = compact_skeleton_text(&raw_joined, COMPACT_SKELETON_MAX_BYTES);
             Some(AnchorExtract {
                 hash: short_hash(&combined),
                 start_line,
                 end_line,
-                compact_skeleton: Some(compact_skel),
-                skeleton_truncated,
+                compact_skeleton: Some(compacted.text),
+                skeleton_truncated: compacted.truncated,
+                skeleton_fields_omitted: compacted.fields_omitted,
+                omitted_field_tokens: compacted.omitted_field_tokens,
             })
         }
         Lang::JsTs => {
@@ -1494,23 +1904,29 @@ fn extract_type_signature_with_masked(
             let end_line = matched.iter().map(|m| m.2).max().unwrap_or(start_line);
             let combined = matched.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join("|");
             let raw_joined = matched.iter().map(|m| m.3.as_str()).collect::<Vec<_>>().join("\n\n");
-            let (compact_skel, skeleton_truncated) = compact_skeleton_text(&raw_joined, COMPACT_SKELETON_MAX_BYTES);
+            let compacted = compact_skeleton_text(&raw_joined, COMPACT_SKELETON_MAX_BYTES);
             Some(AnchorExtract {
                 hash: short_hash(&combined),
                 start_line,
                 end_line,
-                compact_skeleton: Some(compact_skel),
-                skeleton_truncated,
+                compact_skeleton: Some(compacted.text),
+                skeleton_truncated: compacted.truncated,
+                skeleton_fields_omitted: compacted.fields_omitted,
+                omitted_field_tokens: compacted.omitted_field_tokens,
             })
         }
         Lang::Vue => {
             let scripts = extract_vue_scripts(src);
             let mut matched = Vec::new();
             let mut any_child_trunc = false;
+            let mut any_child_fields_omitted = false;
+            let mut child_omitted_tokens: BTreeSet<String> = BTreeSet::new();
             for (script_body, line_off) in scripts {
                 let sm = mask_non_code(&script_body, Lang::JsTs);
                 if let Some(ex) = extract_type_signature_with_masked(&script_body, &sm, Lang::JsTs, raw_sym, None) {
                     any_child_trunc |= ex.skeleton_truncated;
+                    any_child_fields_omitted |= ex.skeleton_fields_omitted;
+                    child_omitted_tokens.extend(ex.omitted_field_tokens);
                     matched.push((
                         ex.hash,
                         ex.start_line + line_off,
@@ -1527,13 +1943,16 @@ fn extract_type_signature_with_masked(
             let end_line = matched.iter().map(|m| m.2).max().unwrap_or(start_line);
             let combined = matched.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join("|");
             let raw_joined = matched.iter().map(|m| m.3.as_str()).collect::<Vec<_>>().join("\n\n");
-            let (compact_skel, trunc_now) = compact_skeleton_text(&raw_joined, COMPACT_SKELETON_MAX_BYTES);
+            let compacted = compact_skeleton_text(&raw_joined, COMPACT_SKELETON_MAX_BYTES);
+            child_omitted_tokens.extend(compacted.omitted_field_tokens);
             Some(AnchorExtract {
                 hash: short_hash(&combined),
                 start_line,
                 end_line,
-                compact_skeleton: Some(compact_skel),
-                skeleton_truncated: any_child_trunc || trunc_now,
+                compact_skeleton: Some(compacted.text),
+                skeleton_truncated: any_child_trunc || compacted.truncated,
+                skeleton_fields_omitted: any_child_fields_omitted || compacted.fields_omitted,
+                omitted_field_tokens: child_omitted_tokens.into_iter().collect(),
             })
         }
         Lang::Python => extract_python_class_signature(src, raw_sym),
@@ -1841,13 +2260,15 @@ fn extract_python_class_signature(src: &str, raw_sym: &str) -> Option<AnchorExtr
     let end_line = matched.iter().map(|m| m.2).max().unwrap_or(start_line);
     let combined = matched.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join("|");
     let raw_joined = matched.iter().map(|m| m.3.as_str()).collect::<Vec<_>>().join("\n\n");
-    let (compact_skel, skeleton_truncated) = compact_skeleton_text(&raw_joined, COMPACT_SKELETON_MAX_BYTES);
+    let compacted = compact_skeleton_text(&raw_joined, COMPACT_SKELETON_MAX_BYTES);
     Some(AnchorExtract {
         hash: short_hash(&combined),
         start_line,
         end_line,
-        compact_skeleton: Some(compact_skel),
-        skeleton_truncated,
+        compact_skeleton: Some(compacted.text),
+        skeleton_truncated: compacted.truncated,
+        skeleton_fields_omitted: compacted.fields_omitted,
+        omitted_field_tokens: compacted.omitted_field_tokens,
     })
 }
 
@@ -1908,34 +2329,14 @@ fn extract_symbol_anchor_with_masked(
         }
         Lang::Vue => extract_vue_symbol_ext(src, raw_sym),
         Lang::Python => extract_python_symbol_ext(src, raw_sym),
-        Lang::Properties => extract_properties_key(src, raw_sym).map(|(h, l)| AnchorExtract {
-            hash: h,
-            start_line: l,
-            end_line: l,
-            compact_skeleton: None,
-            skeleton_truncated: false,
-        }),
-        Lang::Toml => extract_toml_key(src, raw_sym).map(|(h, l)| AnchorExtract {
-            hash: h,
-            start_line: l,
-            end_line: l,
-            compact_skeleton: None,
-            skeleton_truncated: false,
-        }),
-        Lang::Json => extract_json_key(src, raw_sym).map(|(h, l)| AnchorExtract {
-            hash: h,
-            start_line: l,
-            end_line: l,
-            compact_skeleton: None,
-            skeleton_truncated: false,
-        }),
-        Lang::Yaml => extract_yaml_key(src, raw_sym).map(|(h, l)| AnchorExtract {
-            hash: h,
-            start_line: l,
-            end_line: l,
-            compact_skeleton: None,
-            skeleton_truncated: false,
-        }),
+        Lang::Properties => extract_properties_key(src, raw_sym)
+            .map(|(h, l)| AnchorExtract::plain(h, l, l)),
+        Lang::Toml => extract_toml_key(src, raw_sym)
+            .map(|(h, l)| AnchorExtract::plain(h, l, l)),
+        Lang::Json => extract_json_key(src, raw_sym)
+            .map(|(h, l)| AnchorExtract::plain(h, l, l)),
+        Lang::Yaml => extract_yaml_key(src, raw_sym)
+            .map(|(h, l)| AnchorExtract::plain(h, l, l)),
         _ => None,
     }
 }
@@ -1976,13 +2377,7 @@ fn extract_java_symbol_ext(
             let line = type_blocks.iter().map(|b| b.1).min().unwrap_or(1);
             let end_line = type_blocks.iter().map(|b| b.2).max().unwrap_or(line);
             let combined = type_blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-            return Some(AnchorExtract {
-                hash: short_hash(&combined),
-                start_line: line,
-                end_line,
-                compact_skeleton: None,
-                skeleton_truncated: false,
-            });
+            return Some(AnchorExtract::plain(short_hash(&combined), line, end_line));
         }
     }
 
@@ -2223,13 +2618,7 @@ fn extract_java_symbol_ext(
     let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
     let max_end = blocks.iter().map(|b| b.2).max().unwrap_or(min_line);
     let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-    Some(AnchorExtract {
-        hash: short_hash(&combined),
-        start_line: min_line,
-        end_line: max_end,
-        compact_skeleton: None,
-        skeleton_truncated: false,
-    })
+    Some(AnchorExtract::plain(short_hash(&combined), min_line, max_end))
 }
 
 fn find_rust_impl_blocks(masked: &[u8]) -> Vec<(String, usize, usize)> {
@@ -2465,13 +2854,7 @@ fn extract_rust_symbol_ext(
     let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
     let max_end = blocks.iter().map(|b| b.2).max().unwrap_or(min_line);
     let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-    Some(AnchorExtract {
-        hash: short_hash(&combined),
-        start_line: min_line,
-        end_line: max_end,
-        compact_skeleton: None,
-        skeleton_truncated: false,
-    })
+    Some(AnchorExtract::plain(short_hash(&combined), min_line, max_end))
 }
 
 fn extract_jsts_symbol_ext(src: &str, masked: &[u8], raw_sym: &str) -> Option<AnchorExtract> {
@@ -2659,13 +3042,7 @@ fn extract_jsts_symbol_ext(src: &str, masked: &[u8], raw_sym: &str) -> Option<An
     let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
     let max_end = blocks.iter().map(|b| b.2).max().unwrap_or(min_line);
     let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-    Some(AnchorExtract {
-        hash: short_hash(&combined),
-        start_line: min_line,
-        end_line: max_end,
-        compact_skeleton: None,
-        skeleton_truncated: false,
-    })
+    Some(AnchorExtract::plain(short_hash(&combined), min_line, max_end))
 }
 
 /// Extract `<script...>` block contents from a Vue SFC (skipping HTML comments).
@@ -2707,13 +3084,7 @@ fn extract_vue_symbol_ext(src: &str, raw_sym: &str) -> Option<AnchorExtract> {
     let line = found.iter().map(|x| x.1).min().unwrap_or(1);
     let end_line = found.iter().map(|x| x.2).max().unwrap_or(line);
     let combined = found.into_iter().map(|x| x.0).collect::<Vec<_>>().join("|");
-    Some(AnchorExtract {
-        hash: short_hash(&combined),
-        start_line: line,
-        end_line,
-        compact_skeleton: None,
-        skeleton_truncated: false,
-    })
+    Some(AnchorExtract::plain(short_hash(&combined), line, end_line))
 }
 
 fn extract_python_symbol_ext(src: &str, raw_sym: &str) -> Option<AnchorExtract> {
@@ -2850,13 +3221,7 @@ fn extract_python_symbol_ext(src: &str, raw_sym: &str) -> Option<AnchorExtract> 
     let min_line = blocks.iter().map(|b| b.1).min().unwrap_or(1);
     let max_end = blocks.iter().map(|b| b.2).max().unwrap_or(min_line);
     let combined = blocks.into_iter().map(|b| b.0).collect::<Vec<_>>().join("|");
-    Some(AnchorExtract {
-        hash: short_hash(&combined),
-        start_line: min_line,
-        end_line: max_end,
-        compact_skeleton: None,
-        skeleton_truncated: false,
-    })
+    Some(AnchorExtract::plain(short_hash(&combined), min_line, max_end))
 }
 
 fn extract_properties_key(src: &str, key: &str) -> Option<(String, i64)> {
@@ -3366,6 +3731,8 @@ pub fn verify_memory_anchors_cached(
                             end_line: 0,
                             compact_skeleton: None,
                             skeleton_truncated: false,
+                            skeleton_fields_omitted: false,
+                            omitted_field_tokens: Vec::new(),
                         });
                         details.push(format!("dir_modified:{}", a.rel_path));
                     }
@@ -3391,6 +3758,8 @@ pub fn verify_memory_anchors_cached(
                         end_line: line_count,
                         compact_skeleton: None,
                         skeleton_truncated: false,
+                        skeleton_fields_omitted: false,
+                        omitted_field_tokens: Vec::new(),
                     });
                     details.push(format!("file_modified:{}", a.rel_path));
                 }
@@ -3437,6 +3806,8 @@ pub fn verify_memory_anchors_cached(
                                 end_line: ex.end_line,
                                 compact_skeleton: ex.compact_skeleton,
                                 skeleton_truncated: ex.skeleton_truncated,
+                                skeleton_fields_omitted: ex.skeleton_fields_omitted,
+                                omitted_field_tokens: ex.omitted_field_tokens,
                             });
                             details.push(format!("symbol_modified:{}:{}", a.rel_path, a.symbol_name));
                         } else {
@@ -3498,6 +3869,8 @@ pub fn verify_memory_anchors_cached(
                                 end_line: ex.end_line,
                                 compact_skeleton: ex.compact_skeleton,
                                 skeleton_truncated: ex.skeleton_truncated,
+                                skeleton_fields_omitted: ex.skeleton_fields_omitted,
+                                omitted_field_tokens: ex.omitted_field_tokens,
                             });
                             details.push(format!("symbol_modified:{}:{}", a.rel_path, a.symbol_name));
                         } else {
@@ -3544,5 +3917,93 @@ pub fn verify_memory_anchors_cached(
         modified_files,
         modified_entries,
         shifted_spans,
+    }
+}
+
+#[cfg(test)]
+mod omitted_field_tests {
+    use super::{extract_omitted_field_tokens, is_injected_or_plain_field_line};
+    use std::collections::BTreeSet;
+
+    fn tokens_for(line: &str) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        extract_omitted_field_tokens(line.trim(), &mut out);
+        out.into_iter().collect()
+    }
+
+    #[test]
+    fn extracts_single_line_annotated_and_generic_fields_accurately() {
+        // 1. Single-line annotated fields must be omitted AND yield field names + placeholders.
+        let l1 = "@Autowired private UserService userService;";
+        assert!(is_injected_or_plain_field_line(l1));
+        assert_eq!(tokens_for(l1), vec!["userService"]);
+
+        let l2 = "@Value(\"${billing.tax.rate:0.08}\") private BigDecimal taxRate;";
+        assert!(is_injected_or_plain_field_line(l2));
+        assert_eq!(tokens_for(l2), vec!["billing.tax.rate", "taxRate"]);
+
+        let l3 = "@Qualifier(\"primary\") @Resource(name = \"ds,1\") private final DataSource mainDataSource;";
+        assert!(is_injected_or_plain_field_line(l3));
+        assert_eq!(tokens_for(l3), vec!["mainDataSource"]);
+
+        // 2. Multi-parameter generic fields must NEVER leak type parameters (e.g. `Long`) as field tokens!
+        let l4 = "private BiFunction<String, Long, Boolean> validator;";
+        assert!(is_injected_or_plain_field_line(l4));
+        assert_eq!(tokens_for(l4), vec!["validator"]);
+
+        let l5 = "private Map<String, List<Integer>> cacheMap = Map.of(\"k\", List.of(1, 2));";
+        assert_eq!(tokens_for(l5), vec!["cacheMap"]);
+
+        // 3. Multiple declarators + shift operators + TypeScript generics/arrays
+        let l6 = "private int mask = 1 << 8, shift = 16 >> 2;";
+        assert!(is_injected_or_plain_field_line(l6));
+        assert_eq!(tokens_for(l6), vec!["mask", "shift"]);
+
+        let l7 = "private readonly retryPolicy: Map<string, number> = new Map();";
+        assert_eq!(tokens_for(l7), vec!["retryPolicy"]);
+
+        let l8 = "private byte payloadBuffer[];";
+        assert!(is_injected_or_plain_field_line(l8));
+        assert_eq!(tokens_for(l8), vec!["payloadBuffer"]);
+
+        // 4. Single-line annotated constructor/method must NOT be omitted as a field!
+        let ctor = "@Autowired public OrderService(UserRepo repo, TaxCalc calc) {}";
+        assert!(!is_injected_or_plain_field_line(ctor));
+        // Standalone annotation line (no semicolon) is still omitted as field decoration.
+        assert!(is_injected_or_plain_field_line("@Autowired"));
+        assert!(tokens_for("@Autowired").is_empty());
+
+        // 5. Prefix-colliding non-injection annotations must NEVER be omitted as fields.
+        for non_inj in [
+            "@ValueObject",
+            "@ResourceHandler",
+            "@InjectMocks",
+            "@LazyCollection",
+            "@QualifierGroup",
+        ] {
+            assert!(
+                !is_injected_or_plain_field_line(non_inj),
+                "{non_inj} must not collide with injection annotations"
+            );
+        }
+
+        // 6. Comparison `<` in multi-declarator initializers must NOT swallow subsequent fields.
+        let cmp1 = "private boolean okFlag = a < b, otherFlag = c > d;";
+        assert!(is_injected_or_plain_field_line(cmp1));
+        assert_eq!(tokens_for(cmp1), vec!["okFlag", "otherFlag"]);
+
+        let cmp2 = "private int firstVal = a < b ? 1 : 2, secondVal = 3;";
+        assert!(is_injected_or_plain_field_line(cmp2));
+        assert_eq!(tokens_for(cmp2), vec!["firstVal", "secondVal"]);
+
+        let cmp3 = "private boolean condAlpha = a < b && c > d, condBeta = true;";
+        assert!(is_injected_or_plain_field_line(cmp3));
+        assert_eq!(tokens_for(cmp3), vec!["condAlpha", "condBeta"]);
+
+        // 7. TypeScript complex generic types (object literal & arrow fn inside `<...>`)
+        let ts1 = "private readonly mapper: Map<string, { a: number; b: string }> = new Map();";
+        assert_eq!(tokens_for(ts1), vec!["mapper"]);
+        let ts2 = "private readonly callback: Fn<(x: number) => boolean, string>;";
+        assert_eq!(tokens_for(ts2), vec!["callback"]);
     }
 }
